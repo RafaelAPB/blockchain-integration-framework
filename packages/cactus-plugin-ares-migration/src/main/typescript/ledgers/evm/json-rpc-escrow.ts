@@ -1,0 +1,959 @@
+/*
+ * The migration escrow on an EVM node, through its JSON-RPC interface and
+ * without an account library: deploy the Solidity escrow, call its four
+ * entry points with legacy transactions, read its views with eth_call, and
+ * take every cost from the receipt of the transaction.
+ *
+ * The callers hold the keys: a member arms and approves with its own key, a
+ * writer stages with a writer's key. This class signs and sends what a
+ * caller asks for; it keeps no key.
+ *
+ * A transaction is sent with the next free nonce of its signer, kept by a
+ * local counter, so that many transactions of one signer can be in flight
+ * together: submit() returns once the transaction is sent, and the receipt
+ * is awaited where the caller needs it. The node's pending nonce is read
+ * for the first transaction of a signer.
+ *
+ * A receipt is taken as final once its block has the confirmations asked
+ * for; a receipt that moved to another block in the meantime is a
+ * reorganisation, and a failure of the transport. Views read at the block
+ * hash of the last receipt taken as final, so that they never run ahead of
+ * the transactions the caller sent.
+ *
+ * A transaction that reverts is reported with what its revert data says,
+ * read by replaying the call: the receipt carries the outcome, the replay
+ * carries the reason. A revert that names a violation of the escrow
+ * discipline is EvmTransactionReverted. Anything else - a require(string)
+ * of the contract, a Panic, data that decodes to nothing - is EvmRevert, a
+ * failure of the transport or of the deployment, never of the discipline.
+ */
+
+import { ESCROW_VIOLATIONS, EscrowViolationName } from "../../escrow-rules";
+import { encodeCall } from "./abi";
+import { keccak256Hashing } from "../../hashing";
+import {
+  ArmedTupleOnChain,
+  CommitRecordOnChain,
+  ESCROW_SIGNATURES,
+  EscrowPhaseOnChain,
+  StagedEntryOnChain,
+  decodeAddressList,
+  decodeArmedTuple,
+  decodeBool,
+  decodeBytes,
+  decodeCommitRecord,
+  decodePhase,
+  decodeStagedEntry,
+  decodeUint,
+  encodeApprove,
+  encodeArm,
+  encodeArms,
+  encodeCommit,
+  encodeDeployment,
+  encodeStage,
+  encodeStagedGet,
+  encodeView,
+} from "./escrow-calls";
+import { bytesToHex, hexToBytes, normalizeAddress } from "./hex";
+import {
+  JsonRpcClient,
+  JsonRpcClientOptions,
+  JsonRpcError,
+  bytesOf,
+  quantityOf,
+} from "./json-rpc-client";
+import {
+  LegacyTransaction,
+  addressFromPrivateKey,
+  contractAddress,
+  signLegacyTransaction,
+} from "./legacy-transaction";
+import { StagedPlanTransaction } from "../../plan-digest";
+
+/** A key holder: its address and the key it signs with. */
+export interface EvmSigner {
+  readonly address: string;
+  readonly privateKey: Uint8Array;
+}
+
+/** A signer made from a key alone; the address follows from it. */
+export function signerFromKey(privateKey: Uint8Array): EvmSigner {
+  return { address: addressFromPrivateKey(privateKey), privateKey };
+}
+
+/** What the receipt of a transaction states, and what it cost. */
+export interface EvmReceipt {
+  readonly transactionHash: string;
+  readonly status: "success" | "reverted";
+  readonly blockNumber: bigint;
+  /** The hash of the block that holds the transaction. */
+  readonly blockHash: string;
+  readonly gasUsed: bigint;
+  /** The price of a unit of gas that the transaction paid, in wei. */
+  readonly gasPrice: bigint;
+  /** gasUsed * gasPrice, in wei. */
+  readonly fee: bigint;
+  /** The address of the contract a deployment created. */
+  readonly contractAddress: string | null;
+}
+
+/**
+ * A transaction that reverted on the node, naming a violation of the escrow
+ * discipline.
+ */
+export class EvmTransactionReverted extends JsonRpcError {
+  constructor(
+    message: string,
+    readonly receipt: EvmReceipt,
+    /** The violation of the escrow discipline that the contract named. */
+    readonly violation: EscrowViolationName,
+  ) {
+    super(message);
+    this.name = "EvmTransactionReverted";
+  }
+}
+
+/**
+ * A revert whose data is not one of the escrow's custom errors: a
+ * require(string) of the contract, a Panic, or data that decodes to nothing.
+ * A failure of the transport or of the deployment, never a violation of the
+ * discipline; the raw data travels with it.
+ */
+export class EvmRevert extends JsonRpcError {
+  constructor(
+    message: string,
+    readonly data: Uint8Array,
+    readonly receipt: EvmReceipt | null = null,
+  ) {
+    super(message);
+    this.name = "EvmRevert";
+  }
+}
+
+/** A transaction whose receipt moved to another block under the confirmations waited for. */
+export class EvmReorged extends JsonRpcError {
+  constructor(
+    readonly transactionHash: string,
+    readonly wasInBlock: string,
+    readonly nowInBlock: string | null,
+    readonly confirmations: number,
+  ) {
+    super(
+      `evm: the receipt of ${transactionHash} moved from block ${wasInBlock} to ${
+        nowInBlock ?? "no block"
+      } while ${confirmations} confirmations were waited for`,
+    );
+    this.name = "EvmReorged";
+  }
+}
+
+export interface JsonRpcEscrowOptions extends JsonRpcClientOptions {
+  /** The identifier of the chain the transactions are signed for (EIP-155). */
+  readonly chainId: number;
+  /** The gas price of the transactions, in wei; the price of the node when omitted. */
+  readonly gasPrice?: bigint;
+  /**
+   * The gas limit of a transaction whose call reverts, which the node cannot
+   * estimate: the transaction is then sent anyway, so that it reverts on chain
+   * and its receipt is evidence. One million when omitted.
+   */
+  readonly fallbackGasLimit?: bigint;
+  /**
+   * The blocks a transaction must be under before its receipt is taken as
+   * final; one when omitted (the receipt itself).
+   */
+  readonly confirmations?: number;
+  /** How to wait for a receipt: attempts and the pause between them. */
+  readonly receiptAttempts?: number;
+  readonly receiptPauseMs?: number;
+  /** The pause between attempts, as a function (setTimeout by default). */
+  readonly pause?: (ms: number) => Promise<void>;
+}
+
+const DEFAULT_RECEIPT_ATTEMPTS = 200;
+const DEFAULT_RECEIPT_PAUSE_MS = 50;
+
+/** The selector of each violation of the escrow discipline, as the contract reverts with it. */
+const VIOLATION_SELECTORS = new Map<string, EscrowViolationName>(
+  ESCROW_VIOLATIONS.map((violation) => {
+    const name = violation
+      .split("-")
+      .map((part) => part[0].toUpperCase() + part.slice(1))
+      .join("");
+    const selector = keccak256Hashing.keccak256([
+      new Uint8Array(Buffer.from(`${name}()`, "utf8")),
+    ]);
+    return [bytesToHex(selector.slice(0, 4)), violation];
+  }),
+);
+
+const ERROR_STRING_SELECTOR = "0x08c379a0";
+const PANIC_SELECTOR = "0x4e487b71";
+
+/** What the Panic codes of the Solidity runtime mean. */
+const PANIC_MESSAGES: ReadonlyMap<string, string> = new Map([
+  ["0x1", "an assertion failed"],
+  ["0x11", "an arithmetic overflow"],
+  ["0x12", "a division by zero"],
+  ["0x21", "an enum value out of bounds"],
+  ["0x22", "an incorrectly encoded storage byte array"],
+  ["0x31", "a pop on an empty array"],
+  ["0x32", "an array out of bounds"],
+  ["0x41", "too much memory allocated"],
+  ["0x51", "a zero-initialized variable of internal type"],
+]);
+
+/** What a contract answered to a call that reverted. */
+export type RevertReason =
+  /** The contract reverted with one of its custom errors: a violation of the discipline. */
+  | {
+      readonly kind: "violation";
+      readonly violation: EscrowViolationName;
+      readonly reason: string;
+    }
+  /** The contract reverted with Error(string). */
+  | { readonly kind: "message"; readonly reason: string }
+  /** The contract panicked (Panic(uint256)). */
+  | { readonly kind: "panic"; readonly code: bigint; readonly reason: string }
+  /** Anything else; the reason carries the raw data. */
+  | { readonly kind: "unknown"; readonly reason: string };
+
+/** A word of 32 bytes, big-endian, as an integer. */
+function readWord(data: Uint8Array, offset: number): bigint {
+  let value = 0n;
+  for (let i = offset; i < offset + 32 && i < data.length; i += 1) {
+    value = (value << 8n) | BigInt(data[i] ?? 0);
+  }
+  return value;
+}
+
+/**
+ * The string argument of an Error(string) revert: the offset the ABI
+ * states, counted from the first argument, then the length, then the bytes.
+ */
+function stringArgument(argumentsData: Uint8Array): string | null {
+  if (argumentsData.length < 64) {
+    return null;
+  }
+  const offset = Number(readWord(argumentsData, 0));
+  if (offset + 32 > argumentsData.length) {
+    return null;
+  }
+  const length = Number(readWord(argumentsData, offset));
+  const start = offset + 32;
+  if (start + length > argumentsData.length) {
+    return null;
+  }
+  return Buffer.from(argumentsData.subarray(start, start + length)).toString(
+    "utf8",
+  );
+}
+
+/** Reads the data a contract reverted with. */
+export function describeRevert(data: Uint8Array): RevertReason {
+  const selector = bytesToHex(data.subarray(0, 4));
+  const violation = VIOLATION_SELECTORS.get(selector);
+  if (violation !== undefined) {
+    return { kind: "violation", violation, reason: violation };
+  }
+  // The arguments of a revert start after the four bytes of the selector.
+  const argumentsData = data.subarray(4);
+  if (selector === ERROR_STRING_SELECTOR) {
+    const message = stringArgument(argumentsData);
+    if (message !== null) {
+      return { kind: "message", reason: message };
+    }
+  }
+  if (selector === PANIC_SELECTOR && argumentsData.length === 32) {
+    const code = readWord(argumentsData, 0);
+    const shown = `0x${code.toString(16)}`;
+    return {
+      kind: "panic",
+      code,
+      reason: `panic ${shown}: ${PANIC_MESSAGES.get(shown) ?? "an undocumented panic"}`,
+    };
+  }
+  return { kind: "unknown", reason: `revert data ${bytesToHex(data)}` };
+}
+
+interface RpcReceipt {
+  readonly transactionHash?: unknown;
+  readonly status?: unknown;
+  readonly blockNumber?: unknown;
+  readonly blockHash?: unknown;
+  readonly gasUsed?: unknown;
+  readonly effectiveGasPrice?: unknown;
+  readonly contractAddress?: unknown | null;
+}
+
+/** A transaction sent, and the receipt that is still to come. */
+export interface EvmSubmission {
+  readonly hash: string;
+  /** Settles with the receipt once it is final; rejects with the failure of the transaction. */
+  readonly receipt: Promise<EvmReceipt>;
+}
+
+export class JsonRpcEscrow {
+  private readonly rpc: JsonRpcClient;
+  private readonly chainId: number;
+  private readonly gasPrice: bigint | undefined;
+  private readonly fallbackGasLimit: bigint;
+  private readonly confirmations: number;
+  private readonly receiptAttempts: number;
+  private readonly receiptPauseMs: number;
+  private readonly pause: (ms: number) => Promise<void>;
+  /** The next free nonce of each signer that sent through this client. */
+  private readonly nextNonce = new Map<string, bigint>();
+  /** The block hash of the last receipt taken as final; views read at it. */
+  private confirmedBlock: string | null = null;
+  private chainChecked = false;
+  private cachedGasPrice: bigint | undefined;
+
+  constructor(options: JsonRpcEscrowOptions) {
+    this.rpc = new JsonRpcClient(options);
+    this.chainId = options.chainId;
+    this.gasPrice = options.gasPrice;
+    this.fallbackGasLimit = options.fallbackGasLimit ?? 1_000_000n;
+    this.confirmations = Math.max(1, options.confirmations ?? 1);
+    this.receiptAttempts = options.receiptAttempts ?? DEFAULT_RECEIPT_ATTEMPTS;
+    this.receiptPauseMs = options.receiptPauseMs ?? DEFAULT_RECEIPT_PAUSE_MS;
+    this.pause =
+      options.pause ??
+      ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  }
+
+  /**
+   * The identifier of the chain the node serves; it must be the one the
+   * transactions are signed for. Checked before the first transaction, and
+   * whenever a caller asks.
+   */
+  async assertChain(): Promise<void> {
+    if (this.chainChecked) {
+      return;
+    }
+    const id = quantityOf(
+      await this.rpc.call("eth_chainId"),
+      "the chain identifier",
+    );
+    if (id !== BigInt(this.chainId)) {
+      throw new JsonRpcError(
+        `evm: the node serves chain ${id}, the transactions are signed for ${this.chainId}`,
+      );
+    }
+    this.chainChecked = true;
+  }
+
+  /** The block a view reads: that of the last receipt taken as final, else the latest. */
+  private viewBlock(): string {
+    return this.confirmedBlock ?? "latest";
+  }
+
+  /** Reads a view of a contract, at the block of the last receipt taken as final. */
+  async call(to: string, data: Uint8Array): Promise<Uint8Array> {
+    return bytesOf(
+      await this.rpc.call("eth_call", [
+        { to: normalizeAddress(to), data: bytesToHex(data) },
+        this.viewBlock(),
+      ]),
+      "the result of the call",
+    );
+  }
+
+  /** The code deployed at an address. */
+  async codeOf(address: string): Promise<Uint8Array> {
+    return bytesOf(
+      await this.rpc.call("eth_getCode", [normalizeAddress(address), "latest"]),
+      "the code of the contract",
+    );
+  }
+
+  /** The number of the latest block. */
+  async blockNumber(): Promise<bigint> {
+    return quantityOf(
+      await this.rpc.call("eth_blockNumber"),
+      "the block number",
+    );
+  }
+
+  /** The nonce the node holds for the next transaction of `address`, pending ones included. */
+  async nonceOf(address: string): Promise<bigint> {
+    return quantityOf(
+      await this.rpc.call("eth_getTransactionCount", [
+        normalizeAddress(address),
+        "pending",
+      ]),
+      "the nonce",
+    );
+  }
+
+  /**
+   * The nonce of the next transaction of a signer: the node's for its
+   * first transaction through this client, then one more than the last sent.
+   */
+  private async takeNonce(address: string): Promise<bigint> {
+    const local = this.nextNonce.get(address);
+    if (local === undefined) {
+      const pending = await this.nonceOf(address);
+      this.nextNonce.set(address, pending + 1n);
+      return pending;
+    }
+    this.nextNonce.set(address, local + 1n);
+    return local;
+  }
+
+  /** Forgets the local count of a signer: its next nonce is the node's again. */
+  private forgetNonce(address: string): void {
+    this.nextNonce.delete(address);
+  }
+
+  /** The price of gas the transactions pay: the one given, else the node's, read once. */
+  private async priceOfGas(): Promise<bigint> {
+    if (this.gasPrice !== undefined) {
+      return this.gasPrice;
+    }
+    if (this.cachedGasPrice === undefined) {
+      this.cachedGasPrice = quantityOf(
+        await this.rpc.call("eth_gasPrice"),
+        "the gas price",
+      );
+    }
+    return this.cachedGasPrice;
+  }
+
+  /**
+   * Signs a transaction with the signer's next nonce and sends it. Returns
+   * once the transaction is sent: `receipt` settles with the receipt once it
+   * is final, or rejects with the failure of the transaction.
+   */
+  async submit(
+    signer: EvmSigner,
+    to: string | null,
+    data: Uint8Array,
+    gasLimit?: bigint,
+  ): Promise<EvmSubmission> {
+    const sent = await this.signAndSend(signer, to, data, gasLimit);
+    return { hash: sent.hash, receipt: sent.receipt };
+  }
+
+  /**
+   * Signs and sends one legacy transaction and waits for its receipt. A
+   * transaction that reverts raises EvmTransactionReverted or EvmRevert.
+   */
+  async send(
+    signer: EvmSigner,
+    to: string | null,
+    data: Uint8Array,
+    gasLimit?: bigint,
+  ): Promise<EvmReceipt> {
+    return (await this.signAndSend(signer, to, data, gasLimit)).receipt;
+  }
+
+  private async signAndSend(
+    signer: EvmSigner,
+    to: string | null,
+    data: Uint8Array,
+    gasLimit?: bigint | undefined,
+  ): Promise<{
+    readonly hash: string;
+    readonly nonce: bigint;
+    readonly receipt: Promise<EvmReceipt>;
+  }> {
+    await this.assertChain();
+    const nonce = await this.takeNonce(signer.address);
+    const limit =
+      gasLimit ?? (await this.estimateGas(signer.address, to, data));
+    const transaction: LegacyTransaction = {
+      nonce,
+      gasPrice: await this.priceOfGas(),
+      gasLimit: limit,
+      to: to === null ? null : normalizeAddress(to),
+      value: 0n,
+      data,
+    };
+    const signed = signLegacyTransaction(
+      transaction,
+      this.chainId,
+      signer.privateKey,
+    );
+    try {
+      await this.broadcast(signed.raw, signed.hash);
+    } catch (error) {
+      // The node holds another count for the signer than this client does:
+      // a transaction of the signer went through another client. The
+      // node's count is the truth; the transaction is signed once more
+      // under it, and the local count follows.
+      if (error instanceof JsonRpcError && /nonce/i.test(error.message)) {
+        this.forgetNonce(signer.address);
+        const nonce = await this.nonceOf(signer.address);
+        this.nextNonce.set(signer.address, nonce + 1n);
+        const resigned = signLegacyTransaction(
+          { ...transaction, nonce },
+          this.chainId,
+          signer.privateKey,
+        );
+        await this.broadcast(resigned.raw, resigned.hash);
+        return {
+          hash: resigned.hash,
+          nonce,
+          receipt: this.waitForReceipt(resigned.hash, to, data, signer),
+        };
+      }
+      throw error;
+    }
+    return {
+      hash: signed.hash,
+      nonce,
+      receipt: this.waitForReceipt(signed.hash, to, data, signer),
+    };
+  }
+
+  /** Sends a signed transaction, and checks that the node took it under its own hash. */
+  private async broadcast(raw: string, hash: string): Promise<void> {
+    const returnedHash: unknown = await this.rpc.call(
+      "eth_sendRawTransaction",
+      [raw],
+    );
+    if (returnedHash !== hash) {
+      throw new JsonRpcError(
+        `evm: the node accepted the transaction under ${String(returnedHash)}, its hash is ${hash}`,
+      );
+    }
+  }
+
+  /**
+   * The gas limit of a transaction: a fifth more than the estimate of the
+   * node. A call that reverts cannot be estimated; the transaction then
+   * takes the fallback limit, so that it reverts on chain.
+   */
+  private async estimateGas(
+    from: string,
+    to: string | null,
+    data: Uint8Array,
+  ): Promise<bigint> {
+    let estimate: bigint;
+    try {
+      estimate = quantityOf(
+        await this.rpc.call("eth_estimateGas", [
+          {
+            from: normalizeAddress(from),
+            to: to === null ? undefined : normalizeAddress(to),
+            data: bytesToHex(data),
+          },
+        ]),
+        "the estimate of gas",
+      );
+    } catch (error) {
+      if (error instanceof JsonRpcError && revertDataOf(error) !== null) {
+        return this.fallbackGasLimit;
+      }
+      throw error;
+    }
+    return (estimate * 12n) / 10n + 21_000n;
+  }
+
+  /** The receipt of a transaction as the node reports it now; null while the node has none. */
+  private async readReceipt(hash: string): Promise<EvmReceipt | null> {
+    const result: unknown = await this.rpc.call("eth_getTransactionReceipt", [
+      hash,
+    ]);
+    if (result === null || typeof result !== "object") {
+      return null;
+    }
+    const receipt = result as RpcReceipt;
+    const blockHash = receipt.blockHash;
+    if (typeof blockHash !== "string") {
+      return null;
+    }
+    const gasPrice =
+      typeof receipt.effectiveGasPrice === "string"
+        ? quantityOf(receipt.effectiveGasPrice, "the effective gas price")
+        : this.gasPrice ?? 0n;
+    const gasUsed = quantityOf(receipt.gasUsed, "the gas used");
+    return {
+      transactionHash: hash,
+      status: receipt.status === "0x1" ? "success" : "reverted",
+      blockNumber: quantityOf(receipt.blockNumber, "the block number"),
+      blockHash,
+      gasUsed,
+      gasPrice,
+      fee: gasUsed * gasPrice,
+      contractAddress:
+        typeof receipt.contractAddress === "string" &&
+        receipt.contractAddress.length > 0
+          ? normalizeAddress(receipt.contractAddress)
+          : null,
+    };
+  }
+
+  /**
+   * Waits for the receipt of a transaction until it is final. A reverted
+   * transaction raises EvmTransactionReverted when its revert names a
+   * violation of the discipline, and EvmRevert otherwise; a receipt that
+   * moved to another block under the confirmations raises EvmReorged.
+   */
+  async waitForReceipt(
+    hash: string,
+    to: string | null,
+    data: Uint8Array,
+    signer: EvmSigner,
+  ): Promise<EvmReceipt> {
+    let receipt: EvmReceipt | null = null;
+    for (let attempt = 0; attempt < this.receiptAttempts; attempt += 1) {
+      receipt = await this.readReceipt(hash);
+      if (receipt !== null) {
+        break;
+      }
+      await this.pause(this.receiptPauseMs);
+    }
+    if (receipt === null) {
+      throw new JsonRpcError(
+        `evm: no receipt for ${hash} after ${this.receiptAttempts} attempts`,
+      );
+    }
+    if (receipt.status === "reverted") {
+      throw await this.revertOf(hash, to, data, signer, receipt);
+    }
+    await this.confirm(receipt, hash);
+    // Views read from here on at the block of this receipt.
+    this.confirmedBlock = receipt.blockHash;
+    return receipt;
+  }
+
+  /**
+   * Waits until the block of the receipt has the confirmations asked for,
+   * and checks that the receipt stayed in it.
+   */
+  private async confirm(receipt: EvmReceipt, hash: string): Promise<void> {
+    if (this.confirmations <= 1) {
+      return;
+    }
+    const needed = receipt.blockNumber + BigInt(this.confirmations - 1);
+    let reached = false;
+    for (
+      let attempt = 0;
+      attempt < this.receiptAttempts && !reached;
+      attempt += 1
+    ) {
+      reached = (await this.blockNumber()) >= needed;
+      if (!reached) {
+        await this.pause(this.receiptPauseMs);
+      }
+    }
+    if (!reached) {
+      // A chain that produced no block in the budget: the receipt is not
+      // confirmed, and the transaction is reported as what it is, pending.
+      throw new JsonRpcError(
+        `evm: block ${needed} was not reached for the receipt of ${hash} within ${this.receiptAttempts} attempts: the transaction is not confirmed`,
+      );
+    }
+    const again = await this.readReceipt(hash);
+    if (again === null || again.blockHash !== receipt.blockHash) {
+      throw new EvmReorged(
+        hash,
+        receipt.blockHash,
+        again?.blockHash ?? null,
+        this.confirmations,
+      );
+    }
+  }
+
+  /** Replays a reverted call and reads its reason off the data it reverts with. */
+  private async revertOf(
+    hash: string,
+    to: string | null,
+    data: Uint8Array,
+    signer: EvmSigner,
+    receipt: EvmReceipt,
+  ): Promise<EvmTransactionReverted | EvmRevert> {
+    const unknown = new EvmRevert(
+      `evm: transaction ${hash} reverted, and its call cannot be replayed`,
+      new Uint8Array(),
+      receipt,
+    );
+    if (to === null) {
+      return unknown;
+    }
+    let raw: Uint8Array | null = null;
+    try {
+      const replay: unknown = await this.rpc.call("eth_call", [
+        {
+          from: normalizeAddress(signer.address),
+          to: normalizeAddress(to),
+          data: bytesToHex(data),
+        },
+        "latest",
+      ]);
+      if (typeof replay === "string") {
+        raw = hexToBytes(replay);
+      }
+    } catch (error) {
+      // The node reports a reverting call as an error that carries the data.
+      raw = revertDataOf(error);
+    }
+    if (raw === null) {
+      return unknown;
+    }
+    const described = describeRevert(raw);
+    const reason = `the transaction reverted: ${described.reason}`;
+    if (described.kind === "violation") {
+      return new EvmTransactionReverted(
+        `evm: transaction ${hash} ${reason}`,
+        receipt,
+        described.violation,
+      );
+    }
+    return new EvmRevert(`evm: transaction ${hash} ${reason}`, raw, receipt);
+  }
+
+  /** Deploys a contract without constructor arguments; returns its address and the receipt. */
+  async deployCode(
+    deployer: EvmSigner,
+    creationCode: Uint8Array,
+  ): Promise<{ readonly address: string; readonly receipt: EvmReceipt }> {
+    const sent = await this.signAndSend(deployer, null, creationCode);
+    const receipt = await sent.receipt;
+    const expected = contractAddress(deployer.address, sent.nonce);
+    if (receipt.contractAddress !== expected) {
+      throw new JsonRpcError(
+        `evm: the contract was created at ${String(receipt.contractAddress)}, not at ${expected}`,
+      );
+    }
+    return { address: expected, receipt };
+  }
+
+  /** Deploys the escrow with a committee and a quorum; returns its address and the receipt. */
+  async deploy(
+    deployer: EvmSigner,
+    creationCode: Uint8Array,
+    members: readonly string[],
+    quorum: number,
+  ): Promise<{ readonly address: string; readonly receipt: EvmReceipt }> {
+    const sent = await this.signAndSend(
+      deployer,
+      null,
+      encodeDeployment(creationCode, members, quorum),
+    );
+    const receipt = await sent.receipt;
+    const expected = contractAddress(deployer.address, sent.nonce);
+    if (receipt.contractAddress !== expected) {
+      throw new JsonRpcError(
+        `evm: the contract was created at ${String(receipt.contractAddress)}, not at ${expected}`,
+      );
+    }
+    return { address: expected, receipt };
+  }
+
+  // ---- the four entry points -----------------------------------------------
+
+  /** arm(c*, d*, leafCount, depth), by a member. */
+  arm(
+    member: EvmSigner,
+    escrow: string,
+    cStar: Uint8Array,
+    dStar: Uint8Array,
+    leafCount: number,
+    depth: number,
+  ): Promise<EvmReceipt> {
+    return this.send(member, escrow, encodeArm(cStar, dStar, leafCount, depth));
+  }
+
+  /** stage(c*, d*, index, layer, key, value, proof), by anyone; the receipt is awaited where it is needed. */
+  stage(
+    writer: EvmSigner,
+    escrow: string,
+    cStar: Uint8Array,
+    dStar: Uint8Array,
+    transaction: StagedPlanTransaction,
+    key: Uint8Array,
+    value: Uint8Array,
+    gasLimit?: bigint,
+  ): Promise<EvmSubmission> {
+    return this.submit(
+      writer,
+      escrow,
+      encodeStage(
+        cStar,
+        dStar,
+        transaction.index,
+        transaction.layer,
+        key,
+        value,
+        transaction.proof.map(hexToBytes),
+      ),
+      gasLimit,
+    );
+  }
+
+  /** approve(c*, d*), by a member with its own key. */
+  approve(
+    member: EvmSigner,
+    escrow: string,
+    cStar: Uint8Array,
+    dStar: Uint8Array,
+  ): Promise<EvmReceipt> {
+    return this.send(member, escrow, encodeApprove(cStar, dStar));
+  }
+
+  /** commit(), by anyone: the activation takes no argument. */
+  commit(writer: EvmSigner, escrow: string): Promise<EvmReceipt> {
+    return this.send(writer, escrow, encodeCommit());
+  }
+
+  // ---- the views -------------------------------------------------------------
+
+  /** `phase()`: 0 open, 1 armed, 2 committed. */
+  phase(escrow: string): Promise<EscrowPhaseOnChain> {
+    return this.view(escrow, ESCROW_SIGNATURES.phase, decodePhase);
+  }
+
+  /** `armedTuple()`: the tuple the escrow was armed with; zeros before that. */
+  armedTuple(escrow: string): Promise<ArmedTupleOnChain> {
+    return this.view(escrow, ESCROW_SIGNATURES.armedTuple, decodeArmedTuple);
+  }
+
+  /** `arms(c*, d*, leafCount, depth)`: the members that armed the tuple, in order. */
+  arms(
+    escrow: string,
+    cStar: Uint8Array,
+    dStar: Uint8Array,
+    leafCount: number,
+    depth: number,
+  ): Promise<string[]> {
+    return this.view(
+      escrow,
+      encodeArms(cStar, dStar, leafCount, depth),
+      decodeAddressList,
+    );
+  }
+
+  /** `committee()` */
+  committee(escrow: string): Promise<string[]> {
+    return this.view(escrow, ESCROW_SIGNATURES.committee, decodeAddressList);
+  }
+
+  /** `approvalQuorum()`: the distinct arms that arm the escrow, and approvals a commit needs. */
+  approvalQuorum(escrow: string): Promise<bigint> {
+    return this.view(escrow, ESCROW_SIGNATURES.approvalQuorum, decodeUint);
+  }
+
+  /** `isArmed()` */
+  isArmed(escrow: string): Promise<boolean> {
+    return this.view(escrow, ESCROW_SIGNATURES.isArmed, decodeBool);
+  }
+
+  /** `isCommitted()` */
+  isCommitted(escrow: string): Promise<boolean> {
+    return this.view(escrow, ESCROW_SIGNATURES.isCommitted, decodeBool);
+  }
+
+  /** `isStaged(i)` */
+  isStaged(escrow: string, leafIndex: number): Promise<boolean> {
+    return this.view(
+      escrow,
+      encodeCall(ESCROW_SIGNATURES.isStaged, [BigInt(leafIndex)]),
+      decodeBool,
+    );
+  }
+
+  /** `stagedCount()` */
+  stagedCount(escrow: string): Promise<bigint> {
+    return this.view(escrow, ESCROW_SIGNATURES.stagedCount, decodeUint);
+  }
+
+  /** `fullyStaged()` */
+  fullyStaged(escrow: string): Promise<boolean> {
+    return this.view(escrow, ESCROW_SIGNATURES.fullyStaged, decodeBool);
+  }
+
+  /** `isApproved(member)` */
+  isApproved(escrow: string, member: string): Promise<boolean> {
+    return this.view(
+      escrow,
+      encodeCall(ESCROW_SIGNATURES.isApproved, [normalizeAddress(member)]),
+      decodeBool,
+    );
+  }
+
+  /** `approvalCount()` */
+  approvalCount(escrow: string): Promise<bigint> {
+    return this.view(escrow, ESCROW_SIGNATURES.approvalCount, decodeUint);
+  }
+
+  /** `approvers()` */
+  approvers(escrow: string): Promise<string[]> {
+    return this.view(escrow, ESCROW_SIGNATURES.approvers, decodeAddressList);
+  }
+
+  /** `stagedEntry(i)`: the layer, the key and the value of a staged transaction. */
+  stagedEntry(escrow: string, leafIndex: number): Promise<StagedEntryOnChain> {
+    return this.view(
+      escrow,
+      encodeCall(ESCROW_SIGNATURES.stagedEntry, [BigInt(leafIndex)]),
+      decodeStagedEntry,
+    );
+  }
+
+  /** `stagedGet(key)`: the value staged for a key, empty when none. */
+  stagedGet(escrow: string, key: Uint8Array): Promise<Uint8Array> {
+    return this.view(escrow, encodeStagedGet(key), decodeBytes);
+  }
+
+  /** `finalGet(key)`: the final value of a key, empty when absent and until the commit. */
+  finalGet(escrow: string, key: Uint8Array): Promise<Uint8Array> {
+    return this.view(
+      escrow,
+      encodeCall(ESCROW_SIGNATURES.finalGet, [key]),
+      decodeBytes,
+    );
+  }
+
+  /** `finalCount()`: the number of final entries, 0 until the commit. */
+  finalCount(escrow: string): Promise<bigint> {
+    return this.view(escrow, ESCROW_SIGNATURES.finalCount, decodeUint);
+  }
+
+  /** `finalKeyAt(i)`: the key of the final entry at a leaf index. */
+  finalKeyAt(escrow: string, leafIndex: number): Promise<Uint8Array> {
+    return this.view(
+      escrow,
+      encodeCall(ESCROW_SIGNATURES.finalKeyAt, [BigInt(leafIndex)]),
+      decodeBytes,
+    );
+  }
+
+  /** `commitRecord()`: what the escrow recorded when it committed. */
+  commitRecord(escrow: string): Promise<CommitRecordOnChain> {
+    return this.view(
+      escrow,
+      ESCROW_SIGNATURES.commitRecord,
+      decodeCommitRecord,
+    );
+  }
+
+  /** `activationCount()` */
+  activationCount(escrow: string): Promise<bigint> {
+    return this.view(escrow, ESCROW_SIGNATURES.activationCount, decodeUint);
+  }
+
+  private async view<T>(
+    escrow: string,
+    calldata: string | Uint8Array,
+    decode: (data: Uint8Array) => T,
+  ): Promise<T> {
+    const data = typeof calldata === "string" ? encodeView(calldata) : calldata;
+    return decode(await this.call(escrow, data));
+  }
+}
+
+/** The data of the revert that an error of a call carries, when it carries it. */
+export function revertDataOf(error: unknown): Uint8Array | null {
+  if (
+    error instanceof JsonRpcError &&
+    typeof error.data === "string" &&
+    /^0x[0-9a-fA-F]+$/.test(error.data) &&
+    error.data.length >= 10
+  ) {
+    return hexToBytes(error.data);
+  }
+  return null;
+}

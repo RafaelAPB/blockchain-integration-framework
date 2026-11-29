@@ -1,0 +1,24 @@
+# Foundry project of the Ares migration plugin: builds and tests the Solidity
+# escrow (src/main/typescript/contracts/AresEscrow.sol) against the
+# differential fixtures that the protocol core and the chaincode also read.
+#
+#   forge build      compile the contracts (artifacts under dist/foundry)
+#   forge test       run the escrow tests
+#
+# The sources stay where the TypeScript toolchain expects them; only the
+# build output moves, into the git-ignored dist/ directory. The compiler is
+# the locally cached 0.8.20; the project has no dependency to fetch.
+[profile.default]
+src = "src/main/typescript/contracts"
+test = "src/test/solidity"
+script = "src/test/solidity"
+out = "dist/foundry/out"
+cache_path = "dist/foundry/cache"
+libs = []
+solc = "0.8.20"
+evm_version = "shanghai"
+optimizer = true
+optimizer_runs = 200
+verbosity = 3
+# The tests read the differential fixtures and nothing else.
+fs_permissions = [{ access = "read", path = "src/test/solidity/fixtures"}]

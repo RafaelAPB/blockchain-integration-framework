@@ -1,0 +1,5 @@
+# Chaincode build artifacts
+dist/
+coverage/
+node_modules/
+.nyc_output/
