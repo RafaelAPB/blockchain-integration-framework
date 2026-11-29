@@ -46,19 +46,22 @@ export function escrowCreationCode(): Uint8Array {
   return creationCodeOfArtifact(ESCROW_ARTIFACT_PATH);
 }
 
-/** The creation code of the key-value store, as Foundry compiled it. */
-export function kvStoreCreationCode(): Uint8Array {
-  return creationCodeOfArtifact(KV_STORE_ARTIFACT_PATH);
-}
-
-/** The compiled key-value store, once `yarn run build:contracts` has run. */
-export const KV_STORE_ARTIFACT_PATH = resolve(
+/** The compiled plain store (AresPlainStore.sol), once `yarn run build:contracts` has run. */
+export const PLAIN_STORE_ARTIFACT_PATH = resolve(
   ESCROW_ARTIFACT_PATH,
   "..",
   "..",
-  "AresKVStore.sol",
-  "AresKVStore.json",
+  "AresPlainStore.sol",
+  "AresPlainStore.json",
 );
+
+/**
+ * The creation code of the plain store (AresPlainStore.sol), as Foundry
+ * compiled it: the store the single-operator baseline writes to.
+ */
+export function plainStoreCreationCode(): Uint8Array {
+  return creationCodeOfArtifact(PLAIN_STORE_ARTIFACT_PATH);
+}
 
 export interface LocalEvmNode {
   readonly url: string;

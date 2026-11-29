@@ -32,6 +32,11 @@
  *   Run phases and progress events   -> AresRunPhase, AresRunEvent
  *   Burn-on-source (Protocol Migration) -> ISourceLedgerAnchor.decommission,
  *                                       SourceDecommission
+ *   Proof format of a view           -> ProofFormat, proofFormatOf,
+ *                                       EntryNotarization,
+ *                                       notarizationDigest
+ *   Migration detail of the escrow   -> MigrationDetail, migrationDetailOf,
+ *                                       EscrowDeployment.migrationDetail
  *
  * The protocol core above is ledger-free and asynchronous only at its
  * three ledger ports (ILedgerReader, ISourceLedgerAnchor, ITargetLedger),

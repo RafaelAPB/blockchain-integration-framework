@@ -83,6 +83,10 @@ export interface JsonRpcTargetLedgerOptions {
   readonly fallbackGasLimit?: bigint;
   /** The blocks a receipt must be under before it is taken as final; one when omitted. */
   readonly confirmations?: number;
+  /** How many times a receipt is read before the transaction is reported unconfirmed; 200 when omitted. */
+  readonly receiptAttempts?: number;
+  /** The pause between two readings of a receipt, in milliseconds; 50 when omitted. */
+  readonly receiptPauseMs?: number;
   /** The gas limit of a stage transaction, sent without an estimate; one million when omitted. */
   readonly stageGasLimit?: bigint;
   readonly fetchImpl?: FetchLike;
@@ -181,6 +185,8 @@ export class JsonRpcTargetLedger implements ITargetLedger {
       gasPrice: options.gasPrice,
       fallbackGasLimit: options.fallbackGasLimit,
       confirmations: options.confirmations,
+      receiptAttempts: options.receiptAttempts,
+      receiptPauseMs: options.receiptPauseMs,
       fetchImpl: options.fetchImpl,
       timeoutMs: options.timeoutMs,
     });
@@ -205,6 +211,8 @@ export class JsonRpcTargetLedger implements ITargetLedger {
       gasPrice: options.gasPrice,
       fallbackGasLimit: options.fallbackGasLimit,
       confirmations: options.confirmations,
+      receiptAttempts: options.receiptAttempts,
+      receiptPauseMs: options.receiptPauseMs,
       fetchImpl: options.fetchImpl,
       timeoutMs: options.timeoutMs,
     });

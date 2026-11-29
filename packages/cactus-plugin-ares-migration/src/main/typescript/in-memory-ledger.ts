@@ -22,9 +22,13 @@ import {
   viewHeaderDigest,
 } from "./ledger-reader";
 import { MerkleProof, MerkleTree, buildMerkleTree } from "./merkle";
-import { AresConfig } from "./ares-cfg";
-import { MemberKeyPair, signDigestHex } from "./crypto";
-import { assertCutOffConfirmed } from "./ledger-reader";
+import { AresConfig, digestConfig, proofFormatOf } from "./ares-cfg";
+import { MemberKeyPair, notarizationDigest, signDigestHex } from "./crypto";
+import {
+  AresExtractionError,
+  EntryNotarization,
+  assertCutOffConfirmed,
+} from "./ledger-reader";
 
 /**
  * A state of one visibility tree at one height. Every state the ledger
@@ -73,6 +77,14 @@ interface ReaderOptions {
   readonly readerId: string;
   readonly keyPair: MemberKeyPair;
   readonly visibility: ReaderVisibility;
+  /**
+   * The key pair of the notary the reader notarizes with: a reader that
+   * holds it signs every entry of the views it extracts under the proof
+   * format "notarization". The notary is a party of its own, distinct from
+   * the members: the process that reads the source on behalf of the
+   * migration and signs what it reads.
+   */
+  readonly notary?: MemberKeyPair;
 }
 
 /**
@@ -253,7 +265,9 @@ export class InMemoryLedger implements ISourceLedgerAnchor {
 
   /**
    * Creates a reader (Consortium A) over this ledger with the given
-   * visibility. The reader signs its view headers with its own key pair.
+   * visibility. The reader signs its view headers with its own key pair;
+   * given the notary's key pair too, it notarizes the entries of the views
+   * it extracts under the proof format "notarization".
    */
   public createReader(options: ReaderOptions): ILedgerReader {
     return new InMemoryLedgerReader(this, options);
@@ -278,11 +292,19 @@ class InMemoryLedgerReader implements ILedgerReader {
    * Algorithm 2 (extractView): reads every key of the scope visible to this
    * reader at the cut-off height (partial views when the visibility is a
    * collection), commits the view by a Merkle root and signs the header.
+   * Each entry carries the proof of the configuration's format: its Merkle
+   * inclusion proof, or the notary's signature over the entry under the
+   * height and the state root of the header, on this ledger, in the run of
+   * the configuration (digest(cfg), which the reader knows here, as it is
+   * handed the configuration it extracts for).
    */
   public async extractView(cfg: AresConfig): Promise<SignedView> {
     const height = cfg.cutoffHeight;
     // No view of a height the source has not confirmed deep enough.
     assertCutOffConfirmed(cfg, this.ledger.currentHeight);
+    // Set under the notarization format only: a reader that holds no key
+    // pair of the notary refuses to extract a view in that format.
+    const notary = this.notaryFor(cfg);
     const tree = this.ledger.treeFor(height, this.options.visibility);
     const state =
       this.options.visibility.kind === "public"
@@ -306,7 +328,18 @@ class InMemoryLedgerReader implements ILedgerReader {
           `reader ${this.options.readerId}: missing inclusion proof for key ${key}`,
         );
       }
-      entries.push({ key, value, proof });
+      entries.push(
+        notary === undefined
+          ? { key, value, proof }
+          : {
+              key,
+              value,
+              // The Merkle proof is not what proves the entry under the
+              // notarization format: the path is left empty.
+              proof: { key: proof.key, leafHash: proof.leafHash, path: [] },
+              notarization: this.notarize(cfg, tree.root, key, value, notary),
+            },
+      );
     }
     const header: ViewHeader = {
       readerId: this.options.readerId,
@@ -321,5 +354,49 @@ class InMemoryLedgerReader implements ILedgerReader {
       this.options.keyPair.privateKey,
     );
     return { header, signature, entries };
+  }
+
+  /**
+   * The notary the views of `cfg` are proven by: none under the Merkle
+   * format. Under the notarization format it is the key pair the reader
+   * holds, and a reader that holds none refuses the extraction with the
+   * typed {@link AresExtractionError}: it cannot sign a view in that format.
+   */
+  private notaryFor(cfg: AresConfig): MemberKeyPair | undefined {
+    if (proofFormatOf(cfg) !== "notarization") {
+      return undefined;
+    }
+    const notary = this.options.notary;
+    if (notary === undefined) {
+      throw new AresExtractionError(
+        `reader ${this.options.readerId} cannot extract a view in the proof format notarization: it holds no key pair of the notary`,
+      );
+    }
+    return notary;
+  }
+
+  /** The notary's signature over one entry of a view of `cfg`, under the height and the state root of the view's header, on this ledger. */
+  private notarize(
+    cfg: AresConfig,
+    stateRoot: string,
+    key: string,
+    value: string,
+    notary: MemberKeyPair,
+  ): EntryNotarization {
+    return {
+      notaryId: notary.memberId,
+      signature: signDigestHex(
+        notarizationDigest({
+          cfgDigest: digestConfig(cfg),
+          ledgerId: this.ledger.ledgerId,
+          height: cfg.cutoffHeight,
+          stateRoot,
+          notaryId: notary.memberId,
+          key,
+          value,
+        }),
+        notary.privateKey,
+      ),
+    };
   }
 }

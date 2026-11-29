@@ -52,6 +52,12 @@ export interface AresRunState {
   readonly evidence: EvidenceBundle;
   /** The public keyring of the run (members + readers). */
   readonly pubKeyring: PublicKeyring;
+  /**
+   * The public key of the run's notary. Under the proof format
+   * "notarization" the judge re-verifies the views with it, and the check
+   * needs it as the run does; under the other formats it is read by nothing.
+   */
+  readonly notaryPublicKey?: Uint8Array;
   /** Optional escrow snapshot for the escrow-discipline checks. */
   readonly escrow?: EscrowSnapshot;
   /** Optional per-member state machines for the coherence checks. */
@@ -432,7 +438,7 @@ export function checkInvariants(runState: AresRunState): void {
   }
 
   // ---- Judge predicate coherence ---------------------------------------------
-  const report = judgeReport(evidence, pubKeyring);
+  const report = judgeReport(evidence, pubKeyring, runState.notaryPublicKey);
   if (!committed) {
     // Aborts are the legal evidence-producing fallback: A/S/C/F must hold.
     const predicates = report.predicates;

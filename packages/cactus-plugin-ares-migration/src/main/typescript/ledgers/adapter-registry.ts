@@ -128,10 +128,12 @@ export interface ResolveLedgerAdaptersOptions {
   /**
    * The deployment of the migration escrow on the target: its committee and
    * its quorum (the committee and the endorsement quorum of the
-   * configuration). The simulated facades deploy the escrow with it; an
-   * injected facade fronts an escrow that is deployed already, and only the
-   * arming member (the first of the committee) is read off it. Without it
-   * the target holds no escrow, and every escrow call on it is refused.
+   * configuration), and the migration detail it stores the plan's records
+   * at (that of the configuration). The simulated facades deploy the escrow
+   * with it; an injected facade fronts an escrow that is deployed already,
+   * and only the arming member (the first of the committee) is read off it.
+   * Without it the target holds no escrow, and every escrow call on it is
+   * refused.
    */
   readonly escrow?: EscrowDeployment;
 }

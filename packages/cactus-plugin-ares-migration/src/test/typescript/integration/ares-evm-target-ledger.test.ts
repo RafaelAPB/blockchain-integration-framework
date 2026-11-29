@@ -6,8 +6,10 @@
  * suite drives the same contract through the port, with signed transactions
  * and costs read from the receipts.
  *
- * The suite needs anvil (Foundry) on the machine and the compiled escrow
- * (`yarn run build:contracts`); without either it is skipped.
+ * The suite needs anvil (Foundry) on the machine and the compiled contracts
+ * (`yarn run build:contracts`): the escrow, and the plain store the
+ * single-operator baseline writes to. Without anvil or the compiled escrow
+ * it is skipped; with a build older than the plain store it fails.
  */
 
 import { existsSync } from "fs";
@@ -46,7 +48,7 @@ import {
   escrowCreationCode,
   findAnvil,
   fund,
-  kvStoreCreationCode,
+  plainStoreCreationCode,
   startLocalEvmNode,
 } from "../utils/local-evm-node";
 import { buildEscrowFixture } from "../utils/escrow-fixture";
@@ -99,6 +101,21 @@ describeWithNode("Target ledger on a local EVM node", () => {
     );
     expect(deployed.receipt.status).toBe("success");
     return deployed.ledger;
+  }
+
+  /** Deploys the plain store of the baseline on the node, with the writer as its operator. */
+  async function deployPlainStore(): Promise<JsonRpcKvStore> {
+    const deployed = await JsonRpcKvStore.deploy(
+      {
+        ledgerId: "evm-local-kv",
+        url: node.url,
+        chainId: LOCAL_CHAIN_ID,
+        writer,
+      },
+      plainStoreCreationCode(),
+    );
+    expect(deployed.receipt.status).toBe("success");
+    return deployed.store;
   }
 
   type Plan = (typeof fixture.cases)[number];
@@ -476,15 +493,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
 
   test("the single-operator baseline on the node: one transaction per key, no escrow", async () => {
     const protocol = protocolOver(signers);
-    const deployed = await JsonRpcKvStore.deploy(
-      {
-        ledgerId: "evm-local-kv",
-        url: node.url,
-        chainId: LOCAL_CHAIN_ID,
-        writer,
-      },
-      kvStoreCreationCode(),
-    );
+    const store = await deployPlainStore();
     const events: string[] = [];
     await runBaselineMigration({
       source: {
@@ -492,7 +501,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
         readState: async (at) =>
           new Map(Object.entries(protocol.ledger.publicStateAt(at))),
       },
-      target: deployed.store,
+      target: store,
       height: 1,
       observer: (event) => {
         events.push(event.type);
@@ -505,13 +514,61 @@ describeWithNode("Target ledger on a local EVM node", () => {
       "write-finished",
     ]);
     // The store holds the state; one transaction per key, with its receipt.
-    expect(await deployed.store.get("k1")).toBe("value-1");
-    expect(await deployed.store.get("k2")).toBe("value-2");
-    expect(await deployed.store.get("absent")).toBe("");
-    expect(deployed.store.writeReceipts()).toHaveLength(2);
-    for (const receipt of deployed.store.writeReceipts()) {
+    expect(await store.get("k1")).toBe("value-1");
+    expect(await store.get("k2")).toBe("value-2");
+    expect(await store.get("absent")).toBe("");
+    expect(store.writeReceipts()).toHaveLength(2);
+    for (const receipt of store.writeReceipts()) {
       expect(receipt.status).toBe("success");
       expect(receipt.gasUsed).toBeGreaterThan(0n);
     }
+  }, 60_000);
+
+  /**
+   * What one put of the plain store may cost at most, derived from
+   * AresPlainStore for a key of at most 31 bytes and a value of 32 bytes.
+   * The first put of a store is the dearest one, so it is the one bounded:
+   *
+   *   the intrinsic gas of a transaction                          21,000
+   *   the calldata: 196 bytes at 16 each, every byte non-zero      3,136
+   *     (the selector, the two offsets, the two lengths, the key and
+   *     the value, each in words of 32 bytes; a zero byte costs 4)
+   *   the storage, with every slot cold:
+   *     the marker of the key: read, then written from zero        22,100
+   *     the tallies of the keys and of the puts: read, then
+   *       written from zero, then read and written again           22,300
+   *     the head of the value: read, then written from zero        22,100
+   *     the data of the value (32 bytes: one slot), written
+   *       unread                                                   22,100
+   *                                                                ------
+   *                                                                88,600
+   *   a margin for the rest: the event, the hashes of the two slots
+   *     of the key and of the topic of the event, the copying (under
+   *     4,000 on anvil)                                              6,000
+   *
+   * A put after the first does not write the tallies from zero (2,900
+   * instead of 20,000), and changes the data of the value rather than
+   * setting it, so it costs less than the first. On anvil the first put
+   * costs 115,053 and the second 40,252.
+   */
+  const PUT_GAS_LIMIT = 21_000 + 3_136 + 88_600 + 6_000;
+
+  test("the plain store of the baseline: a put stays below what its storage makes it cost, and a second put of a key costs less than the first", async () => {
+    const store = await deployPlainStore();
+    const key = "acct:00000000001";
+    const first = "abcdefghijklmnopqrstuvwxyzabcdef";
+    const second = "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF";
+    await store.put(key, first);
+    await store.put(key, second);
+    // The store holds the second value of the key.
+    expect(await store.get(key)).toBe(second);
+    const [firstPut, secondPut] = store.writeReceipts();
+    if (firstPut === undefined || secondPut === undefined) {
+      throw new Error("evm: the store kept no receipt for its puts");
+    }
+    expect(firstPut.status).toBe("success");
+    expect(secondPut.status).toBe("success");
+    expect(firstPut.gasUsed).toBeLessThan(BigInt(PUT_GAS_LIMIT));
+    expect(secondPut.gasUsed).toBeLessThan(firstPut.gasUsed);
   }, 60_000);
 });

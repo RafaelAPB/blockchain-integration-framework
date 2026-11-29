@@ -4,13 +4,20 @@
  * asynchronous seam implementations), per-phase latency derived from the
  * run's typed events, the invariant guardrail in a twin run outside every
  * timed window, on-chain cost accounting from the simulated facades, judge
- * verification timing, burn-on-source and oracle post-conditions, and JSON
- * report emission under reports/eval/.
+ * verification timing, burn-on-source and oracle post-conditions, the
+ * statistics of a cell over its measured runs, and JSON report emission
+ * under local/reports/eval/ at the root of the repository (defaultReportDir).
  *
  * Every clock reading is process.hrtime.bigint(): nanoseconds on a
  * monotonic clock, converted to milliseconds only when reported. Phases are
  * never inferred from the order of observer calls: the run stamps each of
  * its own typed phase events.
+ *
+ * A cell is measured by its runs after its warm-up runs, which are
+ * discarded; several cells run through interleavedOrder, a seeded shuffle
+ * of the measured runs of all the cells once their warm-up runs are over.
+ * The statistics of a cell (median, interval of the median, coefficient of
+ * variation, staging per call) come from eval-statistics.ts.
  *
  * Nothing here asserts; the eval suites assert against the returned
  * structures so the same driver can serve the demo transcripts later.
@@ -54,6 +61,14 @@ import {
   checkOracleLiveness,
   reestablishOracleRoles,
 } from "../../../main/typescript/ledgers/oracle-scenario";
+import {
+  EvalSlot,
+  FigureStatistics,
+  interleavedOrder,
+  medianOf,
+  percentileOf,
+  statisticsOf,
+} from "./eval-statistics";
 
 /** Monotonic clock reading in nanoseconds. */
 export function hrtimeNs(): bigint {
@@ -67,17 +82,22 @@ function nsToMs(nanoseconds: bigint): number {
 
 /**
  * Runs one awaited seam call and records its duration (also when it
- * rejects), so instrumentation never swallows a port failure.
+ * rejects), so instrumentation never swallows a port failure. A call whose
+ * duration matters on its own passes `durations` as well, and the call
+ * appends to it.
  */
 async function timedCall<T>(
   stats: CallStats,
   call: () => Promise<T>,
+  durations?: number[],
 ): Promise<T> {
   const start = hrtimeNs();
   try {
     return await call();
   } finally {
-    record(stats, nsToMs(hrtimeNs() - start));
+    const elapsedMs = nsToMs(hrtimeNs() - start);
+    record(stats, elapsedMs);
+    durations?.push(elapsedMs);
   }
 }
 
@@ -108,18 +128,21 @@ function record(stats: CallStats, elapsedMs: number): void {
   stats.maxMs = Math.max(stats.maxMs, elapsedMs);
 }
 
-/** Wraps a target ledger, timing the escrow's four entry points individually. */
+/** Wraps a target ledger, timing the escrow's entry points individually, and keeping the duration of every stage call on its own. */
 export function instrumentTarget(target: ITargetLedger): {
   readonly target: ITargetLedger;
   readonly arm: CallStats;
   readonly stage: CallStats;
   readonly approve: CallStats;
   readonly commit: CallStats;
+  /** The duration in milliseconds of every stage call, in the order of the calls. */
+  readonly stageDurations: readonly number[];
 } {
   const arm = newCallStats();
   const stage = newCallStats();
   const approve = newCallStats();
   const commit = newCallStats();
+  const stageDurations: number[] = [];
   const wrapped: ITargetLedger = {
     ledgerId: target.ledgerId,
     arm: (memberId, cStar, dStar, leafCount, depth) =>
@@ -127,7 +150,11 @@ export function instrumentTarget(target: ITargetLedger): {
         target.arm(memberId, cStar, dStar, leafCount, depth),
       ),
     stage: (cStar, dStar, transaction) =>
-      timedCall(stage, () => target.stage(cStar, dStar, transaction)),
+      timedCall(
+        stage,
+        () => target.stage(cStar, dStar, transaction),
+        stageDurations,
+      ),
     approve: (memberId, cStar, dStar) =>
       timedCall(approve, () => target.approve(memberId, cStar, dStar)),
     commit: (commitRecord) =>
@@ -148,7 +175,7 @@ export function instrumentTarget(target: ITargetLedger): {
     isCommitted: () => target.isCommitted(),
     activationCount: () => target.activationCount(),
   };
-  return { target: wrapped, arm, stage, approve, commit };
+  return { target: wrapped, arm, stage, approve, commit, stageDurations };
 }
 
 /** Wraps a ledger reader, timing extractView calls. */
@@ -201,8 +228,12 @@ export function instrumentAnchor(anchor: ISourceLedgerAnchor): {
 
 /** Parsed evaluation variables (env-parameterized). */
 export interface EvalEnvVariables extends EvalScenarioVariables {
-  /** RUNS: repetitions per cell; the report carries the median. */
+  /** RUNS: measured runs per cell; the report carries the statistics over them. */
   readonly runs: number;
+  /** WARMUP: warm-up runs per cell, executed and discarded; 0 by default. */
+  readonly warmups: number;
+  /** SEED: the seed of the order in which the runs of several cells are executed. */
+  readonly seed: number;
 }
 
 function intEnv(name: string, fallback: number, minimum: number): number {
@@ -219,11 +250,14 @@ function intEnv(name: string, fallback: number, minimum: number): number {
   return parsed;
 }
 
+/** The seed of the execution order when the environment names none. */
+export const DEFAULT_EVAL_SEED = 1;
+
 /**
- * Reads KEYS / CONTRACTS / N / QUORUM / RUNS / CONFLICTS / ABORT_AT from the
- * environment. Defaults: KEYS=10, CONTRACTS=1, N=1, QUORUM=1 (2 when N >= 3,
- * the paper's worked example), RUNS=1, and both stretch knobs OFF
- * (flag-gated, off by default).
+ * Reads KEYS / CONTRACTS / N / QUORUM / RUNS / WARMUP / SEED / CONFLICTS /
+ * ABORT_AT from the environment. Defaults: KEYS=10, CONTRACTS=1, N=1,
+ * QUORUM=1 (2 when N >= 3, the paper's worked example), RUNS=1, WARMUP=0,
+ * SEED=1, and both stretch knobs OFF (flag-gated, off by default).
  */
 export function readEvalEnvVars(direction: EvalDirection): EvalEnvVariables {
   const abortRaw = process.env.ABORT_AT;
@@ -237,6 +271,8 @@ export function readEvalEnvVars(direction: EvalDirection): EvalEnvVariables {
     committeeSize,
     quorumSize: intEnv("QUORUM", committeeSize >= 3 ? 2 : 1, 1),
     runs: intEnv("RUNS", 1, 1),
+    warmups: intEnv("WARMUP", 0, 0),
+    seed: intEnv("SEED", DEFAULT_EVAL_SEED, 0),
     conflicts: intEnv("CONFLICTS", 0, 0),
     abortAt,
   };
@@ -280,6 +316,13 @@ export interface EvalRunResult {
     readonly stagedTxCount: number;
     readonly keysPerSecond: number;
     readonly stagedTxPerSecond: number;
+  };
+  /** Staging per call of the run: the duration of each stage call, in milliseconds. */
+  readonly stageCall: {
+    readonly count: number;
+    readonly medianMs: number | null;
+    readonly p95Ms: number | null;
+    readonly maxMs: number | null;
   };
   readonly costs: {
     readonly targetTxCount: number;
@@ -366,23 +409,51 @@ export interface EvalGuardrailResult {
 }
 
 export interface EvalCellOptions {
-  /** Repeat the cell this many times (env RUNS); the report keeps the median. */
+  /** Repeat the cell this many times (env RUNS); the report keeps the statistics over the measured runs. */
   readonly runs: number;
+  /**
+   * Warm-up runs per cell, executed before the measured ones and
+   * discarded (env WARMUP; 0 by default). They warm the caches of the
+   * process and of the node, so that the first measured run is not slower
+   * for a reason that has nothing to do with the cell.
+   */
+  readonly warmups?: number;
+  /**
+   * The seed of the order in which the runs of several cells are executed
+   * (env SEED; DEFAULT_EVAL_SEED by default): the warm-up runs first, then
+   * the measured runs, each group shuffled.
+   */
+  readonly seed?: number;
   /**
    * The invariant guardrail. `true` (the default) runs one guarded twin run
    * per cell through checkInvariants; a function runs the twin through that
    * check instead; `false` runs no twin. The timed runs are never guarded.
    */
   readonly guardrail?: boolean | EvalGuardrail;
-  /** Where to write the JSON report (default reports/eval). */
+  /** Where to write the JSON report (default local/reports/eval of the repository). */
   readonly reportDir?: string;
   /** Whether to write the JSON report (default true). */
   readonly writeReport?: boolean;
 }
 
+/** The figures of a cell over its measured runs, by name: a phase, a throughput, a verifier, a cost. */
+export type EvalFigures = Readonly<Record<string, FigureStatistics>>;
+
 export interface EvalCellResult {
   readonly variables: EvalEnvVariables;
+  /** The warm-up runs of the cell, executed and discarded. */
+  readonly warmups: number;
   readonly runs: readonly EvalRunResult[];
+  /**
+   * The order in which the slots of the sweep ran: those of this cell and
+   * of the cells it was run with. The index is that of a warm-up run or of
+   * a measured run of its cell.
+   */
+  readonly order: readonly EvalSlot[];
+  /** The runs the statistics rest on: the committed runs, or the aborted ones of a cell that is meant to abort. */
+  readonly measuredRuns: number;
+  /** The statistics of every figure of the cell over its measured runs. */
+  readonly statistics: EvalFigures;
   readonly median: {
     readonly totalMs: number;
     readonly keysPerSecond: number;
@@ -394,17 +465,6 @@ export interface EvalCellResult {
   readonly guardrail: EvalGuardrailResult | null;
   readonly reportPath: string | null;
   readonly notes: readonly string[];
-}
-
-function medianOf(values: readonly number[]): number {
-  if (values.length === 0) {
-    return 0;
-  }
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1
-    ? sorted[mid]
-    : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 function committedOutcome(
@@ -682,6 +742,18 @@ async function measureOneRun(
           ? stagedCount / (targetTimed.stage.totalMs / 1_000)
           : 0,
     },
+    stageCall: {
+      count: targetTimed.stageDurations.length,
+      medianMs:
+        targetTimed.stageDurations.length === 0
+          ? null
+          : medianOf(targetTimed.stageDurations),
+      p95Ms: percentileOf(targetTimed.stageDurations, 0.95),
+      maxMs:
+        targetTimed.stageDurations.length === 0
+          ? null
+          : targetTimed.stage.maxMs,
+    },
     costs: {
       targetTxCount,
       targetWrittenBytes,
@@ -791,10 +863,10 @@ function equalsState(
   return true;
 }
 
-/** Default report directory: <package>/reports/eval. */
-function defaultReportDir(): string {
-  // src/test/typescript/utils -> four levels up is the package root.
-  return path.resolve(__dirname, "../../../../reports/eval");
+/** The directory of the reports by default: local/reports/eval at the root of the repository, outside every source tree of it. */
+export function defaultReportDir(): string {
+  // src/test/typescript/utils -> six levels up is the root of the repository.
+  return path.resolve(__dirname, "../../../../../../local/reports/eval");
 }
 
 /** Builds the report file name for one matrix cell. */
@@ -804,88 +876,217 @@ export function evalReportFileName(vars: EvalEnvVariables): string {
   return `${vars.direction}-K${vars.keys}-C${vars.contracts}-N${vars.committeeSize}-Q${vars.quorumSize}${stretch}${abort}.json`;
 }
 
+/** The status a cell is meant to end in: aborted when ABORT_AT is set, committed otherwise. */
+function expectedStatusOf(vars: EvalEnvVariables): "committed" | "aborted" {
+  return vars.abortAt === undefined ? "committed" : "aborted";
+}
+
 /**
- * Drives one evaluation cell: builds a FRESH scenario per run (a completed
- * migration burns its source), executes it in-process, times it, evaluates
- * the post-conditions, runs the guarded twin when the guardrail is enabled,
- * and writes reports/eval/<direction>-<vars>.json.
+ * The figures of one cell: for every measured run of the cell, one value
+ * per figure. A cost the ledgers of the cell do not report (gas, on
+ * Fabric) is a figure of no run.
  */
+function figuresOf(
+  runs: readonly EvalRunResult[],
+  measured: readonly EvalRunResult[],
+): Record<string, readonly number[]> {
+  const values = (figure: (run: EvalRunResult) => number): number[] =>
+    measured.map(figure);
+  const figures: Record<string, readonly number[]> = {
+    agreeMs: values((run) => run.phaseLatencyMs.agree),
+    extractMs: values((run) => run.phaseLatencyMs.extract),
+    consolidateMs: values((run) => run.phaseLatencyMs.consolidate),
+    endorseCStarMs: values((run) => run.phaseLatencyMs.endorseCStar),
+    endorseDStarMs: values((run) => run.phaseLatencyMs.endorseDStar),
+    stageMs: values((run) => run.phaseLatencyMs.stage),
+    approveMs: values((run) => run.phaseLatencyMs.approve),
+    approvalRoundMs: values((run) => run.phaseLatencyMs.approvalRound),
+    commitMs: values((run) => run.phaseLatencyMs.commit),
+    migrationOtherMs: values((run) => run.phaseLatencyMs.migrationOther),
+    totalMs: values((run) => run.phaseLatencyMs.total),
+    keysPerSecond: values((run) => run.throughputs.keysPerSecond),
+    stagedTxPerSecond: values((run) => run.throughputs.stagedTxPerSecond),
+    judgeVerificationMs: values((run) => run.judge.verificationMs),
+    judgeBlameMs: values((run) => run.judge.blameMs),
+  };
+  // Staging per call and gas: over the runs that have them.
+  const stagedRuns = measured.filter((run) => run.stageCall.count > 0);
+  if (stagedRuns.length > 0) {
+    figures.stageCallMedianMs = stagedRuns.map(
+      (run) => run.stageCall.medianMs ?? 0,
+    );
+    figures.stageCallP95Ms = stagedRuns.map((run) => run.stageCall.p95Ms ?? 0);
+  }
+  const gas = measured.map((run) => run.costs.targetGasTotal);
+  if (gas.every((value): value is number => value !== null)) {
+    figures.targetGasTotal = gas;
+  }
+  return figures;
+}
+
+/**
+ * Drives several cells of one sweep: the warm-up runs of every cell run
+ * first and are discarded, then every measured run of every cell runs
+ * once, in an order shuffled under the seed, so that a drift of the
+ * machine does not align with a cell. A slot builds a fresh scenario (a
+ * completed migration burns its source), executes it in-process, times
+ * it, and checks it on its post-conditions; the guardrail runs once per
+ * cell, in a twin outside every timed run. Each cell gets its report,
+ * local/reports/eval/<direction>-<vars>.json, which carries the order of
+ * the whole sweep. The results come back in the order of the cells.
+ */
+export async function runEvalCells(
+  cells: readonly EvalEnvVariables[],
+  options: EvalCellOptions,
+): Promise<EvalCellResult[]> {
+  if (cells.length === 0) {
+    throw new Error("runEvalCells: a sweep has at least one cell");
+  }
+  const names = cells.map(evalReportFileName);
+  const duplicate = names.find((name, index) => names.indexOf(name) !== index);
+  if (duplicate !== undefined) {
+    throw new Error(
+      `runEvalCells: two cells would write the same report (${duplicate})`,
+    );
+  }
+  const runsPerCell = options.runs;
+  const warmups = options.warmups ?? 0;
+  const seed = options.seed ?? DEFAULT_EVAL_SEED;
+  if (!Number.isInteger(runsPerCell) || runsPerCell < 1) {
+    throw new Error(`runEvalCells: runs must be an integer >= 1`);
+  }
+  if (!Number.isInteger(warmups) || warmups < 0) {
+    throw new Error(`runEvalCells: warmups must be an integer >= 0`);
+  }
+
+  const order = interleavedOrder(cells.length, runsPerCell, warmups, seed);
+  const measuredByCell: EvalRunResult[][] = cells.map(() => []);
+  for (const slot of order) {
+    const vars = cells[slot.cell] as EvalEnvVariables;
+    const outcome = await measureOneRun(
+      await buildEvalScenario(vars),
+      slot.index,
+    );
+    if (!slot.warmup) {
+      (measuredByCell[slot.cell] as EvalRunResult[]).push(outcome);
+    }
+  }
+  // The runs of a cell are reported by their index; the order in which they
+  // ran is the sweep's, and is reported with them.
+  for (const measured of measuredByCell) {
+    measured.sort((a, b) => a.runIndex - b.runIndex);
+  }
+
+  const guardrailOption = options.guardrail ?? true;
+  const reportDir = options.reportDir ?? defaultReportDir();
+  const results: EvalCellResult[] = [];
+  for (const [index, vars] of cells.entries()) {
+    const runs = measuredByCell[index] as EvalRunResult[];
+    const guardrail =
+      guardrailOption === false
+        ? null
+        : await runGuardedTwin(
+            vars,
+            guardrailOption === true ? checkInvariants : guardrailOption,
+          );
+
+    // The statistics rest on the runs that ended as the cell is meant to
+    // end: a committed run in a cell meant to abort, or the reverse, is a
+    // failure of the cell, and the suite that reads the report asserts it.
+    const expected = expectedStatusOf(vars);
+    const measuredRuns = runs.filter((run) => run.status === expected);
+    const statistics: EvalFigures = Object.fromEntries(
+      Object.entries(figuresOf(runs, measuredRuns)).map(([figure, values]) => [
+        figure,
+        statisticsOf(values),
+      ]),
+    );
+    const median = {
+      totalMs: statistics.totalMs?.median ?? 0,
+      keysPerSecond: statistics.keysPerSecond?.median ?? 0,
+      stageMs: statistics.stageMs?.median ?? 0,
+      commitMs: statistics.commitMs?.median ?? 0,
+      judgeVerificationMs: statistics.judgeVerificationMs?.median ?? 0,
+    };
+
+    const notes: string[] = [
+      "ledgers: in-process simulated facades over the documented connector wire shapes (real-ledger runs are the CI follow-up)",
+      "committee: in-process assembly of endorsements (documented deviation from the multi-process consortium)",
+      "use case: SATP oracle migration - content-addressed records + nonce migrate; ORACLE_ROLE re-grant at redeploy is simulated (TODO-MVP)",
+      "timing: process.hrtime.bigint(); phases come from the run's typed events; the invariant guardrail runs in one twin run per cell, outside the timed runs",
+      `statistics: ${measuredRuns.length} measured runs after ${warmups} warm-up runs; the median of every figure, its 95% interval by order statistics and its coefficient of variation; staging per call with its median and its 95th percentile`,
+      `order: the warm-up runs of the sweep ran first and the measured runs after them, each group shuffled under seed ${seed}, so that the runs of a cell did not follow one another`,
+    ];
+    if (vars.conflicts > 0) {
+      notes.push(
+        `CONFLICTS=${vars.conflicts}: fabricated views are expected to be REJECTED at acceptance (Invariant 2); ` +
+          `per-conflict decision latency needs a dual-visibility source (follow-up); ` +
+          `requires N >= 2 so an honest quorum remains alongside the Byzantine reader`,
+      );
+    }
+    if (vars.abortAt !== undefined) {
+      notes.push(
+        `ABORT_AT=${vars.abortAt}: the run is expected to abort; timing measures time-to-abort`,
+      );
+    }
+
+    const reportPath =
+      options.writeReport === false
+        ? null
+        : path.join(reportDir, evalReportFileName(vars));
+    if (reportPath !== null) {
+      mkdirSync(reportDir, { recursive: true });
+      writeFileSync(
+        reportPath,
+        JSON.stringify(
+          {
+            meta: {
+              generatedAt: new Date().toISOString(),
+              useCase: "satp-oracle",
+              variables: vars,
+              runs: runsPerCell,
+              warmups,
+              seed,
+              order,
+              guardrail: guardrail !== null,
+            },
+            runs,
+            measuredRuns: measuredRuns.length,
+            statistics,
+            median,
+            guardrail,
+            notes,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+    results.push({
+      variables: vars,
+      warmups,
+      runs,
+      order,
+      measuredRuns: measuredRuns.length,
+      statistics,
+      median,
+      guardrail,
+      reportPath,
+      notes,
+    });
+  }
+  return results;
+}
+
+/** Drives one cell: runEvalCells with that cell alone, in the order of its slots. */
 export async function runEvalCell(
   vars: EvalEnvVariables,
   options: EvalCellOptions,
 ): Promise<EvalCellResult> {
-  const runs: EvalRunResult[] = [];
-  for (let runIndex = 0; runIndex < options.runs; runIndex += 1) {
-    runs.push(await measureOneRun(await buildEvalScenario(vars), runIndex));
+  const [cell] = await runEvalCells([vars], options);
+  /* c8 ignore next 3: one cell in, one result out. */
+  if (cell === undefined) {
+    throw new Error("runEvalCell: no result for the cell");
   }
-  // The guardrail runs once per cell, in a twin run outside every timed one.
-  const guardrailOption = options.guardrail ?? true;
-  const guardrail =
-    guardrailOption === false
-      ? null
-      : await runGuardedTwin(
-          vars,
-          guardrailOption === true ? checkInvariants : guardrailOption,
-        );
-
-  const committedRuns = runs.filter((run) => run.status === "committed");
-  const median = {
-    totalMs: medianOf(committedRuns.map((run) => run.phaseLatencyMs.total)),
-    keysPerSecond: medianOf(
-      committedRuns.map((run) => run.throughputs.keysPerSecond),
-    ),
-    stageMs: medianOf(committedRuns.map((run) => run.phaseLatencyMs.stage)),
-    commitMs: medianOf(committedRuns.map((run) => run.phaseLatencyMs.commit)),
-    judgeVerificationMs: medianOf(
-      committedRuns.map((run) => run.judge.verificationMs),
-    ),
-  };
-
-  const notes: string[] = [
-    "ledgers: in-process simulated facades over the documented connector wire shapes (real-ledger runs are the CI follow-up)",
-    "committee: in-process assembly of endorsements (documented deviation from the multi-process consortium)",
-    "use case: SATP oracle migration - content-addressed records + nonce migrate; ORACLE_ROLE re-grant at redeploy is simulated (TODO-MVP)",
-    "timing: process.hrtime.bigint(); phases come from the run's typed events; the invariant guardrail runs in one twin run per cell, outside the timed runs",
-  ];
-  if (vars.conflicts > 0) {
-    notes.push(
-      `CONFLICTS=${vars.conflicts}: fabricated views are expected to be REJECTED at acceptance (Invariant 2); ` +
-        `per-conflict decision latency needs a dual-visibility source (follow-up); ` +
-        `requires N >= 2 so an honest quorum remains alongside the Byzantine reader`,
-    );
-  }
-  if (vars.abortAt !== undefined) {
-    notes.push(
-      `ABORT_AT=${vars.abortAt}: the run is expected to abort; timing measures time-to-abort`,
-    );
-  }
-
-  const reportDir = options.reportDir ?? defaultReportDir();
-  const reportPath =
-    options.writeReport === false
-      ? null
-      : path.join(reportDir, evalReportFileName(vars));
-  if (reportPath !== null) {
-    mkdirSync(reportDir, { recursive: true });
-    writeFileSync(
-      reportPath,
-      JSON.stringify(
-        {
-          meta: {
-            generatedAt: new Date().toISOString(),
-            useCase: "satp-oracle",
-            variables: vars,
-            guardrail: guardrail !== null,
-          },
-          runs,
-          median,
-          guardrail,
-          notes,
-        },
-        null,
-        2,
-      ),
-    );
-  }
-  return { variables: vars, runs, median, guardrail, reportPath, notes };
+  return cell;
 }

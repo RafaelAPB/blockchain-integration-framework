@@ -1,9 +1,11 @@
-# Foundry project of the Ares migration plugin: builds and tests the Solidity
-# escrow (src/main/typescript/contracts/AresEscrow.sol) against the
+# Foundry project of the Ares migration plugin: builds the Solidity escrow
+# (src/main/typescript/contracts/AresEscrow.sol) and the plain store it is
+# measured against (AresPlainStore.sol), and tests the escrow against the
 # differential fixtures that the protocol core and the chaincode also read.
 #
 #   forge build      compile the contracts (artifacts under dist/foundry)
-#   forge test       run the escrow tests
+#   forge test       run the escrow tests; the gas of a stage by cause is
+#                    printed with -vvvv
 #
 # The sources stay where the TypeScript toolchain expects them; only the
 # build output moves, into the git-ignored dist/ directory. The compiler is

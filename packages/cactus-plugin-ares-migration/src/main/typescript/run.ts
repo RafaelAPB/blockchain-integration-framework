@@ -29,6 +29,11 @@
  * merge the same views. A member that published no view, or two different
  * ones, is named in the evidence.
  *
+ * The views are accepted in the proof format of the configuration: by
+ * Merkle inclusion proofs, or - under "notarization" - by the signature of
+ * the notary, a party distinct from the members, over every entry. The
+ * notary's public key is the run's `notaryPublicKey` option.
+ *
  * Asynchronous at the edges only: the ledger ports (ILedgerReader,
  * ISourceLedgerAnchor, ITargetLedger) answer with promises and are awaited
  * here, while every protocol decision in between stays a synchronous pure
@@ -43,7 +48,14 @@
  * ILedgerReader / ISourceLedgerAnchor / ITargetLedger ports.
  */
 
-import { AresConfig, digestConfig, validateAresConfig } from "./ares-cfg";
+import {
+  AresConfig,
+  MigrationDetail,
+  digestConfig,
+  migrationDetailOf,
+  proofFormatOf,
+  validateAresConfig,
+} from "./ares-cfg";
 import {
   Endorsement,
   EndorsementEvaluation,
@@ -51,6 +63,7 @@ import {
   PublicKeyring,
   approvalDigest,
   evaluateEndorsements,
+  isPublicKey,
   signDigestHex,
   signEndorsement,
 } from "./crypto";
@@ -315,6 +328,14 @@ export interface AresRunOptions {
    * every transition of the run is invariant-checked.
    */
   readonly invariantObserver?: (state: AresRunState) => void;
+  /**
+   * The public key of the run's notary: the party, distinct from the
+   * members, whose signature proves the entries of a view under the proof
+   * format "notarization" of the configuration. The run refuses, typed,
+   * before any protocol state exists, under that format without a usable
+   * one; under the other formats it is read by nothing.
+   */
+  readonly notaryPublicKey?: Uint8Array;
 }
 
 /**
@@ -420,6 +441,8 @@ export type AresRunOutcome =
        * cannot decommission (the source then stayed live).
        */
       readonly sourceDecommission: SourceDecommission | null;
+      /** How much of each migrated record the escrow stores (the configuration's migration detail). */
+      readonly migrationDetail: MigrationDetail;
     }
   | {
       readonly status: "aborted";
@@ -433,6 +456,8 @@ export type AresRunOutcome =
       readonly evidence: EvidenceBundle;
       readonly targetLedger: ITargetLedger;
       readonly stateMachines: readonly MemberStateMachine[];
+      /** How much of each migrated record the escrow stores (the configuration's migration detail). */
+      readonly migrationDetail: MigrationDetail;
     };
 
 interface AbortDraft {
@@ -473,6 +498,9 @@ export class AresMigrationRun {
   // gave a budget to.
   private members: readonly MemberRuntime[];
   private readonly keyring: PublicKeyring;
+  // The notary's public key: what the entries of a view verify under, in
+  // the proof format "notarization" of the configuration.
+  private readonly notaryPublicKey: Uint8Array | undefined;
   private readonly anchor: ISourceLedgerAnchor;
   private readonly targetLedger: ITargetLedger;
   private readonly rounds: QuorumRoundPolicy;
@@ -540,6 +568,7 @@ export class AresMigrationRun {
     this.cfgDigest = digestConfig(options.config);
     this.members = options.members;
     this.keyring = options.pubKeyring;
+    this.notaryPublicKey = options.notaryPublicKey;
     this.budgets = budgetsOf(options.budgets);
     this.extractionBudget = new RoundBudget(
       this.budgets.roundMs,
@@ -775,6 +804,7 @@ export class AresMigrationRun {
       targetLedger: this.targetLedger,
       stateMachines: this.stateMachines,
       sourceDecommission: migration.sourceDecommission,
+      migrationDetail: migrationDetailOf(this.config),
     };
   }
 
@@ -935,11 +965,14 @@ export class AresMigrationRun {
     };
     const acceptedViews: SignedView[] = [];
     for (const view of this.runLog.views()) {
+      // The entries are verified in the proof format of the configuration:
+      // under "notarization", against the notary's public key.
       const acceptance = acceptSignedView(
         view,
         this.config,
         commitment,
         this.keyring,
+        this.notaryPublicKey,
       );
       if (acceptance.accepted) {
         acceptedViews.push(view);
@@ -1671,6 +1704,7 @@ export class AresMigrationRun {
     return {
       config: this.config,
       cfgDigest: this.cfgDigest,
+      migrationDetail: migrationDetailOf(this.config),
       configEndorsements: this.produced.configEndorsements,
       acceptedViews: this.produced.acceptedViews,
       rejectedViews: this.produced.rejectedViews,
@@ -1781,6 +1815,7 @@ export class AresMigrationRun {
       evidence,
       targetLedger: this.targetLedger,
       stateMachines: this.stateMachines,
+      migrationDetail: migrationDetailOf(this.config),
     };
   }
 
@@ -1814,10 +1849,22 @@ export class AresMigrationRun {
   /**
    * Fail-closed preflight: a misconfigured runtime (member runtime outside
    * the committee, missing keyring entry, quorum policy referencing a
-   * non-committee identity) must produce a typed error before any protocol
-   * state is created, never a mid-run crash.
+   * non-committee identity, no usable notary key under the notarization
+   * proof format) must produce a typed error before any protocol state
+   * is created, never a mid-run crash.
    */
   private validateRuntimeOrThrow(): void {
+    // The notarization format verifies the entries of every view under the
+    // notary's public key. Without a usable one each of them would fail
+    // acceptance, and every member would answer for what the run lacks.
+    if (
+      proofFormatOf(this.config) === "notarization" &&
+      !isPublicKey(this.notaryPublicKey)
+    ) {
+      throw new AresRunError(
+        "the proof format notarization needs the public key of the notary (the notaryPublicKey option: the 33 or 65 bytes of a secp256k1 public key)",
+      );
+    }
     const committee = new Set(this.config.committee);
     const runtimeIds = new Set<string>();
     for (const member of this.members) {
@@ -1894,6 +1941,10 @@ export class AresMigrationRun {
       config: this.config,
       evidence: await this.assembleEvidence(),
       pubKeyring: this.keyring,
+      // The notary's key, when the run holds one.
+      ...(this.notaryPublicKey === undefined
+        ? {}
+        : { notaryPublicKey: this.notaryPublicKey }),
       // Without a prototype-laden snapshot when the escrow does not answer.
       escrow: await this.readForEvidence(
         () => readEscrowSnapshot(this.evidenceTarget),

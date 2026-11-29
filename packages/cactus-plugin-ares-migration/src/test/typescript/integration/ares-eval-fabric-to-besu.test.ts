@@ -2,20 +2,21 @@
  * Ares evaluation cell: fabric -> besu, use case: migrating the SATP oracle
  * (records + nonce, use-case re-scope 2026-11-17).
  *
- * Env-parameterized (KEYS/CONTRACTS/N/QUORUM/RUNS, stretch CONFLICTS/
- * ABORT_AT off by default; KEYS = number of oracle records). Drives
- * AresMigrationRun.execute() in-process over the ledger adapters (simulated
- * facades by default; n=1 smoke-friendly) and asserts the correctness
- * post-conditions in every run, not just timing: target final state ==
- * identity-mapped source scope, activationCount() == 1, source frozen/
- * MIGRATED, judge verdict clean, escrow committed on the quorum of
+ * Env-parameterized (KEYS/CONTRACTS/N/QUORUM/RUNS/WARMUP/SEED, stretch
+ * CONFLICTS/ABORT_AT off by default; KEYS = number of oracle records).
+ * Drives AresMigrationRun.execute() in-process over the ledger adapters
+ * (simulated facades by default; n=1 smoke-friendly) and asserts the
+ * correctness post-conditions in every run, not just timing: target final
+ * state == identity-mapped source scope, activationCount() == 1, source
+ * frozen/MIGRATED, judge verdict clean, escrow committed on the quorum of
  * approvals and holding the commit record - plus oracle liveness: sampled
  * record ids serve the exact source payloads, the migrated nonce matches
  * the source nonce, and ORACLE_ROLE is re-granted at redeploy.
- * Emits reports/eval/fabric-to-besu-<vars>.json.
+ * Emits local/reports/eval/fabric-to-besu-<vars>.json at the root of the
+ * repository (reportDir of the cell overrides the directory).
  *
  * Matrix sweep example (CI or local):
- *   KEYS=1000 CONTRACTS=1 N=1 QUORUM=1 RUNS=1 \
+ *   KEYS=1000 CONTRACTS=1 N=1 QUORUM=1 RUNS=10 WARMUP=2 \
  *     npx jest src/test/typescript/integration/ares-eval-fabric-to-besu.test.ts \
  *       --config=jest.config-integration.js --runInBand
  */
@@ -70,7 +71,11 @@ function expectCommittedWithCleanPostConditions(run: EvalRunResult): void {
 
 describe(`ares eval: ${vars.direction} (KEYS=${vars.keys} CONTRACTS=${vars.contracts} N=${vars.committeeSize} QUORUM=${vars.quorumSize} RUNS=${vars.runs})`, () => {
   test("migration commits with clean post-conditions and a well-formed report", async () => {
-    const cell = await runEvalCell(vars, { runs: vars.runs });
+    const cell = await runEvalCell(vars, {
+      runs: vars.runs,
+      warmups: vars.warmups,
+      seed: vars.seed,
+    });
 
     // The invariant guardrail ran in one twin run per cell, never inside
     // the timed runs, and its outcome matches the measured runs.
@@ -116,6 +121,6 @@ describe(`ares eval: ${vars.direction} (KEYS=${vars.keys} CONTRACTS=${vars.contr
       expect(run.artifactSizes.viewJsonBytes).toBeGreaterThan(0);
       expect(run.artifactSizes.evidenceJsonBytes).toBeGreaterThan(0);
     }
-    expect(cell.reportPath).toContain(`reports/eval/${vars.direction}-`);
+    expect(cell.reportPath).toContain(`local/reports/eval/${vars.direction}-`);
   });
 });

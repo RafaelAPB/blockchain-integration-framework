@@ -12,7 +12,7 @@ import secp256k1 from "secp256k1";
 import { Secp256k1Keys } from "@hyperledger-cacti/cactus-common";
 import { keccak256Hex } from "./canonical";
 
-/** Key pair of one migration consortium member (or source reader). */
+/** Key pair of one migration consortium member (or source reader, or the notary). */
 export interface MemberKeyPair {
   readonly memberId: string;
   readonly privateKey: Buffer;
@@ -97,7 +97,12 @@ function isSignature(signature: Uint8Array): boolean {
   return signature instanceof Uint8Array && signature.length === 64;
 }
 
-function isPublicKey(publicKey: Uint8Array): boolean {
+/**
+ * Whether `publicKey` has the shape verification accepts: the 33 or 65
+ * bytes of a secp256k1 public key. Anything else never verifies, and fails
+ * closed here instead of passing for a key.
+ */
+export function isPublicKey(publicKey: unknown): publicKey is Uint8Array {
   return (
     publicKey instanceof Uint8Array &&
     (publicKey.length === 33 || publicKey.length === 65)
@@ -163,6 +168,42 @@ export function approvalDigest(
     cStar: cStarDigest,
     dStar: dStarDigest,
     act: "approve",
+  });
+}
+
+/** What a notary signs over: one entry of a view, with what binds it. */
+export interface NotarizedEntry {
+  /** digest(cfg) of the run the view is extracted for. */
+  readonly cfgDigest: string;
+  /** The source ledger the entry was read from. */
+  readonly ledgerId: string;
+  /** The height and the state root of the view's header. */
+  readonly height: number;
+  readonly stateRoot: string;
+  /** The identifier of the notary, as its key pair names it. */
+  readonly notaryId: string;
+  readonly key: string;
+  readonly value: string;
+}
+
+/**
+ * The digest a notary signs to notarize one entry of a view, in the proof
+ * format "notarization": the ledger, the height and the state root of the
+ * view's header, the entry, and the run (digest(cfg)). Domain-separated
+ * like the other signed messages of a run, and bound to all of the above,
+ * so that a notarization stands for one entry of one view of one run, and
+ * replays on no other.
+ */
+export function notarizationDigest(notarized: NotarizedEntry): string {
+  return keccak256Hex({
+    domain: "ares/notarization",
+    cfgDigest: notarized.cfgDigest,
+    ledgerId: notarized.ledgerId,
+    height: notarized.height,
+    stateRoot: notarized.stateRoot,
+    notaryId: notarized.notaryId,
+    key: notarized.key,
+    value: notarized.value,
   });
 }
 

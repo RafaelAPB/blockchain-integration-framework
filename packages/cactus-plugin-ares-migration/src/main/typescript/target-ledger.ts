@@ -36,6 +36,7 @@
  */
 
 import { Endorsement } from "./crypto";
+import { MigrationDetail, migrationDetailOf } from "./ares-cfg";
 import {
   ESCROW_VIOLATIONS,
   EscrowCommitRecord,
@@ -274,6 +275,12 @@ export interface EscrowDeployment {
   readonly committee: readonly string[];
   /** The distinct arms that arm the escrow and approvals a commit needs: Q_e. */
   readonly quorum: number;
+  /**
+   * How much of each migrated record the escrow stores: the migration
+   * detail of the configuration of the run, handed down when the escrow is
+   * deployed. The whole record ("full") when the deployment names none.
+   */
+  readonly migrationDetail?: MigrationDetail;
 }
 
 export interface InMemoryTargetLedgerOptions extends EscrowDeployment {
@@ -286,14 +293,22 @@ export interface InMemoryTargetLedgerOptions extends EscrowDeployment {
  * entry point; the only thing it adds is the screening of malformed
  * arguments (the contract's ABI and the chaincode's parsing do that), so a
  * hostile call is a typed refusal and never a raw TypeError.
+ *
+ * The escrow records the migration detail of its deployment: the level the
+ * plan's records are stored at. It implements the whole record ("full")
+ * only, and a deployment naming another level is refused.
  */
 export class InMemoryTargetLedger implements ITargetLedger {
   public readonly ledgerId: string;
+  private readonly recordedDetail: MigrationDetail;
   private state: EscrowState;
   private activations = 0;
 
   constructor(options: InMemoryTargetLedgerOptions) {
     this.ledgerId = options.ledgerId;
+    // Refused before the escrow exists, like a committee it cannot be
+    // deployed with: the escrow would record a level it does not store.
+    this.recordedDetail = migrationDetailOf(options);
     const created = createEscrow(options.committee, options.quorum);
     if (typeof created === "string") {
       // The deployment is refused before the escrow exists: it cannot be
@@ -468,6 +483,15 @@ export class InMemoryTargetLedger implements ITargetLedger {
    */
   public escrowState(): EscrowState {
     return this.state;
+  }
+
+  /**
+   * The migration detail the escrow was deployed with: how much of each
+   * migrated record it stores. Not part of the port: a plain read for the
+   * simulated ledgers.
+   */
+  public get migrationDetail(): MigrationDetail {
+    return this.recordedDetail;
   }
 
   /** Stores the state of an accepted call; refuses with the name of a rejected one. */

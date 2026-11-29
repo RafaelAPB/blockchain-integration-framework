@@ -1688,6 +1688,7 @@ describe("Coverage of the labels", () => {
     for (const reason of reasons) {
       expect(tests.includes(reason)).toBe(true);
     }
-    expect(reasons.length).toBe(10);
+    // A new rejection reason is named in a test and counted here.
+    expect(reasons.length).toBe(11);
   });
 });

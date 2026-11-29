@@ -15,7 +15,9 @@ import {
   InMemoryTargetLedger,
   MemberKeyPair,
   MemberRuntime,
+  MigrationDetail,
   PlanTransaction,
+  ProofFormat,
   PublicKeyring,
   SignedView,
   StagedPlanTransaction,
@@ -36,6 +38,10 @@ export function makeConfig(opts: {
   readonly fidelityLevel?: FidelityLevel;
   readonly cutoffHeight?: number;
   readonly confirmationBufferDepth?: number;
+  /** The proof format of the views; omitted, the configuration names none (Merkle proofs). */
+  readonly proofFormat?: ProofFormat;
+  /** The migration detail; omitted, the configuration names none (the whole record). */
+  readonly migrationDetail?: MigrationDetail;
 }): AresConfig {
   return {
     migrationId: "migration-ares-1",
@@ -51,6 +57,14 @@ export function makeConfig(opts: {
     fidelityLevel: opts.fidelityLevel ?? "agg",
     identityMap: { alice: "alice-target" },
     escrowCodeDigest: opts.escrowCodeDigest ?? "escrow-code-digest-v1",
+    // A field the test does not name is left out, as a configuration that
+    // sets none carries it: absent, not undefined.
+    ...(opts.proofFormat === undefined
+      ? {}
+      : { proofFormat: opts.proofFormat }),
+    ...(opts.migrationDetail === undefined
+      ? {}
+      : { migrationDetail: opts.migrationDetail }),
   };
 }
 
@@ -69,16 +83,19 @@ export interface CommitteeFixture {
 /**
  * A mock escrow deployed for a committee and its quorum, as the fixture's
  * target is: the members that may approve are the committee, and a commit
- * needs the quorum.
+ * needs the quorum. The migration detail is the whole record unless the
+ * deployment names a level.
  */
 export function makeTarget(
   memberIds: readonly string[],
   quorumSize: number,
+  migrationDetail?: MigrationDetail,
 ): InMemoryTargetLedger {
   return new InMemoryTargetLedger({
     ledgerId: "mock-target",
     committee: memberIds,
     quorum: quorumSize,
+    ...(migrationDetail === undefined ? {} : { migrationDetail }),
   });
 }
 
@@ -86,12 +103,17 @@ export function makeTarget(
  * Builds a committee whose members are also full readers of the mock source
  * ledger. Per-member visibility overrides model partial readers (private
  * data collections). The mock escrow is deployed for the committee with the
- * quorum the tests give their configuration.
+ * quorum the tests give their configuration. Given the notary's key pair,
+ * every reader notarizes the views it extracts under the proof format
+ * "notarization" (the same notary for the whole committee: one process
+ * reads on behalf of the migration).
  */
 export function makeCommittee(opts: {
   readonly memberIds: readonly string[];
   readonly quorumSize: number;
   readonly visibility?: Readonly<Record<string, Visibility>>;
+  readonly notary?: MemberKeyPair;
+  readonly migrationDetail?: MigrationDetail;
 }): CommitteeFixture {
   const keyPairs: Record<string, MemberKeyPair> = {};
   const pubKeyring: Record<string, Uint8Array> = {};
@@ -101,7 +123,11 @@ export function makeCommittee(opts: {
     pubKeyring[id] = keyPair.publicKey;
   }
   const ledger = new InMemoryLedger({ ledgerId: "mock-source" });
-  const target = makeTarget(opts.memberIds, opts.quorumSize);
+  const target = makeTarget(
+    opts.memberIds,
+    opts.quorumSize,
+    opts.migrationDetail,
+  );
   const members: MemberRuntime[] = opts.memberIds.map((id) => ({
     memberId: id,
     keyPair: keyPairs[id],
@@ -109,6 +135,7 @@ export function makeCommittee(opts: {
       readerId: id,
       keyPair: keyPairs[id],
       visibility: opts.visibility?.[id] ?? { kind: "public" },
+      ...(opts.notary === undefined ? {} : { notary: opts.notary }),
     }),
   }));
   return { ledger, target, keyPairs, pubKeyring, members };

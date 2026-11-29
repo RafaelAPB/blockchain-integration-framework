@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 #
 # Compiles the Solidity contracts of the Ares migration plugin
-# (src/main/typescript/contracts/AresKVStore.sol, AresEscrow.sol) with
-# Foundry, for the ledger connectors that deploy the escrow on an EVM node.
+# (src/main/typescript/contracts/AresKVStore.sol, AresPlainStore.sol,
+# AresEscrow.sol) with Foundry, for the ledger connectors that deploy the
+# escrow on an EVM node and for the suites that measure the escrow against
+# the plain store.
 #
 #   yarn run build:contracts
 #

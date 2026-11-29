@@ -2,10 +2,13 @@
  * A key-value store contract on an EVM node, through JSON-RPC: the
  * direct-write target of the single-operator baseline on a real ledger.
  *
- * The store is the plain contract of the evaluation (AresKVStore): one
- * transaction per key, the cost of each write read from its receipt.
- * Nothing is signed by a committee, verified against a proof or held in an
- * escrow: that is the point of the baseline.
+ * The store is the plain store of the evaluation (AresPlainStore): one
+ * transaction per key, the cost of each write read from its receipt. It
+ * holds values by key and counts its keys and its puts, and does nothing
+ * else: no owner, no list of keys, no Merkle root (AresKVStore, which the
+ * simulated Fabric facade and the Besu connectors use, rebuilds one on
+ * every write), no signature, no proof, no escrow. That is the point of
+ * the baseline.
  */
 
 import { DirectWriteTarget } from "../../baseline";

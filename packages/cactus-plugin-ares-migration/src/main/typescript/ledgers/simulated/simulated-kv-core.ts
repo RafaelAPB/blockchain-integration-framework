@@ -22,6 +22,7 @@
  */
 
 import { buildMerkleTree } from "../../merkle";
+import { MigrationDetail } from "../../ares-cfg";
 import { StagedPlanTransaction } from "../../plan-digest";
 import {
   EscrowDeployment,
@@ -56,9 +57,10 @@ export interface SimulatedKvLedgerCoreOptions {
   /** Namespace names of the deployed KV contract instances. */
   readonly kvInstanceNames: readonly string[];
   /**
-   * The escrow deployed on the ledger: its committee and its quorum. A
-   * ledger deployed without one holds no escrow, and every escrow
-   * transaction on it is refused.
+   * The escrow deployed on the ledger: its committee, its quorum and the
+   * migration detail it stores the plan's records at. A ledger deployed
+   * without one holds no escrow, and every escrow transaction on it is
+   * refused.
    */
   readonly escrow?: EscrowDeployment;
 }
@@ -99,6 +101,7 @@ export class SimulatedKvLedgerCore {
             ledgerId: options.ledgerId,
             committee: options.escrow.committee,
             quorum: options.escrow.quorum,
+            migrationDetail: options.escrow.migrationDetail,
           });
   }
 
@@ -331,6 +334,14 @@ export class SimulatedKvLedgerCore {
       );
     }
     return this.escrowLedger;
+  }
+
+  /**
+   * The migration detail the escrow deployed on this ledger stores the
+   * plan's records at; null when the ledger holds no escrow.
+   */
+  public get migrationDetail(): MigrationDetail | null {
+    return this.escrowLedger?.migrationDetail ?? null;
   }
 
   private instanceState(instanceName: string): InstanceState {

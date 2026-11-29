@@ -14,7 +14,7 @@
  * quorum "collection" is the in-process assembly of endorsement offers.
  */
 
-import { AresConfig } from "../ares-cfg";
+import { AresConfig, MigrationDetail } from "../ares-cfg";
 import { keccak256Hex } from "../canonical";
 import { MemberKeyPair, PublicKeyring, generateMemberKeyPair } from "../crypto";
 import { ILedgerReader, SignedView } from "../ledger-reader";
@@ -225,13 +225,16 @@ export async function buildEvalScenario(
 
   // The target's escrow is deployed for the committee of the run and its
   // quorum, as the contract's constructor and the chaincode's InitEscrow
-  // fix them.
+  // fix them - and for the migration detail of the run's configuration:
+  // the whole record, the only level the escrow implements.
+  const migrationDetail: MigrationDetail = "full";
   const adapters = resolveLedgerAdapters({
     source: sourceDescriptor,
     target: targetDescriptor,
     escrow: {
       committee: memberIdsOf(variables.committeeSize),
       quorum: variables.quorumSize,
+      migrationDetail,
     },
   });
 
@@ -342,6 +345,7 @@ export async function buildEvalScenario(
       [ORACLE_OPERATOR_IDENTITY]: ORACLE_OPERATOR_IDENTITY,
     },
     escrowCodeDigest: ARES_ESCROW_CODE_DIGEST,
+    migrationDetail,
   };
 
   // ---- Stretch knobs ------------------------------------------------------

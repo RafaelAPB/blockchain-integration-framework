@@ -10,19 +10,58 @@
  * Both source-side ports are asynchronous (a real ledger answers over a
  * network): extraction and the anchor's reads return promises and the run
  * awaits them. The acceptance checks below stay synchronous and pure.
+ *
+ * How a view proves its entries is the proof format of the configuration
+ * ({@link ProofFormat}): by Merkle inclusion proofs against the state root
+ * the source committed, or by the notary's signature over each entry. The
+ * format decides which of the two acceptance verifies; the header
+ * signature, the height, the state root the source committed and the view
+ * root are checked alike under both.
  */
 
-import { AresConfig } from "./ares-cfg";
+import {
+  AresConfig,
+  AresConfigError,
+  ProofFormat,
+  digestConfig,
+  proofFormatOf,
+} from "./ares-cfg";
 import { MerkleProof, buildMerkleTree, verifyMerkleInclusion } from "./merkle";
-import { PublicKeyring, verifyDigestHex } from "./crypto";
+import {
+  PublicKeyring,
+  isPublicKey,
+  notarizationDigest,
+  verifyDigestHex,
+} from "./crypto";
 import { keccak256Hex } from "./canonical";
+
+/**
+ * The notary's signature over one entry of a view, under the proof format
+ * "notarization". The signed message is {@link notarizationDigest}: the
+ * entry, the height and the state root of its view's header, the source
+ * ledger, the run, and the notary's own identifier - so that the name of
+ * the signer cannot be changed after the signing. The notary is a party
+ * distinct from the members; the signature verifies under the public key
+ * the run holds for the notary, not under any key the name stands for.
+ */
+export interface EntryNotarization {
+  /** The identifier of the notary that signed, as its key pair names it. */
+  readonly notaryId: string;
+  readonly signature: Uint8Array;
+}
 
 /** One entry (k, v, pi_k) of a view. */
 export interface ViewEntry {
   readonly key: string;
   readonly value: string;
-  /** Inclusion proof of (key, value) against the view's state root. */
+  /**
+   * Inclusion proof of (key, value) against the view's state root. Under
+   * the proof format "notarization" the path is empty: the entry is proven
+   * by `notarization` instead.
+   */
   readonly proof: MerkleProof;
+  /** The notary's signature over the entry (proof format "notarization"); absent under the other formats. */
+  readonly notarization?: EntryNotarization;
 }
 
 /**
@@ -51,7 +90,9 @@ export function viewHeaderDigest(header: ViewHeader): string {
 
 /**
  * Port: a source-ledger reader r_i able to extract a signed view of the
- * state at a given height for a given scope (Algorithm 2, extractView).
+ * state at a given height for a given scope (Algorithm 2, extractView), in
+ * the proof format of the configuration: with Merkle inclusion proofs, or
+ * notarized by the notary whose key pair the reader holds.
  */
 export interface ILedgerReader {
   readonly readerId: string;
@@ -150,6 +191,7 @@ export type ViewRejectionReason =
   | "state-root-not-committed"
   | "view-root-mismatch"
   | "merkle-proof-failure"
+  | "notarization-failure"
   | "key-outside-scope"
   | "duplicate-reader-view"
   | "malformed-view";
@@ -172,6 +214,20 @@ export type ViewAcceptance =
  *  - Root(view_i) does not recompute                  -> view-root-mismatch
  *  - VerifProofs(view_i, hdr_i.S_root) fails           -> merkle-proof-failure
  *  - entry key outside cfg.scope                      -> key-outside-scope
+ *
+ * The proof format of the configuration decides how the entries are proven
+ * under that committed root (Invariant 2, height and root binding, holds
+ * for every proof format):
+ *
+ *  - merkle: every entry proves its inclusion under the header's state root;
+ *  - notarization: every entry carries the notary's signature over itself,
+ *    under the height and the state root of the header, on the source
+ *    ledger, in this run. An entry whose notarization is missing, does not
+ *    verify under the notary's public key, or was signed for another entry,
+ *    height, root, ledger or run   -> notarization-failure
+ *
+ * Every other check is the same under both formats: the notary vouches for
+ * the values, not for which root the ledger committed.
  *
  * A second, different header of the same reader is the run's log's to
  * refuse (it keeps the first, and the second is evidence of equivocation):
@@ -221,12 +277,43 @@ export function authenticateSignedView(
   return { accepted: true };
 }
 
+/**
+ * Whether the entries of a view can be verified in `proofFormat` with the
+ * key given: the notarization format verifies them under the notary's
+ * public key. A verification without a usable one is misconfigured, and is
+ * refused here, typed: a key the verifier lacks must never reject a view,
+ * and never blame the member that signed it for a notarization nobody
+ * could check. The run refuses such a configuration in its own preflight,
+ * with its own error; the judge refuses through here, before any view is
+ * judged.
+ */
+export function assertProofVerifiable(
+  proofFormat: ProofFormat,
+  notaryPublicKey: Uint8Array | undefined,
+): void {
+  if (proofFormat === "notarization" && !isPublicKey(notaryPublicKey)) {
+    throw new AresConfigError(
+      "the proof format notarization verifies the entries of a view under the public key of the notary, and no usable one was given (the 33 or 65 bytes of a secp256k1 public key)",
+    );
+  }
+}
+
+/**
+ * Acceptance of a signed view (Algorithm 2, and the proof format of
+ * `cfg`, see the list of checks above). `notaryPublicKey` is the public
+ * key of the run's notary: read under the notarization format only.
+ * Throws the typed {@link AresConfigError} when the format of `cfg` cannot
+ * be verified here at all (see {@link assertProofVerifiable}).
+ */
 export function acceptSignedView(
   view: SignedView,
   cfg: AresConfig,
   sourceCommitment: ISourceLedgerCommitmentView,
   keyring: PublicKeyring,
+  notaryPublicKey?: Uint8Array,
 ): ViewAcceptance {
+  const proofFormat = proofFormatOf(cfg);
+  assertProofVerifiable(proofFormat, notaryPublicKey);
   const authentication = authenticateSignedView(view, keyring);
   if (!authentication.accepted) {
     return authentication;
@@ -238,6 +325,8 @@ export function acceptSignedView(
       detail: `header height ${view.header.height} != cutoff ${cfg.cutoffHeight}`,
     };
   }
+  // The state root is the source's commitment under either format: the
+  // notary vouches for the values, not for which root the ledger committed.
   if (!sourceCommitment.committedStateRoots.includes(view.header.stateRoot)) {
     return {
       accepted: false,
@@ -259,13 +348,33 @@ export function acceptSignedView(
   // time lookup instead of a scan of cfg.scope per entry.
   const scope = new Set(cfg.scope);
   for (const entry of view.entries) {
-    const proofOk = verifyInclusionAgainst(entry, view.header.stateRoot);
-    if (!proofOk) {
-      return {
-        accepted: false,
-        reason: "merkle-proof-failure",
-        detail: `entry ${entry.key} fails inclusion proof against header state root`,
-      };
+    if (proofFormat === "merkle") {
+      if (!verifyInclusionAgainst(entry, view.header.stateRoot)) {
+        return {
+          accepted: false,
+          reason: "merkle-proof-failure",
+          detail: `entry ${entry.key} fails inclusion proof against header state root`,
+        };
+      }
+    } else {
+      // assertProofVerifiable refused a run without a usable notary key
+      // already: the test for one here only narrows the key to its bytes.
+      if (
+        notaryPublicKey === undefined ||
+        !isNotarized(
+          entry,
+          view.header,
+          sourceCommitment.ledgerId,
+          cfg,
+          notaryPublicKey,
+        )
+      ) {
+        return {
+          accepted: false,
+          reason: "notarization-failure",
+          detail: `entry ${entry.key} carries no notarization of the notary over itself, under the height and the state root of the header (${view.header.height}, ${view.header.stateRoot}) on ${sourceCommitment.ledgerId}`,
+        };
+      }
     }
     if (!scope.has(entry.key)) {
       return {
@@ -279,6 +388,39 @@ export function acceptSignedView(
 }
 
 /**
+ * Whether the entry carries the notary's signature over exactly what it
+ * claims: its key and value, under the height and the state root of its
+ * view's header, on the source ledger, in the run of `cfg`. Fail-closed:
+ * a missing notarization, or one that verifies under nothing, is no
+ * notarization.
+ */
+function isNotarized(
+  entry: ViewEntry,
+  header: ViewHeader,
+  ledgerId: string,
+  cfg: AresConfig,
+  notaryPublicKey: Uint8Array,
+): boolean {
+  const notarization = entry.notarization;
+  if (notarization === undefined) {
+    return false;
+  }
+  return verifyDigestHex(
+    notarizationDigest({
+      cfgDigest: digestConfig(cfg),
+      ledgerId,
+      height: header.height,
+      stateRoot: header.stateRoot,
+      notaryId: notarization.notaryId,
+      key: entry.key,
+      value: entry.value,
+    }),
+    notarization.signature,
+    notaryPublicKey,
+  );
+}
+
+/**
  * The most levels an inclusion proof may name. No tree of the protocol
  * comes near it, and a longer path is refused before a single hash of it
  * is computed.
@@ -287,7 +429,7 @@ export const MAX_PROOF_PATH_LENGTH = 64;
 
 const SIBLING_HASH = /^[0-9a-fA-F]{64}$/;
 
-/** Typed failure of an extraction attempted before its cut-off height is confirmed deep enough. */
+/** Typed failure of an extraction a reader must not sign: one attempted before its cut-off height is confirmed deep enough, or one in the notarization format by a reader that holds no key pair of the notary. */
 export class AresExtractionError extends Error {
   constructor(message: string) {
     super(message);
@@ -314,7 +456,10 @@ export function assertCutOffConfirmed(
   }
 }
 
-/** The subset of the source commitment that acceptance checks need. */
+/**
+ * The subset of the source commitment that acceptance checks need. The
+ * ledger is also the one a notarization is bound to.
+ */
 export interface ISourceLedgerCommitmentView {
   readonly ledgerId: string;
   readonly height: number;
@@ -334,11 +479,15 @@ function isUint8ArrayValue(value: unknown): value is Uint8Array {
  * Structural validation of an untrusted signed view: prevents CRASHES by
  * guaranteeing the shapes assumed by the cryptographic checks (digestable
  * header, 64-byte signature, iterable entries/proof paths, string keys and
- * values). It deliberately does NOT pre-judge value-level properties (hex
- * digests, proof/key binding): those belong to the semantic checks, which
- * produce the finer-grained rejection reasons (invalid-signature,
- * state-root-not-committed, view-root-mismatch, merkle-proof-failure, ...).
+ * values, and a notarization, where one is present, that names its notary
+ * and carries a 64-byte signature). It deliberately does NOT pre-judge
+ * value-level properties (hex digests, proof/key binding): those belong to
+ * the semantic checks, which produce the finer-grained rejection reasons
+ * (invalid-signature, state-root-not-committed, view-root-mismatch,
+ * merkle-proof-failure, notarization-failure, ...).
  * Exported for reuse by the judge's evidence screening.
+ * Whether a view must carry notarizations is not judged here - that is the
+ * configuration's proof format - only that one it carries can be verified.
  */
 export function validateSignedViewStructure(
   view: SignedView,
@@ -447,6 +596,33 @@ export function validateSignedViewStructure(
         return {
           ok: false,
           detail: `inclusion proof node for ${entry.key} does not say on which side its sibling lies`,
+        };
+      }
+    }
+    const notarization = entry.notarization;
+    if (notarization !== undefined) {
+      if (notarization === null || typeof notarization !== "object") {
+        return {
+          ok: false,
+          detail: `notarization for ${entry.key} is not an object`,
+        };
+      }
+      if (
+        typeof notarization.notaryId !== "string" ||
+        notarization.notaryId.length === 0
+      ) {
+        return {
+          ok: false,
+          detail: `notarization for ${entry.key} names no notary`,
+        };
+      }
+      if (
+        !isUint8ArrayValue(notarization.signature) ||
+        notarization.signature.length !== 64
+      ) {
+        return {
+          ok: false,
+          detail: `notarization for ${entry.key} must carry a 64-byte signature`,
         };
       }
     }

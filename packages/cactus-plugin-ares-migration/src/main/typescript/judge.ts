@@ -47,7 +47,12 @@
  *    the protocol's evidence-producing fallback, not violations.
  */
 
-import { AresConfig, digestConfig } from "./ares-cfg";
+import {
+  AresConfig,
+  MigrationDetail,
+  digestConfig,
+  proofFormatOf,
+} from "./ares-cfg";
 import { keccak256Hex } from "./canonical";
 import {
   Endorsement,
@@ -63,6 +68,7 @@ import {
   SignedView,
   ViewRejectionReason,
   acceptSignedView,
+  assertProofVerifiable,
   canonicalViewOrder,
   validateSignedViewStructure,
   viewHeaderDigest,
@@ -166,6 +172,8 @@ export interface UnattributedFinding {
 export interface EvidenceBundle {
   readonly config: AresConfig;
   readonly cfgDigest: string;
+  /** How much of each migrated record the escrow stores: the migration detail of the configuration. */
+  readonly migrationDetail: MigrationDetail;
   /** P: configuration endorsements collected by Agreement. */
   readonly configEndorsements: readonly Endorsement[];
   readonly acceptedViews: readonly SignedView[];
@@ -495,15 +503,26 @@ function isEndorsementShape(value: unknown): value is Endorsement {
  * The judge: re-executes every verification check of the protocol over the
  * evidence bundle and the public keys. Pure: reads its inputs only.
  * Throws {@link AresJudgeError} when the bundle shape is impossible.
+ *
+ * The views are re-verified in the proof format of the evidence's
+ * configuration. Under "notarization" the entries verify under the notary's
+ * public key, `notaryPublicKey` - the third input, after the keys of the
+ * members and the readers. A format the package does not implement, or a
+ * notarization without a usable key, is refused with the typed
+ * {@link AresConfigError} before any view is judged: every view would fail
+ * then, and blaming its signer would accuse members for what the judge
+ * itself lacks.
  */
 export function judgeReport(
   evidence: EvidenceBundle,
   keyring: PublicKeyring,
+  notaryPublicKey?: Uint8Array,
 ): JudgeReport {
   validateBundleShape(evidence);
+  const cfg: AresConfig = evidence.config;
+  assertProofVerifiable(proofFormatOf(cfg), notaryPublicKey);
 
   const blame = new BlameAccumulator();
-  const cfg: AresConfig = evidence.config;
   const quorum = cfg.endorsementQuorumSize;
   const committee = new Set<string>(cfg.committee);
   const committed = evidence.commitRecord !== null;
@@ -574,12 +593,14 @@ export function judgeReport(
   for (const view of canonicalViewOrder(screenableViews)) {
     // Every published view is judged on its own content, whatever else its
     // reader published: a second view of a reader is its equivocation
-    // (flagged below), not a reason to skip its checks.
+    // (flagged below), not a reason to skip its checks. The entries are
+    // verified in the proof format of the configuration.
     const acceptance = acceptSignedView(
       view,
       cfg,
       evidence.sourceLedgerCommitment,
       keyring,
+      notaryPublicKey,
     );
     if (!acceptance.accepted) {
       blame.blame(
@@ -1478,15 +1499,18 @@ function safeDecisionRecordDigest(record: DecisionRecord): string {
 
 /**
  * The blame function beta(evidence) -> Set<memberId>: pure function of the
- * evidence bundle and the public keys (Definition 8).
+ * evidence bundle and the public keys (Definition 8). The notary's public
+ * key is read under the notarization proof format only (see
+ * {@link judgeReport}).
  */
 export function judgeBlame(
   evidence: EvidenceBundle,
   keyring: PublicKeyring,
+  notaryPublicKey?: Uint8Array,
 ): Set<string> {
   // The set of blamed members: entries that are not members name nobody.
   return new Set(
-    judgeReport(evidence, keyring)
+    judgeReport(evidence, keyring, notaryPublicKey)
       .blame.map((entry) => entry.memberId)
       .filter((memberId) => memberId !== NOBODY),
   );
@@ -1496,13 +1520,15 @@ export function judgeBlame(
  * The judge's boolean verdict: true when the run satisfies agreement,
  * soundness, completeness, fairness, checkpoint integrity and endorsement
  * discipline as recomputed from the evidence alone, and the escrow executed
- * no commit its rules refuse.
+ * no commit its rules refuse. The notary's public key is read under the
+ * notarization proof format only (see {@link judgeReport}).
  */
 export function judgeVerifies(
   evidence: EvidenceBundle,
   keyring: PublicKeyring,
+  notaryPublicKey?: Uint8Array,
 ): boolean {
-  const report = judgeReport(evidence, keyring);
+  const report = judgeReport(evidence, keyring, notaryPublicKey);
   const predicates = report.predicates;
   return (
     predicates.agreement &&
