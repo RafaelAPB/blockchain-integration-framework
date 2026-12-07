@@ -342,6 +342,20 @@ export class AdapterHookService {
   }
 
   /**
+   * True while any adapter keeps the session blocked on an inbound decision.
+   * Crash detection uses this to not time such a session out.
+   */
+  public isSessionAwaitingInboundDecision(sessionId: string): boolean {
+    const prefix = this.buildPendingKey(sessionId, "");
+    for (const pendingKey of this.pendingInboundDecisions.keys()) {
+      if (pendingKey.startsWith(prefix)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Merges legacy single-webhook and multi-webhook config into priority-ordered list.
    * Supports both `outboundWebhook` (v1 schema) and `outboundWebhooks[]` (v2 schema).
    */

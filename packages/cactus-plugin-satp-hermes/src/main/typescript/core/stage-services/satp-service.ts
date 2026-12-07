@@ -63,6 +63,16 @@ import type { GatewayPersistence } from "../../database/gateway-persistence";
 import { BridgeManagerClientInterface } from "../../cross-chain-mechanisms/bridge/interfaces/bridge-manager-client-interface";
 import { ClaimFormat } from "../../generated/proto/cacti/satp/v13/common/message_pb";
 import { MonitorService } from "../../services/monitoring/monitor";
+import type { SATPSession } from "../satp-session";
+import type { Asset } from "../../cross-chain-mechanisms/bridge/ontology/assets/asset";
+import type { SATPBridgeExecutionLayer } from "../../cross-chain-mechanisms/bridge/satp-bridge-execution-layer";
+import type { SessionData } from "../../generated/proto/cacti/satp/v13/session/session_pb";
+import {
+  checkEarlierRun,
+  type EarlierRun,
+  type GatewayRole,
+  type LedgerAction,
+} from "../crash-management/ledger-actions";
 
 /**
  * Enumeration of SATP service implementation types.
@@ -150,6 +160,11 @@ export type ISATPServiceOptions = {
   claimFormat?: ClaimFormat;
   /** Service monitoring and metrics collection instance */
   monitorService: MonitorService;
+  /**
+   * The gateway's sessions. A step that runs again after a crash uses them
+   * to tell whether the bridge holds an asset for this session or another.
+   */
+  sessions?: Map<string, SATPSession>;
 };
 
 /**
@@ -321,6 +336,8 @@ export abstract class SATPService {
   public dbLogger: GatewayPersistence;
   /** Service monitoring and metrics collection instance */
   public monitorService: MonitorService;
+  /** The gateway's sessions; see {@link ISATPServiceOptions.sessions}. */
+  protected readonly sessions?: Map<string, SATPSession>;
 
   /**
    * Constructs a new SATP service instance.
@@ -357,6 +374,7 @@ export abstract class SATPService {
       throw new Error("dbLogger is required for SATPService");
     }
     this.dbLogger = ops.dbLogger;
+    this.sessions = ops.sessions;
     this.logger.trace(`Signer logger level: ${this.signer.options.logLevel}`);
   }
 
@@ -379,6 +397,30 @@ export abstract class SATPService {
    */
   public getServiceIdentifier(): string {
     return `${this.serviceType}#${this.stage}`;
+  }
+
+  /**
+   * Whether an earlier run of the current step made `action` take effect.
+   * Call it before the step writes its `init` row; see
+   * {@link checkEarlierRun}.
+   */
+  protected checkEarlierRun(
+    sessionData: SessionData,
+    role: GatewayRole,
+    action: LedgerAction,
+    bridge: SATPBridgeExecutionLayer,
+    token: Asset,
+  ): Promise<EarlierRun> {
+    return checkEarlierRun({
+      repository: this.dbLogger.getLocalRepository(),
+      sessionData,
+      role,
+      action,
+      bridge,
+      token,
+      sessions: this.sessions?.values(),
+      log: this.Log,
+    });
   }
 
   /**

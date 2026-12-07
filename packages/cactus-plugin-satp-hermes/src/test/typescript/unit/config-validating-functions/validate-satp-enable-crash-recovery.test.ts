@@ -2,12 +2,22 @@ import "jest-extended";
 import { validateSatpEnableCrashRecovery } from "../../../../main/typescript/services/validation/config-validating-functions/validate-satp-enable-crash-recovery";
 
 describe("validateSatpEnableCrashRecovery", () => {
-  it("should throw when flag is true (crash recovery not yet supported)", () => {
+  it("should throw when flag is true without a Temporal address", () => {
     expect(() =>
       validateSatpEnableCrashRecovery({
         configValue: true,
       }),
-    ).toThrowError("Crash recovery and rollback are not yet supported.");
+    ).toThrowError(
+      "TEMPORAL_ADDRESS must be set when enableCrashRecovery is true.",
+    );
+  });
+
+  it("should pass when flag is true with a Temporal address", () => {
+    const result = validateSatpEnableCrashRecovery({
+      configValue: true,
+      temporalAddress: "temporal:7233",
+    });
+    expect(result).toEqual(true);
   });
 
   it("should pass when flag is false", () => {

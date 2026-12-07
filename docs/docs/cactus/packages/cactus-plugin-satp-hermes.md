@@ -7,3 +7,5 @@
 [package-doc-docs-operations-md]: cactus-plugin-satp-hermes/docs/operations.md
 [package-doc-docs-api3-adapter-spec-md]: cactus-plugin-satp-hermes/docs/api3-adapter-spec.md
 [package-doc-docs-satp-release-process-md]: cactus-plugin-satp-hermes/docs/satp-release-process.md
+[package-doc-docs-crash-recovery-md]: ../../satp-hermes/crash-recovery.md
+[package-doc-docs-knowledge-integration-architecture-md]: https://github.com/hyperledger-cacti/cacti/blob/main/packages/cactus-plugin-satp-hermes/docs/knowledge/integration-architecture.md

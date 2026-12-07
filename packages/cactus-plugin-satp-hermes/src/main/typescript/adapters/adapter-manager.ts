@@ -481,6 +481,14 @@ export class AdapterManager {
   // ============================================================================
 
   /**
+   * True while an adapter keeps the session blocked on an inbound decision
+   * from an external controller.
+   */
+  public isSessionAwaitingInboundDecision(sessionId: string): boolean {
+    return this.hookService.isSessionAwaitingInboundDecision(sessionId);
+  }
+
+  /**
    * Process an inbound webhook decision from an external approval controller.
    *
    * This method is called when an external system (compliance check, manual review,

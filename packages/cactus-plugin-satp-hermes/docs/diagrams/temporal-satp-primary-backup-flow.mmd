@@ -1,0 +1,18 @@
+%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'14px', 'fontFamily':'Segoe UI, system-ui, sans-serif', 'actorBkg':'#22c55e','actorTextColor':'#ffffff','actorBorder':'#16a34a','activationBkgColor':'#d1fae5','activationBorderColor':'#22c55e','signalColor':'#065f46','labelBoxBkgColor':'#f0fdf4','labelBoxBorderColor':'#22c55e','noteBkgColor':'#d1fae5','noteTextColor':'#065f46'}}}%%
+sequenceDiagram
+  participant G1 as G1 primary gateway
+  participant B as B backup gateway
+  participant G2 as G2 counterparty gateway
+
+  Note over G1: Crashes and may never recover
+  Note over B: Detects the failure by timeout<br/>(heartbeat messages, conservative period)
+  Note over B: Bootstrapped with the latest version of the local state
+
+  B ->> G2: Presents its X.509 certificate
+  G2 ->> G2: [1] Validate the certification path up to a trusted root
+  G2 ->> G2: [2] Parent certificate of B equals parent certificate of G1
+  G2 ->> G2: [3] Hash of B's certificate is listed in the extensions of G1's certificate
+  G2 -->> B: New TLS session
+
+  B ->> G2: RECOVER with Is_Backup true and New Identity Public Key
+  Note over B,G2: Recovery continues as in self-healing mode (section 5)

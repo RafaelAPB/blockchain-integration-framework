@@ -1,0 +1,20 @@
+%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'14px', 'fontFamily':'Segoe UI, system-ui, sans-serif', 'primaryColor':'#22c55e','primaryTextColor':'#ffffff','primaryBorderColor':'#16a34a','lineColor':'#86efac','secondaryColor':'#4ade80','tertiaryColor':'#86efac', 'noteBkgColor':'#d1fae5', 'noteTextColor':'#065f46'}}}%%
+stateDiagram-v2
+  [*] --> ONGOING : Transfer started
+
+  ONGOING --> COMPLETED : Transfer complete
+  ONGOING --> RECOVERING : Crash manager acts on the session
+
+  RECOVERING --> RECOVERED : RECOVER-SUCCESS accepted
+  RECOVERING --> REJECTED : Own compensations done
+  RECOVERING --> ERROR : Held for an operator
+
+  ONGOING --> REJECTED : Counterparty sent ROLLBACK, own compensations done
+  RECOVERED --> REJECTED : Counterparty sent ROLLBACK, own compensations done
+  ONGOING --> ERROR : Counterparty sent ROLLBACK, own rollback incomplete
+
+  REJECTED --> ERROR : Counterparty never confirmed its rollback
+  ERROR --> REJECTED : Counterparty sent ROLLBACK after all, hold released
+
+  COMPLETED --> [*]
+  REJECTED --> [*]

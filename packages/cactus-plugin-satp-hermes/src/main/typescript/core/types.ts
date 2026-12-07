@@ -142,6 +142,15 @@ export type Address =
   | `${number}.${number}.${number}.${number}`;
 
 /**
+ * gRPC endpoint address (host:port).
+ *
+ * @description
+ * Used for gRPC services that are not SATP gateway HTTP endpoints,
+ * e.g. the Temporal frontend (`"temporal:7233"`, `"localhost:7233"`).
+ */
+export type GrpcAddress = `${string}:${number}`;
+
+/**
  * Enumeration of supported signing algorithms.
  *
  * @description
@@ -172,6 +181,8 @@ export enum GatewayCredential {
   CLAIM_SIGNATURE = "CLAIM_SIGNATURE",
   /** Establishes secure channels (e.g., TLS client cert). */
   SECURE_CHANNEL = "SECURE_CHANNEL",
+  /** Secures the gateway↔Temporal gRPC connection (mTLS client cert). */
+  SECURE_CONNECTION_TEMPORAL = "SECURE_CONNECTION_TEMPORAL",
   /** Identifies the gateway itself. */
   IDENTITY = "IDENTITY",
   /** Identifies the gateway owner / organization. */
@@ -242,6 +253,16 @@ export type GatewayIdentity = {
   gatewayUIPort?: number;
   /** Optional gateway network address */
   address?: Address;
+  /**
+   * Optional gateway identification credential: the pubkey (and its
+   * algorithm) this gateway signs identification proofs with. Distinct from
+   * the classified `credentials` record: it is the minimal key pair used
+   * when a counterparty only needs to authenticate the gateway itself.
+   */
+  identificationCredential?: {
+    signingAlgorithm: SupportedSigningAlgorithms;
+    pubKey: string;
+  };
 };
 
 export type Immutable<T> = {
@@ -267,6 +288,28 @@ export interface LocalLog {
   timestamp?: string;
   data: string;
   sequenceNumber: number;
+}
+
+/**
+ * Type prefixes of log rows whose `data` is NOT a serialized SessionData
+ * snapshot. Session reconstruction and crash classification must skip them:
+ * - `counterparty:` entries received in RECOVER-UPDATE (the peer's view);
+ * - `recovery:` hashes that bind the recovery messages to each other;
+ * - `rollback:` the per-action rollback log.
+ */
+export const COUNTERPARTY_LOG_TYPE_PREFIX = "counterparty:";
+export const RECOVERY_LOG_TYPE_PREFIX = "recovery:";
+export const ROLLBACK_LOG_TYPE_PREFIX = "rollback:";
+export const NON_SNAPSHOT_LOG_TYPE_PREFIXES = [
+  COUNTERPARTY_LOG_TYPE_PREFIX,
+  RECOVERY_LOG_TYPE_PREFIX,
+  ROLLBACK_LOG_TYPE_PREFIX,
+] as const;
+
+export function isSnapshotLogType(type: string): boolean {
+  return !NON_SNAPSHOT_LOG_TYPE_PREFIXES.some((prefix) =>
+    type.startsWith(prefix),
+  );
 }
 export interface RemoteLog {
   key: string;

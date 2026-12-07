@@ -19,6 +19,7 @@ import {
   saveTimestamp,
   SessionType,
   TimestampType,
+  saveMessageInSessionData,
 } from "../../session-utils";
 import { stringify as safeStableStringify } from "safe-stable-stringify";
 import { getStepByTag } from "../../satp-protocol-map";
@@ -171,6 +172,10 @@ export class Stage1ClientService extends SATPService {
             TimestampType.PROCESSED,
           );
 
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(sessionData, transferProposalRequestMessage);
+
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,
             type: messageType,
@@ -293,6 +298,10 @@ export class Stage1ClientService extends SATPService {
             MessageType.TRANSFER_COMMENCE_REQUEST,
             TimestampType.PROCESSED,
           );
+
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(sessionData, transferCommenceRequestMessage);
 
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,

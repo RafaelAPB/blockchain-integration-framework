@@ -207,6 +207,9 @@ const PURPOSE_ALGORITHMS: Record<
   [GatewayCredential.ENVELOPE_SIGNATURE]: [SupportedSigningAlgorithms.ES256],
   [GatewayCredential.CLAIM_SIGNATURE]: [SupportedSigningAlgorithms.SECP256K1],
   [GatewayCredential.SECURE_CHANNEL]: Object.values(SupportedSigningAlgorithms),
+  [GatewayCredential.SECURE_CONNECTION_TEMPORAL]: Object.values(
+    SupportedSigningAlgorithms,
+  ),
   [GatewayCredential.IDENTITY]: Object.values(SupportedSigningAlgorithms),
   [GatewayCredential.OWNER_IDENTITY]: Object.values(SupportedSigningAlgorithms),
 };

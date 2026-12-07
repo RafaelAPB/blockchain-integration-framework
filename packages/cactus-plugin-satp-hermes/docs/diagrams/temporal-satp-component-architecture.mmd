@@ -1,0 +1,60 @@
+%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'16px', 'fontFamily':'Segoe UI, system-ui, sans-serif', 'primaryColor':'#22c55e','primaryTextColor':'#ffffff','primaryBorderColor':'#16a34a','lineColor':'#86efac','secondaryColor':'#4ade80','tertiaryColor':'#86efac', 'noteBkgColor':'#d1fae5', 'noteTextColor':'#065f46', 'clusterBkg':'#f0fdf4', 'clusterBorder':'#22c55e', 'edgeLabelBackground':'#ffffff', 'mainBkg':'#ffffff'}}}%%
+graph TB
+  subgraph G1["Gateway G1 (one process)"]
+    direction TB
+    G1_FWD["<b>Forward flow</b><br/>SATPManager, stage handlers<br/>not driven by Temporal"]
+    G1_CM["<b>CrashManager</b><br/>detects, starts workflows"]
+    G1_H["<b>CrashRecoveryHandler</b><br/>serves /crash"]
+    G1_W["<b>Temporal worker</b><br/>workflows and activities"]
+    G1_LOG[("<b>Local log</b><br/>SQLite or Postgres")]
+  end
+
+  subgraph G2["Gateway G2 (one process)"]
+    direction TB
+    G2_FWD["<b>Forward flow</b><br/>SATPManager, stage handlers<br/>not driven by Temporal"]
+    G2_CM["<b>CrashManager</b><br/>detects, starts workflows"]
+    G2_H["<b>CrashRecoveryHandler</b><br/>serves /crash"]
+    G2_W["<b>Temporal worker</b><br/>workflows and activities"]
+    G2_LOG[("<b>Local log</b><br/>SQLite or Postgres")]
+  end
+
+  subgraph TemporalService["Temporal (one service, or one per gateway)"]
+    TQ1["<b>Task queue of G1</b><br/>satp-crash-recovery-G1"]
+    TQ2["<b>Task queue of G2</b><br/>satp-crash-recovery-G2"]
+  end
+
+  subgraph Ledgers["Ledgers"]
+    L1["<b>Source ledger</b><br/>through the bridge of G1"]
+    L2["<b>Destination ledger</b><br/>through the bridge of G2"]
+  end
+
+  G1_FWD -->|"logs every step"| G1_LOG
+  G1_FWD -->|"wrap, lock, burn"| L1
+  G1_CM -->|"reads"| G1_LOG
+  G1_CM -->|"start"| TQ1
+  G1_H -->|"signal, start"| TQ1
+  TQ1 -->|"tasks"| G1_W
+  G1_W -->|"reads and writes rows"| G1_LOG
+  G1_W -->|"read, unlock, unwrap"| L1
+
+  G2_FWD -->|"logs every step"| G2_LOG
+  G2_FWD -->|"wrap, mint, assign"| L2
+  G2_CM -->|"reads"| G2_LOG
+  G2_CM -->|"start"| TQ2
+  G2_H -->|"signal, start"| TQ2
+  TQ2 -->|"tasks"| G2_W
+  G2_W -->|"reads and writes rows"| G2_LOG
+  G2_W -->|"read, burn, unwrap"| L2
+
+  G1_W -->|"signed recovery messages"| G2_H
+  G2_W -->|"signed recovery messages"| G1_H
+
+  classDef originNode fill:#22c55e,stroke:#16a34a,stroke-width:3px,color:#ffffff,rx:10,ry:10
+  classDef destNode fill:#4ade80,stroke:#22c55e,stroke-width:3px,color:#065f46,rx:10,ry:10
+  classDef temporalNode fill:#86efac,stroke:#4ade80,stroke-width:3px,color:#065f46,rx:10,ry:10
+  classDef externalNode fill:#bbf7d0,stroke:#86efac,stroke-width:3px,color:#065f46,rx:10,ry:10
+
+  class G1_FWD,G1_CM,G1_H,G1_W,G1_LOG originNode
+  class G2_FWD,G2_CM,G2_H,G2_W,G2_LOG destNode
+  class TQ1,TQ2 temporalNode
+  class L1,L2 externalNode

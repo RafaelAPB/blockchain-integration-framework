@@ -200,6 +200,7 @@ nav:
       - API Type 3 Adapter Specification: satp-hermes/api3-adapter-spec.md
       - Database and Migrations: satp-hermes/database.md
       - Operations: satp-hermes/operations.md
+      - Crash Recovery Operations: satp-hermes/crash-recovery.md
     - SATP Weaver: satp-weaver.md
   - Build and Operate:
     - Guides:

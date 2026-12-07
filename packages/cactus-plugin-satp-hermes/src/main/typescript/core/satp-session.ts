@@ -43,6 +43,7 @@
  * @see {@link MonitorService} for monitoring capabilities
  */
 
+import { SessionRecoveringError } from "./errors/crash-recovery-errors";
 import { v4 as uuidv4 } from "uuid";
 import { stringify as safeStableStringify } from "safe-stable-stringify";
 
@@ -508,6 +509,9 @@ export class SATPSession {
           }
           if (sessionData.state == State.COMPLETED && !completed) {
             throw new SessionCompletedError("Session already completed");
+          }
+          if (sessionData.state == State.RECOVERING) {
+            throw new SessionRecoveringError(tag, sessionData.id);
           }
           if (sessionData.id == "") {
             throw new SessionIdError(tag);

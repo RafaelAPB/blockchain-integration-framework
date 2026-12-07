@@ -15,6 +15,7 @@ import {
   saveTimestamp,
   SessionType,
   TimestampType,
+  saveMessageInSessionData,
 } from "../../session-utils";
 import {
   SATPService,
@@ -128,6 +129,10 @@ export class Stage2ServerService extends SATPService {
             MessageType.ASSERTION_RECEIPT,
             TimestampType.PROCESSED,
           );
+
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(sessionData, lockAssertionReceiptMessage);
 
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,

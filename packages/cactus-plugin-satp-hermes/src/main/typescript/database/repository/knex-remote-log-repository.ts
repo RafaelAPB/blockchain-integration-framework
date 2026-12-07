@@ -110,11 +110,12 @@ export class KnexRemoteLogRepository implements IRemoteLogRepository {
   }
 
   /**
-   * Create a new remote log entry in the database.
+   * Store a remote log entry, replacing the entry with the same key.
    *
    * Stores a cryptographically signed log entry from a remote gateway,
    * including the content hash, digital signature, and signer public key
-   * for verification purposes.
+   * for verification purposes. A step resumed after a crash logs again
+   * under the same key, so the newer entry replaces the older.
    *
    * @param log - Remote log entry with cryptographic verification data
    * @returns Database insertion promise
@@ -122,7 +123,7 @@ export class KnexRemoteLogRepository implements IRemoteLogRepository {
    * @todo Fix return type annotation
    */
   create(log: RemoteLog): any {
-    return this.getLogsTable().insert(log);
+    return this.getLogsTable().insert(log).onConflict("key").merge();
   }
 
   /**

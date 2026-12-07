@@ -1,0 +1,45 @@
+%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'16px', 'fontFamily':'Segoe UI, system-ui, sans-serif', 'primaryColor':'#22c55e','primaryTextColor':'#ffffff','primaryBorderColor':'#16a34a','lineColor':'#86efac','secondaryColor':'#4ade80','tertiaryColor':'#86efac', 'noteBkgColor':'#d1fae5', 'noteTextColor':'#065f46', 'clusterBkg':'#f0fdf4', 'clusterBorder':'#22c55e', 'edgeLabelBackground':'#ffffff', 'mainBkg':'#ffffff'}}}%%
+graph TD
+  subgraph Starters["Who starts a workflow"]
+    CM["<b>CrashManager</b><br/>detection pass"]
+    H["<b>CrashRecoveryHandler</b><br/>accepted RECOVER or ROLLBACK"]
+  end
+
+  subgraph Workflows["Workflows (one run per gateway per session)"]
+    REC["<b>crashRecoveryChildWorkflow</b><br/>on the gateway that crashed"]
+    RESP["<b>recoveryResponderWorkflow</b><br/>on the gateway that did not crash"]
+    RB["<b>rollbackWorkflow</b><br/>initiator or responder"]
+  end
+
+  subgraph Activities["Activities (makeCrashRecoveryActivities)"]
+    A_REC["sendRecoverActivity"]
+    A_ACK["sendRecoverUpdateAckActivity"]
+    A_UPD["pushRecoverUpdateActivity"]
+    A_SUC["pushRecoverSuccessActivity"]
+    A_EXE["executeRollbackActivity"]
+    A_RB["sendRollbackActivity"]
+    A_RBA["sendRollbackAckActivity"]
+    A_HOLD["holdSessionActivity"]
+  end
+
+  CM -->|"session rebuilt after a restart"| REC
+  CM -->|"recovery exhausted, or counterparty silent"| RB
+  H -->|"RECOVER accepted"| RESP
+  H -->|"ROLLBACK accepted"| RB
+
+  REC --> A_REC
+  REC --> A_ACK
+  RESP --> A_UPD
+  RESP --> A_SUC
+  RB --> A_EXE
+  RB --> A_RB
+  RB --> A_RBA
+  RB --> A_HOLD
+
+  classDef parentNode fill:#22c55e,stroke:#16a34a,stroke-width:4px,color:#ffffff,rx:10,ry:10
+  classDef recoveryNode fill:#fbbf24,stroke:#f59e0b,stroke-width:3px,color:#1a1a1a,rx:10,ry:10
+  classDef activityNode fill:#bbf7d0,stroke:#86efac,stroke-width:3px,color:#065f46,rx:10,ry:10
+
+  class CM,H parentNode
+  class REC,RESP,RB recoveryNode
+  class A_REC,A_ACK,A_UPD,A_SUC,A_EXE,A_RB,A_RBA,A_HOLD activityNode

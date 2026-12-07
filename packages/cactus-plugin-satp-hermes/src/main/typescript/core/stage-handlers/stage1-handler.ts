@@ -96,7 +96,11 @@
  */
 
 import { ConnectRouter } from "@connectrpc/connect";
-import { SatpStage1Service } from "../../generated/proto/cacti/satp/v13/service/stage_1_pb";
+import {
+  TransferProposalResponseSchema,
+  TransferCommenceResponseSchema,
+  SatpStage1Service,
+} from "../../generated/proto/cacti/satp/v13/service/stage_1_pb";
 import {
   TransferCommenceRequest,
   TransferCommenceResponse,
@@ -124,6 +128,7 @@ import {
   buildAdapterPayload,
   applyCrossStageProtocolMessage,
   abortOnReceivedProtocolTermination,
+  StepsInFlight,
 } from "./handler-utils";
 import { PreSATPTransferResponse } from "../../generated/proto/cacti/satp/v13/service/stage_0_pb";
 import { stringify as safeStableStringify } from "safe-stable-stringify";
@@ -267,6 +272,9 @@ export class Stage1SATPHandler implements SATPHandler {
    * @private
    */
   private sessions: Map<string, SATPSession>;
+
+  /** The requests this handler is processing now. */
+  private readonly stepsInFlight = new StepsInFlight();
 
   /**
    * Server-side service implementation for Stage 1 operations.
@@ -909,10 +917,26 @@ export class Stage1SATPHandler implements SATPHandler {
         const that = this;
         router.service(SatpStage1Service, {
           async transferProposal(req): Promise<TransferProposalResponse> {
-            return await that.TransferProposalImplementation(req)!;
+            return that.stepsInFlight.serve(
+              req.common?.sessionId ?? "",
+              that.sessions.get(req.common?.sessionId ?? ""),
+              req,
+              MessageType.INIT_PROPOSAL,
+              MessageType.INIT_RECEIPT,
+              TransferProposalResponseSchema,
+              () => that.TransferProposalImplementation(req),
+            );
           },
           async transferCommence(req): Promise<TransferCommenceResponse> {
-            return await that.TransferCommenceImplementation(req)!;
+            return that.stepsInFlight.serve(
+              req.common?.sessionId ?? "",
+              that.sessions.get(req.common?.sessionId ?? ""),
+              req,
+              MessageType.TRANSFER_COMMENCE_REQUEST,
+              MessageType.TRANSFER_COMMENCE_RESPONSE,
+              TransferCommenceResponseSchema,
+              () => that.TransferCommenceImplementation(req),
+            );
           },
         });
       } catch (err) {

@@ -1,0 +1,19 @@
+%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'14px', 'fontFamily':'Segoe UI, system-ui, sans-serif', 'primaryColor':'#22c55e','primaryTextColor':'#ffffff','primaryBorderColor':'#16a34a','lineColor':'#86efac','secondaryColor':'#4ade80','tertiaryColor':'#86efac', 'noteBkgColor':'#d1fae5', 'noteTextColor':'#065f46'}}}%%
+stateDiagram-v2
+  [*] --> RUNNING : Transfer started
+
+  RUNNING --> CRASHED : Gateway crashes (becomes silent)
+
+  CRASHED --> RESTARTED : Self-healing mode, the same gateway comes back with its keys
+  CRASHED --> SESSION_RESUMPTION : Primary-backup mode, a backup detects the crash by timeout
+  SESSION_RESUMPTION --> RESTARTED : Counterparty accepts the backup (section 6.1)
+
+  RESTARTED --> STATE_SYNC : Send RECOVER
+  STATE_SYNC --> LOG_UPDATED : Receive RECOVER-UPDATE, apply the log diff
+  LOG_UPDATED --> RECOVERY_CONFIRMED : Send RECOVER-UPDATE-ACK, receive RECOVER-SUCCESS
+
+  RECOVERY_CONFIRMED --> RUNNING : Resume SATP
+
+  RUNNING --> ROLLING_BACK : Recovery not done within the transfer timeout (section 5.2.2)
+  ROLLING_BACK --> ROLLED_BACK : ROLLBACK and ROLLBACK-ACK exchanged
+  ROLLED_BACK --> [*] : Transfer aborted

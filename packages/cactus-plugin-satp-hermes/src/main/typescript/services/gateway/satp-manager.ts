@@ -47,6 +47,9 @@ import {
 } from "../../core/stage-services/satp-service";
 import { Stage2SATPHandler } from "../../core/stage-handlers/stage2-handler";
 import { Stage3SATPHandler } from "../../core/stage-handlers/stage3-handler";
+import { SatpStageKey } from "../../generated/gateway-client/typescript-axios";
+import { create } from "@bufbuild/protobuf";
+import { ProtocolErrorMessageHandler } from "../../core/stage-handlers/protocol-message-handler";
 import { SATPCrossChainManager } from "../../cross-chain-mechanisms/satp-cc-manager";
 import { GatewayOrchestrator } from "./gateway-orchestrator";
 import { State } from "../../generated/proto/cacti/satp/v13/session/session_pb";
@@ -57,14 +60,43 @@ import type { SatpStage2Service } from "../../generated/proto/cacti/satp/v13/ser
 import type { SatpStage3Service } from "../../generated/proto/cacti/satp/v13/service/stage_3_pb";
 import type { Client as ConnectClient } from "@connectrpc/connect";
 import {
+  AbortSessionRequestSchema,
+  ErrorSessionRequestSchema,
+  ProtocolMessageService,
+  RejectSessionRequestSchema,
+} from "../../generated/proto/cacti/satp/v13/service/protocol_messages_pb";
+import type {
+  AbortSessionResponse,
+  ErrorSessionResponse,
+  RejectSessionResponse,
+} from "../../generated/proto/cacti/satp/v13/service/protocol_messages_pb";
+import {
   ClaimFormat,
   MessageType,
+} from "../../generated/proto/cacti/satp/v13/common/message_pb";
+import {
+  CommonSatpSchema,
+  ErrorMessageSchema,
+  RejectMessageSchema,
+  SessionAbortMessageSchema,
 } from "../../generated/proto/cacti/satp/v13/common/message_pb";
 import {
   getMessageInSessionData,
   saveTimestamp,
   TimestampType,
 } from "../../core/session-utils";
+import {
+  DEFAULT_CRASH_RECOVERY_TIMINGS,
+  stalenessThresholdMs,
+} from "../../core/crash-management/crash-detection";
+import { sendWhileUnavailable } from "../../core/crash-management/resend";
+import {
+  requireSession,
+  resumeEntryStage,
+  resumeSession,
+  sessionDataView,
+} from "../../core/crash-management/recovery-messages";
+import { SessionNotResumableError } from "../../core/errors/crash-recovery-errors";
 import {
   TransferProposalRequest,
   TransferProposalResponse,
@@ -101,7 +133,12 @@ import {
   NetworkId,
 } from "../../generated/gateway-client/typescript-axios";
 import { LedgerType } from "@hyperledger-cacti/cactus-core-api";
-import { SATP_IMPLEMENTED_LEDGERS } from "../../core/constants";
+import {
+  SATP_CORE_VERSION,
+  SATP_IMPLEMENTED_LEDGERS,
+} from "../../core/constants";
+import { counterpartyNetworkId } from "../../core/crash-management/recovery-messages";
+import { signProtoMessage, type GenMessage } from "../../utils/gateway-utils";
 import {
   ILocalLogRepository,
   IRemoteLogRepository,
@@ -114,6 +151,21 @@ import {
 import { MonitorService } from "../monitoring/monitor";
 import { context, SpanStatusCode } from "@opentelemetry/api";
 import type { AdapterManager } from "../../adapters/adapter-manager";
+
+/**
+ * Signs the request of a control RPC. Core's Reject, Error and Session
+ * Abort messages have no signature field, so each travels inside a request
+ * that has one. The scheme is the one of the crash sub-protocol: the
+ * canonical proto-JSON form of the request, signature field empty.
+ */
+function signControlRequest<T extends { senderSignature: string }>(
+  schema: GenMessage<any>,
+  request: T,
+  signer: JsObjectSigner,
+): T {
+  request.senderSignature = signProtoMessage(signer, schema, request);
+  return request;
+}
 
 export interface ISATPManagerOptions {
   logLevel?: LogLevelDesc;
@@ -130,6 +182,28 @@ export interface ISATPManagerOptions {
   monitorService: MonitorService;
   adapterManager?: AdapterManager;
   supportedLedgers?: LedgerType[];
+  /**
+   * STRICT MODE for control-RPC (Reject/Error/Abort) authentication
+   * (adversarial-review risk R2-H1), surfaced from the gateway plugin config.
+   *
+   * - `false` / omitted (DEFAULT, lenient guardrail): unsigned control
+   *   messages are accepted with a LOUD warning; signed messages are always
+   *   verified and invalid signatures are rejected.
+   * - `true`: unsigned control messages are REJECTED fail-closed by the
+   *   ProtocolErrorMessageHandler. Only enable when all counterparty gateways
+   *   run the signing senders (satp-manager rejectTransfer/errorTransfer/
+   *   abortTransfer or equivalent embedder-side signing).
+   */
+  strictControlMessageAuth?: boolean;
+  /**
+   * The gateway's crash-recovery timeout. A request the counterparty
+   * answers `Unavailable` is sent again for this long, or for the
+   * session's `maxTimeout` when it has one. Defaults to
+   * {@link DEFAULT_CRASH_RECOVERY_TIMINGS}.
+   */
+  crashRecoveryTimeoutMs?: number;
+  /** Wait between two sends of a request. Defaults to 1000 ms. */
+  resendIntervalMs?: number;
 }
 export class SATPManager {
   public static readonly CLASS_NAME = "SATPManager";
@@ -164,6 +238,13 @@ export class SATPManager {
 
   private readonly supportedLedgers?: LedgerType[];
 
+  private readonly strictControlMessageAuth: boolean;
+
+  private readonly crashRecoveryTimeoutMs: number;
+  private readonly resendIntervalMs: number;
+  /** Sessions whose {@link transfer} has not returned yet. */
+  private readonly transfersRunning = new Set<string>();
+
   constructor(public readonly options: ISATPManagerOptions) {
     const fnTag = `${SATPManager.CLASS_NAME}#constructor()`;
     Checks.truthy(options, `${fnTag} arg options`);
@@ -189,6 +270,11 @@ export class SATPManager {
     this.auditRepository = options.auditRepository;
     this.claimFormat = options.claimFormat || ClaimFormat.DEFAULT;
     this.supportedLedgers = options.supportedLedgers;
+    this.strictControlMessageAuth = options.strictControlMessageAuth === true;
+    this.crashRecoveryTimeoutMs =
+      options.crashRecoveryTimeoutMs ??
+      DEFAULT_CRASH_RECOVERY_TIMINGS.timeoutMs;
+    this.resendIntervalMs = options.resendIntervalMs ?? 1_000;
     const satpLoggerConfig: IGatewayPersistenceConfig = {
       localRepository: this.localRepository,
       remoteRepository: this.remoteRepository,
@@ -244,6 +330,25 @@ export class SATPManager {
         );
 
         this.initializeHandlers(handlersClasses, handlersOptions);
+
+        // Register the cross-stage protocol message handler separately because
+        // it has a different constructor signature from stage handlers.
+        // Control-RPC (Reject/Error/Abort) authentication (R2-H1): this gateway
+        // signs and registers keys, so the receive side can authenticate. With
+        // the DEFAULT lenient mode unsigned control messages are still accepted
+        // (loud warning logged); strictControlMessageAuth flips to fail-closed.
+        const protocolHandler = new ProtocolErrorMessageHandler({
+          sessions: this.sessions,
+          logLevel: level,
+          monitorService: this.monitorService,
+          signer: this.signer,
+          pubkeys: this.gatewaysPubKeys,
+          strictControlMessageAuth: this.strictControlMessageAuth,
+        });
+        this.satpHandlers.set(
+          protocolHandler.getHandlerIdentifier(),
+          protocolHandler,
+        );
 
         this.orchestrator.addHandlers(this.satpHandlers);
 
@@ -318,6 +423,49 @@ export class SATPManager {
     const activeSessionsCount = this.sessions.size;
     this.logger.debug(`${fnTag} active sessions: ${activeSessionsCount}`);
     return this.sessions;
+  }
+
+  /**
+   * Returns the registered stage handlers (stage 0-3 plus crash-recovery and
+   * protocol handlers), keyed by handler type. Used by the Temporal worker
+   * bootstrap to build the protocol activities.
+   */
+  public getHandlers(): Map<string, SATPHandler> {
+    return this.satpHandlers;
+  }
+
+  /**
+   * Returns the four SATP stage handlers (stage 0-3), or undefined when any
+   * of them is missing. Used by the Temporal worker bootstrap to build the
+   * protocol activities.
+   */
+  public getStageHandlers():
+    | {
+        stage0: Stage0SATPHandler;
+        stage1: Stage1SATPHandler;
+        stage2: Stage2SATPHandler;
+        stage3: Stage3SATPHandler;
+      }
+    | undefined {
+    const byStage = (stage: string): SATPHandler | undefined =>
+      [...this.satpHandlers.values()].find((h) => h.getStage() === stage);
+
+    const stage0 = byStage(SatpStageKey.Stage0) as
+      | Stage0SATPHandler
+      | undefined;
+    const stage1 = byStage(SatpStageKey.Stage1) as
+      | Stage1SATPHandler
+      | undefined;
+    const stage2 = byStage(SatpStageKey.Stage2) as
+      | Stage2SATPHandler
+      | undefined;
+    const stage3 = byStage(SatpStageKey.Stage3) as
+      | Stage3SATPHandler
+      | undefined;
+
+    return stage0 && stage1 && stage2 && stage3
+      ? { stage0, stage1, stage2, stage3 }
+      : undefined;
   }
 
   public getSession(sessionId: string): SATPSession | undefined {
@@ -453,6 +601,7 @@ export class SATPManager {
           dbLogger: this.dbLogger,
           claimFormat: claimFormat,
           monitorService: this.monitorService,
+          sessions: this.sessions,
         }));
       } catch (error) {
         span.setStatus({
@@ -644,6 +793,379 @@ export class SATPManager {
     this.gatewaysPubKeys.set(this.orchestrator.getSelfId(), ourClaimPubKey);
   }
 
+  // ==========================================================================
+  // Control-plane senders (SATP v13 §8.5 / §10.6 / §10.7) — risk R2-H1
+  //
+  // These are the production sender counterparts of the ProtocolErrorMessage
+  // Handler's receive side: each builds the control message, puts it in the
+  // request of its RPC, signs the request with the CANONICAL proto-JSON
+  // scheme (signProtoMessage, `senderSignature` field — the exact scheme the
+  // receiving handler verifies), and transmits it over the counterparty's
+  // `/protocol` channel. The signature is a field of the request, so it
+  // reaches the receiver over any transport.
+  // ==========================================================================
+
+  /**
+   * Resolves the role-appropriate SessionData for a session (client view
+   * first, then server view), or undefined when the session has neither.
+   */
+  private getSessionDataView(session: SATPSession): SessionData | undefined {
+    if (session.hasClientSessionData()) {
+      return session.getClientSessionData();
+    }
+    if (session.hasServerSessionData()) {
+      return session.getServerSessionData();
+    }
+    return undefined;
+  }
+
+  /**
+   * Resolves the counterparty's `/protocol` connect client for the given
+   * session view. The counterparty's network is chosen by the view's role,
+   * as on the crash channel. Trying the recipient network first, whatever
+   * the role, sent a destination gateway's control messages to itself:
+   * every gateway holds a loopback channel for its own network.
+   * Throws when the role is not set or no client can be resolved.
+   */
+  private getProtocolClient(
+    sessionData: SessionData,
+  ): ConnectClient<typeof ProtocolMessageService> {
+    const fnTag = `${SATPManager.CLASS_NAME}#getProtocolClient()`;
+    const networkId = counterpartyNetworkId(sessionData);
+    const client = this.orchestrator
+      .getChannel(networkId)
+      .clients.get("protocol") as
+      | ConnectClient<typeof ProtocolMessageService>
+      | undefined;
+    if (!client) {
+      throw new Error(
+        `${fnTag} no protocol-message client on the channel for network ${networkId}`,
+      );
+    }
+    return client;
+  }
+
+  /**
+   * Sends a signed Reject Message (v13 §8.5) for the given session to the
+   * counterparty gateway, terminating the session remotely.
+   *
+   * NOTE: the receiving gateway DELETES the session on an authenticated
+   * reject — this is a deliberately destructive operation and therefore has
+   * NO automatic in-tree trigger; it is an operator/embedder-level decision.
+   *
+   * @returns the counterparty's ack; check `ack.accepted` for the outcome
+   *          (an unauthenticated/wrong-key reject is refused with
+   *          `accepted: false`).
+   * @throws when the session or its data is unknown, or the counterparty
+   *         channel is unreachable (transport errors propagate).
+   */
+  public async rejectTransfer(
+    sessionId: string,
+    reasonCode: string,
+  ): Promise<RejectSessionResponse> {
+    const fnTag = `${SATPManager.CLASS_NAME}#rejectTransfer()`;
+    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+    return context.with(ctx, async () => {
+      try {
+        this.logger.info(
+          `${fnTag} sending Reject for session ${sessionId} reasonCode=${reasonCode}`,
+        );
+        const sessionData = this.requireSessionDataForControlMessage(
+          sessionId,
+          fnTag,
+        );
+        const msg = create(RejectMessageSchema, {
+          common: create(CommonSatpSchema, {
+            version: sessionData.version || SATP_CORE_VERSION,
+            messageType: MessageType.INIT_REJECT,
+            sessionId,
+            transferContextId: sessionData.transferContextId,
+          }),
+          hashPrevMessage: "",
+          reasonCode,
+          timestamp: Date.now().toString(),
+        });
+        const ack = await this.getProtocolClient(sessionData).rejectSession(
+          signControlRequest(
+            RejectSessionRequestSchema,
+            create(RejectSessionRequestSchema, { message: msg }),
+            this.signer,
+          ),
+        );
+        this.logControlMessageAck(
+          fnTag,
+          sessionId,
+          "Reject",
+          ack.accepted,
+          ack.reason,
+        );
+        return ack;
+      } catch (error) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
+        span.recordException(error);
+        throw error;
+      } finally {
+        span.end();
+      }
+    });
+  }
+
+  /**
+   * Sends a signed Error Message (v13 §10.6) for the given session to the
+   * counterparty gateway. The receiving side of this RPC is NON-destructive
+   * (it logs and acks; it never mutates the session), which is what makes it
+   * safe to send automatically — the forward flow's error path
+   * ({@link transfer}) does exactly that, best-effort.
+   *
+   * @returns the counterparty's ack; check `ack.accepted` for the outcome.
+   * @throws when the session or its data is unknown, or the counterparty
+   *         channel is unreachable (transport errors propagate).
+   */
+  public async errorTransfer(
+    sessionId: string,
+    details?: {
+      errorMsgType?: string;
+      errorType?: string;
+      errorSeverity?: string;
+    },
+  ): Promise<ErrorSessionResponse> {
+    const fnTag = `${SATPManager.CLASS_NAME}#errorTransfer()`;
+    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+    return context.with(ctx, async () => {
+      try {
+        this.logger.info(
+          `${fnTag} sending Error for session ${sessionId} type=${details?.errorType ?? ""} severity=${details?.errorSeverity ?? ""}`,
+        );
+        const sessionData = this.requireSessionDataForControlMessage(
+          sessionId,
+          fnTag,
+        );
+        const msg = create(ErrorMessageSchema, {
+          common: create(CommonSatpSchema, {
+            version: sessionData.version || SATP_CORE_VERSION,
+            messageType: MessageType.ERROR,
+            sessionId,
+            transferContextId: sessionData.transferContextId,
+          }),
+          errorMsgType: details?.errorMsgType ?? "",
+          errorType: details?.errorType ?? "",
+          errorSeverity: details?.errorSeverity ?? "",
+        });
+        const ack = await this.getProtocolClient(sessionData).errorSession(
+          signControlRequest(
+            ErrorSessionRequestSchema,
+            create(ErrorSessionRequestSchema, { message: msg }),
+            this.signer,
+          ),
+        );
+        this.logControlMessageAck(
+          fnTag,
+          sessionId,
+          "Error",
+          ack.accepted,
+          ack.reason,
+        );
+        return ack;
+      } catch (error) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
+        span.recordException(error);
+        throw error;
+      } finally {
+        span.end();
+      }
+    });
+  }
+
+  /**
+   * Sends a signed Session Abort Message (v13 §10.7) for the given session to
+   * the counterparty gateway. Like Reject, an effective abort DELETES the
+   * receiver's session (v13 §11.4 effectiveness check), so this is an
+   * operator/embedder-level operation with no automatic in-tree trigger — the
+   * crash sub-protocol's signed ROLLBACK RPC is the structured notification
+   * path for crash-driven rollbacks.
+   *
+   * @returns the counterparty's ack; `ack.accepted` reflects the §11.4
+   *          effectiveness verdict.
+   * @throws when the session or its data is unknown, or the counterparty
+   *         channel is unreachable (transport errors propagate).
+   */
+  public async abortTransfer(sessionId: string): Promise<AbortSessionResponse> {
+    const fnTag = `${SATPManager.CLASS_NAME}#abortTransfer()`;
+    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+    return context.with(ctx, async () => {
+      try {
+        this.logger.info(
+          `${fnTag} sending SessionAbort for session ${sessionId}`,
+        );
+        const sessionData = this.requireSessionDataForControlMessage(
+          sessionId,
+          fnTag,
+        );
+        const msg = create(SessionAbortMessageSchema, {
+          common: create(CommonSatpSchema, {
+            version: sessionData.version || SATP_CORE_VERSION,
+            messageType: MessageType.SESSION_ABORT,
+            sessionId,
+            transferContextId: sessionData.transferContextId,
+          }),
+        });
+        const ack = await this.getProtocolClient(sessionData).abortSession(
+          signControlRequest(
+            AbortSessionRequestSchema,
+            create(AbortSessionRequestSchema, { message: msg }),
+            this.signer,
+          ),
+        );
+        this.logControlMessageAck(
+          fnTag,
+          sessionId,
+          "SessionAbort",
+          ack.accepted,
+          ack.reason,
+        );
+        return ack;
+      } catch (error) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
+        span.recordException(error);
+        throw error;
+      } finally {
+        span.end();
+      }
+    });
+  }
+
+  /** Shared guard for the control senders: session must exist and carry data. */
+  private requireSessionDataForControlMessage(
+    sessionId: string,
+    fnTag: string,
+  ): SessionData {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new Error(`${fnTag} session not found: ${sessionId}`);
+    }
+    const sessionData = this.getSessionDataView(session);
+    if (!sessionData) {
+      throw new Error(
+        `${fnTag} session ${sessionId} has no client or server session data`,
+      );
+    }
+    return sessionData;
+  }
+
+  /** Observability for control-message outcomes (accepted vs refused). */
+  private logControlMessageAck(
+    fnTag: string,
+    sessionId: string,
+    messageType: string,
+    accepted: boolean,
+    reason: string,
+  ): void {
+    if (accepted) {
+      this.logger.info(
+        `${fnTag} ${messageType} for session ${sessionId} accepted by counterparty: ${reason}`,
+      );
+    } else {
+      this.logger.warn(
+        `${fnTag} ${messageType} for session ${sessionId} REFUSED by counterparty: ${reason}`,
+      );
+    }
+  }
+
+  /**
+   * Best-effort §10.6 Error notification to the counterparty after a
+   * forward-flow failure — the protocol-flow error path of the R2-H1 sender
+   * wiring. The Error RPC's receive side is non-destructive (logs and acks,
+   * never mutates sessions), so this cannot harm counterparty convergence.
+   *
+   * EVERY failure here is logged and swallowed BY DESIGN: this runs inside
+   * the error path of {@link transfer} and must never mask (or replace) the
+   * original TransactError the caller needs to see.
+   */
+  private async notifyCounterpartyOfError(
+    session: SATPSession,
+    cause: unknown,
+  ): Promise<void> {
+    const fnTag = `${SATPManager.CLASS_NAME}#notifyCounterpartyOfError()`;
+    try {
+      await this.errorTransfer(session.getSessionId(), {
+        errorMsgType: "",
+        errorType: "transfer-failed",
+        errorSeverity: "error",
+      });
+    } catch (err) {
+      this.logger.warn(
+        `${fnTag} failed to deliver §10.6 Error notification for session ${session.getSessionId()} (original failure: ${String(cause)}): ${err}`,
+      );
+    }
+  }
+
+  /**
+   * Sends a request of the forward flow, and sends it again while the
+   * counterparty answers `Unavailable`. It stops when the session leaves
+   * ONGOING, for instance when crash detection starts to roll it back, and
+   * once the counterparty has been silent for as long as crash detection
+   * allows.
+   */
+  private async sendRequest<Req, Res>(
+    session: SATPSession,
+    call: (request: Req) => Promise<Res>,
+    request: Req,
+  ): Promise<Res> {
+    const fnTag = `${SATPManager.CLASS_NAME}#sendRequest()`;
+    const sessionData = session.getClientSessionData();
+    return sendWhileUnavailable(() => call(request), {
+      windowMs: stalenessThresholdMs(sessionData, {
+        ...DEFAULT_CRASH_RECOVERY_TIMINGS,
+        timeoutMs: this.crashRecoveryTimeoutMs,
+      }),
+      intervalMs: this.resendIntervalMs,
+      shouldContinue: () => sessionData.state === State.ONGOING,
+      onUnavailable: (error, attempt) =>
+        this.logger.warn(
+          `${fnTag} session ${session.getSessionId()}: counterparty answered Unavailable (${error.rawMessage}); sending the request again in ${this.resendIntervalMs} ms (attempt ${attempt})`,
+        ),
+    });
+  }
+
+  /**
+   * Continues a session that crash recovery left RECOVERED (draft-06 §5.1,
+   * last step). Sets the session back to ONGOING; on the client it then
+   * sends the last stored request again and runs the transfer to its end,
+   * and on the server it serves the client's requests again.
+   *
+   * @throws SessionNotResumableError when the session is not RECOVERED or
+   *   its transfer is still running.
+   */
+  public async resume(sessionId: string): Promise<void> {
+    const fnTag = `${SATPManager.CLASS_NAME}#resume()`;
+    const session = requireSession(this.sessions, sessionId);
+    const state = sessionDataView(session).state;
+    if (state !== State.RECOVERED) {
+      throw new SessionNotResumableError(
+        fnTag,
+        sessionId,
+        `it is ${State[state]}, not RECOVERED`,
+      );
+    }
+    if (this.transfersRunning.has(sessionId)) {
+      throw new SessionNotResumableError(
+        fnTag,
+        sessionId,
+        "its transfer is still running",
+      );
+    }
+    await resumeSession(this.localRepository, session);
+    if (!session.hasClientSessionData()) {
+      this.logger.info(`${fnTag} session ${sessionId} resumed as server`);
+      return;
+    }
+    const entry = resumeEntryStage(session.getClientSessionData());
+    this.logger.info(
+      `${fnTag} session ${sessionId} resumed as client at ${MessageType[entry]}`,
+    );
+    await this.transfer(session, entry);
+  }
+
   public async transfer(
     session: SATPSession,
     stage?: MessageType,
@@ -651,6 +1173,7 @@ export class SATPManager {
     const fnTag = `${SATPManager.CLASS_NAME}#transfer()`;
     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
     await context.with(ctx, async () => {
+      this.transfersRunning.add(session.getSessionId());
       try {
         try {
           if (!stage) {
@@ -794,8 +1317,11 @@ export class SATPManager {
                 }
               }
 
-              newSessionResponse =
-                await clientSatpStage0.newSession(newSessionRequest);
+              newSessionResponse = await this.sendRequest(
+                session,
+                (request) => clientSatpStage0.newSession(request),
+                newSessionRequest,
+              );
 
               this.logger.debug(
                 `${fnTag}, newSessionResponse: ${safeStableStringify(newSessionResponse)}`,
@@ -858,7 +1384,9 @@ export class SATPManager {
                 }
               }
 
-              preSATPTransferResponse = await clientSatpStage0.preSATPTransfer(
+              preSATPTransferResponse = await this.sendRequest(
+                session,
+                (request) => clientSatpStage0.preSATPTransfer(request),
                 preSATPTransferRequest,
               );
 
@@ -925,10 +1453,11 @@ export class SATPManager {
                 }
               }
 
-              transferProposalResponse =
-                await clientSatpStage1.transferProposal(
-                  transferProposalRequest,
-                );
+              transferProposalResponse = await this.sendRequest(
+                session,
+                (request) => clientSatpStage1.transferProposal(request),
+                transferProposalRequest,
+              );
 
               this.logger.debug(
                 `${fnTag}, transferProposalResponse: ${safeStableStringify(transferProposalResponse)}`,
@@ -986,10 +1515,11 @@ export class SATPManager {
                 }
               }
 
-              transferCommenceResponse =
-                await clientSatpStage1.transferCommence(
-                  transferCommenceRequest,
-                );
+              transferCommenceResponse = await this.sendRequest(
+                session,
+                (request) => clientSatpStage1.transferCommence(request),
+                transferCommenceRequest,
+              );
 
               this.logger.debug(
                 `${fnTag}, transferCommenceResponse: ${safeStableStringify(transferCommenceResponse)}`,
@@ -1049,8 +1579,11 @@ export class SATPManager {
                 }
               }
 
-              lockAssertionResponse =
-                await clientSatpStage2.lockAssertion(lockAssertionRequest);
+              lockAssertionResponse = await this.sendRequest(
+                session,
+                (request) => clientSatpStage2.lockAssertion(request),
+                lockAssertionRequest,
+              );
 
               this.logger.debug(
                 `${fnTag}, lockAssertionResponse: ${safeStableStringify(lockAssertionResponse)}`,
@@ -1110,7 +1643,9 @@ export class SATPManager {
                 }
               }
 
-              commitReadyResponse = await clientSatpStage3.commitPreparation(
+              commitReadyResponse = await this.sendRequest(
+                session,
+                (request) => clientSatpStage3.commitPreparation(request),
                 commitPreparationRequest,
               );
 
@@ -1172,7 +1707,9 @@ export class SATPManager {
               }
 
               commitFinalAcknowledgementReceiptResponse =
-                await clientSatpStage3.commitFinalAssertion(
+                await this.sendRequest(
+                  session,
+                  (request) => clientSatpStage3.commitFinalAssertion(request),
                   commitFinalAssertionRequest,
                 );
 
@@ -1235,10 +1772,11 @@ export class SATPManager {
                 }
               }
 
-              transferCompleteResponse =
-                await clientSatpStage3.transferComplete(
-                  transferCompleteRequest,
-                );
+              transferCompleteResponse = await this.sendRequest(
+                session,
+                (request) => clientSatpStage3.transferComplete(request),
+                transferCompleteRequest,
+              );
 
               this.logger.debug(
                 `${fnTag}, transferCompleteResponse: ${safeStableStringify(transferCompleteResponse)}`,
@@ -1265,6 +1803,10 @@ export class SATPManager {
           );
         } catch (error) {
           this.logger.error(`${fnTag}, Failed to transact\nError: ${error}`);
+          // R2-H1 sender wiring: tell the counterparty the transfer failed
+          // (§10.6 Error — non-destructive on receive). Best-effort: failures
+          // are logged inside, never masked, and the TransactError still wins.
+          await this.notifyCounterpartyOfError(session, error);
           throw new TransactError(fnTag, error);
         }
       } catch (error) {
@@ -1275,6 +1817,7 @@ export class SATPManager {
         span.recordException(error);
         throw error;
       } finally {
+        this.transfersRunning.delete(session.getSessionId());
         span.end();
       }
     });

@@ -107,7 +107,12 @@
  */
 
 import { ConnectRouter } from "@connectrpc/connect";
-import { SatpStage3Service } from "../../generated/proto/cacti/satp/v13/service/stage_3_pb";
+import {
+  CommitPreparationResponseSchema,
+  CommitFinalAssertionResponseSchema,
+  TransferCompleteResponseSchema,
+  SatpStage3Service,
+} from "../../generated/proto/cacti/satp/v13/service/stage_3_pb";
 import {
   CommitFinalAssertionResponse,
   CommitFinalAssertionRequest,
@@ -132,6 +137,7 @@ import {
   buildAdapterPayload,
   applyCrossStageProtocolMessage,
   abortOnReceivedProtocolTermination,
+  StepsInFlight,
 } from "./handler-utils";
 import {
   FailedToCreateMessageError,
@@ -311,6 +317,9 @@ export class Stage3SATPHandler implements SATPHandler {
    * @private
    */
   private sessions: Map<string, SATPSession>;
+
+  /** The requests this handler is processing now. */
+  private readonly stepsInFlight = new StepsInFlight();
 
   /**
    * Client-side service implementation for Stage 3 operations.
@@ -1152,15 +1161,39 @@ export class Stage3SATPHandler implements SATPHandler {
         const that = this;
         router.service(SatpStage3Service, {
           async commitPreparation(req): Promise<CommitPreparationResponse> {
-            return await that.CommitPreparationImplementation(req);
+            return that.stepsInFlight.serve(
+              req.common?.sessionId ?? "",
+              that.sessions.get(req.common?.sessionId ?? ""),
+              req,
+              MessageType.COMMIT_PREPARE,
+              MessageType.COMMIT_READY,
+              CommitPreparationResponseSchema,
+              () => that.CommitPreparationImplementation(req),
+            );
           },
           async commitFinalAssertion(
             req,
           ): Promise<CommitFinalAssertionResponse> {
-            return await that.CommitFinalAssertionImplementation(req);
+            return that.stepsInFlight.serve(
+              req.common?.sessionId ?? "",
+              that.sessions.get(req.common?.sessionId ?? ""),
+              req,
+              MessageType.COMMIT_FINAL,
+              MessageType.ACK_COMMIT_FINAL,
+              CommitFinalAssertionResponseSchema,
+              () => that.CommitFinalAssertionImplementation(req),
+            );
           },
           async transferComplete(req): Promise<TransferCompleteResponse> {
-            return await that.TransferCompleteImplementation(req);
+            return that.stepsInFlight.serve(
+              req.common?.sessionId ?? "",
+              that.sessions.get(req.common?.sessionId ?? ""),
+              req,
+              MessageType.COMMIT_TRANSFER_COMPLETE,
+              MessageType.COMMIT_TRANSFER_COMPLETE_RESPONSE,
+              TransferCompleteResponseSchema,
+              () => that.TransferCompleteImplementation(req),
+            );
           },
         });
       } catch (err) {

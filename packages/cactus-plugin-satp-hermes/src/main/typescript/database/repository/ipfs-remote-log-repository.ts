@@ -114,8 +114,12 @@ export class IPFSRemoteLogRepository implements IRemoteLogRepository {
           Buffer.from(response.data.value, "base64").toString(),
         );
       })
-      .catch(() => {
-        throw new Error(`${fnTag}, error when logging to ipfs`);
+      .catch((error: unknown) => {
+        // Keep the underlying cause visible: a bare rethrow here discarded
+        // whether the retrieval failed vs the payload being unparseable.
+        throw new Error(
+          `${fnTag}, error when reading log entry from ipfs: ${String(error)}`,
+        );
       });
   }
 
@@ -141,8 +145,11 @@ export class IPFSRemoteLogRepository implements IRemoteLogRepository {
         key: log.key,
         value: logBase64,
       })
-      .catch(() => {
-        throw new Error(`${fnTag}, error when logging to ipfs`);
+      .catch((error: unknown) => {
+        // Keep the underlying cause visible (which object/key failed and why).
+        throw new Error(
+          `${fnTag}, error when logging to ipfs (key=${log.key}): ${String(error)}`,
+        );
       });
   }
 

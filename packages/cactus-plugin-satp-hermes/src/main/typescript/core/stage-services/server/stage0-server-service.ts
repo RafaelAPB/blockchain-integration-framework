@@ -88,8 +88,11 @@ import {
   saveTimestamp,
   SessionType,
   TimestampType,
+  saveMessageInSessionData,
 } from "../../session-utils";
 import { createAssetId } from "../../../cross-chain-mechanisms/bridge/ontology/assets/asset";
+import { Type } from "../../../generated/proto/cacti/satp/v13/session/session_pb";
+import { receiptOfEarlierRun } from "../../crash-management/ledger-actions";
 import {
   SATPService,
   SATPServiceType,
@@ -162,6 +165,7 @@ export class Stage0ServerService extends SATPService {
       serviceType: Stage0ServerService.SERVICE_TYPE,
       dbLogger: ops.dbLogger,
       monitorService: ops.monitorService,
+      sessions: ops.sessions,
     };
     super(commonOptions);
     if (ops.bridgeManager == undefined) {
@@ -260,6 +264,12 @@ export class Stage0ServerService extends SATPService {
 
         const newSessionData = session.getServerSessionData();
 
+        // This gateway received the transfer — record the SERVER role on the
+        // session data (covers every creation branch above) so role guards
+        // downstream (e.g. Temporal rollback activities,
+        // SATPSession.recreateSession) can resolve this gateway's side.
+        newSessionData.role = Type.SERVER;
+
         newSessionData.clientGatewayPubkey = clientPubKey;
 
         saveSignature(
@@ -337,6 +347,14 @@ export class Stage0ServerService extends SATPService {
         }
 
         sessionData.senderGatewayNetworkId = request.senderGatewayNetworkId;
+
+        // Received before, by a run that stopped before it answered: that
+        // run may already have wrapped the asset under the id it minted.
+        const earlierTokenId =
+          getMessageHash(sessionData, MessageType.PRE_SATP_TRANSFER_REQUEST) ===
+          getHash(request)
+            ? sessionData.receiverAsset?.tokenId
+            : undefined;
 
         if (request.senderAsset == undefined) {
           throw new Error(`${fnTag}, Sender Asset is missing`);
@@ -417,11 +435,13 @@ export class Stage0ServerService extends SATPService {
         //TODO maybe do a hard copy, reason: after the hash because this changes the req object
         sessionData.receiverAsset = request.receiverAsset;
 
-        sessionData.receiverAsset.tokenId = createAssetId(
-          request.contextId,
-          request.receiverAsset.tokenType,
-          sessionData.recipientGatewayNetworkId,
-        );
+        sessionData.receiverAsset.tokenId =
+          earlierTokenId ||
+          createAssetId(
+            request.contextId,
+            request.receiverAsset.tokenType,
+            sessionData.recipientGatewayNetworkId,
+          );
 
         this.Log.info(`${fnTag}, PreSATPTransferRequest passed all checks.`);
       } catch (err) {
@@ -510,6 +530,10 @@ export class Stage0ServerService extends SATPService {
             MessageType.NEW_SESSION_RESPONSE,
             TimestampType.PROCESSED,
           );
+
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(sessionData, newSessionResponse);
 
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,
@@ -656,7 +680,10 @@ export class Stage0ServerService extends SATPService {
             throw new AssetMissing(fnTag);
           }
 
-          const bridge = this.bridgeManager.getBridgeEndPoint(
+          // Still resolve the bridge endpoint for the receiver network: it
+          // validates that the network is registered and throws early when
+          // it is not.
+          this.bridgeManager.getBridgeEndPoint(
             {
               id: sessionData.receiverAsset?.networkId?.id,
               ledgerType: sessionData.receiverAsset?.networkId?.type,
@@ -668,9 +695,16 @@ export class Stage0ServerService extends SATPService {
             throw new LedgerAssetError(`${fnTag}, tokenType is missing`);
           }
 
-          sessionData.recipientGatewayNetworkId = bridge.getApproveAddress(
-            sessionData.receiverAsset?.tokenType,
-          );
+          // INVARIANT: recipientGatewayNetworkId must hold a network
+          // identifier that GatewayOrchestrator.getChannel() and
+          // resolveNetworkId() can resolve — the receiver asset's network id.
+          // It must never hold a contract address such as the approve/spender
+          // address returned by bridge.getApproveAddress(): the client copies
+          // this field from PreSATPTransferResponse, and a contract address
+          // here breaks counterparty channel resolution and server-side
+          // rollback network lookup on BOTH gateways.
+          sessionData.recipientGatewayNetworkId =
+            sessionData.receiverAsset?.networkId?.id ?? "";
 
           const preSATPTransferResponse = create(
             PreSATPTransferResponseSchema,
@@ -711,6 +745,10 @@ export class Stage0ServerService extends SATPService {
             MessageType.PRE_SATP_TRANSFER_RESPONSE,
             TimestampType.PROCESSED,
           );
+
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(sessionData, preSATPTransferResponse);
 
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,
@@ -756,6 +794,25 @@ export class Stage0ServerService extends SATPService {
         }
 
         const sessionData = session.getServerSessionData();
+        const { token, networkId } = buildAndCheckAsset(
+          fnTag,
+          stepTag,
+          this.Log,
+          sessionData,
+          SessionSide.SERVER,
+        );
+        const bridge = this.bridgeManager.getSATPExecutionLayer(
+          networkId,
+          this.claimFormat,
+        );
+        const earlier = await this.checkEarlierRun(
+          sessionData,
+          Type.SERVER,
+          "wrap",
+          bridge,
+          token,
+        );
+
         await this.dbLogger.persistLogEntry({
           sessionId: sessionData.id,
           type: "wrap-token-server",
@@ -774,25 +831,14 @@ export class Stage0ServerService extends SATPService {
           });
           this.Log.info(`${fnTag}, Wrapping Asset...`);
 
-          const tokenBuildData = buildAndCheckAsset(
-            fnTag,
-            stepTag,
-            this.Log,
-            sessionData,
-            SessionSide.SERVER,
-          );
-
-          const bridge = this.bridgeManager.getSATPExecutionLayer(
-            tokenBuildData.networkId,
-            this.claimFormat,
-          );
-
           sessionData.receiverWrapAssertionClaim = create(
             WrapAssertionClaimSchema,
             {},
           );
 
-          const res = await bridge.wrapAsset(tokenBuildData.token);
+          const res = earlier.tookEffect
+            ? await receiptOfEarlierRun(bridge, token, "wrap", earlier.evidence)
+            : await bridge.wrapAsset(token);
 
           sessionData.receiverWrapAssertionClaim.receipt = res.receipt;
 

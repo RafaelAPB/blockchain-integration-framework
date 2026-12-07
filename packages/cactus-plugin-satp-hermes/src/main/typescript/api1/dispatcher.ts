@@ -195,6 +195,18 @@ export interface BLODispatcherOptions {
   adapterManager?: AdapterManager;
   /** Operator-defined list of supported ledger types (optional) */
   supportedLedgers?: LedgerType[];
+  /**
+   * STRICT MODE for control-RPC (Reject/Error/Abort) authentication
+   * (optional, default false = lenient). Surfaced verbatim to the SATP
+   * manager's ProtocolErrorMessageHandler; see ISATPManagerOptions for the
+   * semantics.
+   */
+  strictControlMessageAuth?: boolean;
+  /**
+   * The gateway's crash-recovery timeout (optional), passed to the SATP
+   * manager; see ISATPManagerOptions.
+   */
+  crashRecoveryTimeoutMs?: number;
 }
 
 /**
@@ -338,6 +350,8 @@ export class BLODispatcher {
           monitorService: this.monitorService,
           adapterManager: this.adapterManager,
           supportedLedgers: options.supportedLedgers,
+          strictControlMessageAuth: options.strictControlMessageAuth,
+          crashRecoveryTimeoutMs: options.crashRecoveryTimeoutMs,
         };
 
         this.manager = new SATPManager(SATPManagerOpts);
@@ -353,6 +367,11 @@ export class BLODispatcher {
 
   public get className(): string {
     return BLODispatcher.CLASS_NAME;
+  }
+
+  /** Access to the underlying SATP manager (used by the Temporal bootstrap). */
+  public get satpManager(): SATPManager | undefined {
+    return this.manager;
   }
 
   /**

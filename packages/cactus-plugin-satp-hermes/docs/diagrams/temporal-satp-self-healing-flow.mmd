@@ -1,0 +1,30 @@
+%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'14px', 'fontFamily':'Segoe UI, system-ui, sans-serif', 'actorBkg':'#22c55e','actorTextColor':'#ffffff','actorBorder':'#16a34a','activationBkgColor':'#d1fae5','activationBorderColor':'#22c55e','signalColor':'#065f46','labelBoxBkgColor':'#f0fdf4','labelBoxBorderColor':'#22c55e','noteBkgColor':'#d1fae5','noteTextColor':'#065f46'}}}%%
+sequenceDiagram
+  participant CM as G1 CrashManager
+  participant W1 as G1 crashRecoveryChildWorkflow
+  participant H1 as G1 crash handler
+  participant H2 as G2 crash handler
+  participant W2 as G2 recoveryResponderWorkflow
+
+  Note over CM: G1 restarts and rebuilds its sessions from the local log
+  CM ->> W1: start (session set to RECOVERING)
+
+  W1 ->> H2: RECOVER (sendRecoverActivity)
+  H2 ->> W2: start, with the hash of RECOVER
+  H2 -->> W1: signed receipt
+
+  W2 ->> H1: RECOVER-UPDATE with the log diff (pushRecoverUpdateActivity)
+  Note over H1: Entries validated, stored as counterparty rows
+  H1 ->> W1: signal recoverUpdate (hashes only)
+  H1 -->> W2: signed receipt
+
+  W1 ->> H2: RECOVER-UPDATE-ACK (sendRecoverUpdateAckActivity)
+  H2 ->> W2: signal recoverUpdateAck
+  H2 -->> W1: signed receipt
+
+  W2 ->> H1: RECOVER-SUCCESS (pushRecoverSuccessActivity)
+  Note over H1: Session concluded as RECOVERED and persisted
+  H1 ->> W1: signal recoverSuccess
+  H1 -->> W2: signed receipt
+
+  Note over CM,W2: The transfer continues when the application calls SATPManager.resume

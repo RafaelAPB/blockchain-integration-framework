@@ -1,157 +1,189 @@
-import {
-  RecoverRequest,
-  RecoverRequestSchema,
-  RecoverSuccessRequest,
-  RecoverSuccessRequestSchema,
-  RollbackRequest,
-  RollbackRequestSchema,
-  RollbackState,
-} from "../../../typescript/generated/proto/cacti/satp/v13/service/crash_recovery_pb";
-import { JsObjectSigner } from "@hyperledger-cacti/cactus-common";
-import { SATPLogger as Logger } from "../../core/satp-logger";
 import { create } from "@bufbuild/protobuf";
-import { stringify as safeStableStringify } from "safe-stable-stringify";
-import { bufArray2HexStr, sign } from "../../utils/gateway-utils";
-import type { SessionData } from "../../generated/proto/cacti/satp/v13/session/session_pb";
+import type { JsObjectSigner } from "@hyperledger-cacti/cactus-common";
+import {
+  LogDiffSchema,
+  type LogEntry,
+} from "../../generated/proto/cacti/satp/v13/common/crash_recovery_log_pb";
+import {
+  RecoverRequestSchema,
+  RecoverSuccessRequestSchema,
+  RecoverUpdateAckRequestSchema,
+  RecoverUpdateRequestSchema,
+  RollbackAckRequestSchema,
+  RollbackProofSchema,
+  RollbackRequestSchema,
+  type RecoverRequest,
+  type RecoverSuccessRequest,
+  type RecoverUpdateAckRequest,
+  type RecoverUpdateRequest,
+  type RollbackAckRequest,
+  type RollbackRequest,
+} from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+import {
+  SATPStage,
+  type SessionData,
+} from "../../generated/proto/cacti/satp/v13/session/session_pb";
+import type { IRollbackOutcome } from "../../temporal/workflow-ids";
+import type { SATPLogger as Logger } from "../satp-logger";
 import { getCrashedStage } from "../session-utils";
-import { context, SpanStatusCode } from "@opentelemetry/api";
-import { MonitorService } from "../../services/monitoring/monitor";
+import {
+  RECOVERY_MESSAGE_TYPE,
+  safeSequenceNumber,
+  signRecoveryMessage,
+} from "./recovery-messages";
 
+/**
+ * Builds and signs the six messages of
+ * draft-belchior-satp-gateway-recovery-06 §5.3. Sending is done by the
+ * Temporal activities.
+ */
 export class CrashRecoveryClientService {
   constructor(
     private readonly log: Logger,
     private readonly signer: JsObjectSigner,
-    private readonly monitorService: MonitorService,
   ) {
-    this.log = log;
     this.log.trace(`Initialized ${CrashRecoveryClientService.name}`);
-    this.monitorService = monitorService;
   }
 
-  public async createRecoverRequest(
+  /** RECOVER (§5.3.1). */
+  public createRecoverRequest(
     sessionData: SessionData,
-  ): Promise<RecoverRequest> {
-    const fnTag = `${CrashRecoveryClientService.name}#createRecoverRequest`;
-    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    return context.with(ctx, () => {
-      try {
-        this.log.debug(
-          `${fnTag} - Creating RecoverRequest for sessionId: ${sessionData.id}`,
-        );
-
-        const satpPhase = getCrashedStage(sessionData);
-        const recoverMessage = create(RecoverRequestSchema, {
-          sessionId: sessionData.id,
-          messageType: "urn:ietf:SATP-2pc:msgtype:recover-msg",
-          satpPhase: String(satpPhase),
-          sequenceNumber: Number(sessionData.lastSequenceNumber),
-          isBackup: false,
-          newIdentityPublicKey: "",
-          lastEntryTimestamp: BigInt(sessionData.lastMessageReceivedTimestamp),
-          clientSignature: "",
-        });
-
-        const signature = bufArray2HexStr(
-          sign(this.signer, safeStableStringify(recoverMessage)),
-        );
-
-        recoverMessage.clientSignature = signature;
-
-        this.log.debug(`${fnTag} - RecoverRequest created:`, recoverMessage);
-
-        return recoverMessage;
-      } catch (err) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
-        span.recordException(err);
-        throw err;
-      } finally {
-        span.end();
-      }
-    });
+    lastEntryTimestampMs: number,
+  ): RecoverRequest {
+    return signRecoveryMessage(
+      this.signer,
+      RecoverRequestSchema,
+      create(RecoverRequestSchema, {
+        sessionId: sessionData.id,
+        contextId: sessionData.transferContextId,
+        messageType: RECOVERY_MESSAGE_TYPE.RECOVER,
+        satpPhase: SATPStage[getCrashedStage(sessionData)],
+        sequenceNumber: BigInt(safeSequenceNumber(sessionData)),
+        isBackup: false,
+        lastEntryTimestamp: BigInt(
+          Number.isFinite(lastEntryTimestampMs) ? lastEntryTimestampMs : 0,
+        ),
+      }),
+    );
   }
 
-  public async createRecoverSuccessRequest(
+  /** RECOVER-UPDATE (§5.3.2). Sent even when `entries` is empty (§5.4.1). */
+  public createRecoverUpdateRequest(
     sessionData: SessionData,
-  ): Promise<RecoverSuccessRequest> {
-    const fnTag = `${CrashRecoveryClientService.name}#createRecoverSuccessRequest`;
-    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    return context.with(ctx, () => {
-      try {
-        this.log.debug(
-          `${fnTag} - Creating RecoverSuccessRequest for sessionId: ${sessionData.id}`,
-        );
-
-        const recoverSuccessMessage = create(RecoverSuccessRequestSchema, {
-          sessionId: sessionData.id,
-          messageType: "urn:ietf:SATP-2pc:msgtype:recover-success-msg",
-          // TODO: implement
-          hashRecoverUpdateMessage: "",
-          success: true,
-          entriesChanged: [],
-          clientSignature: "",
-        });
-
-        const signature = bufArray2HexStr(
-          sign(this.signer, safeStableStringify(recoverSuccessMessage)),
-        );
-
-        recoverSuccessMessage.clientSignature = signature;
-
-        this.log.debug(
-          `${fnTag} - RecoverSuccessRequest created:`,
-          recoverSuccessMessage,
-        );
-
-        return recoverSuccessMessage;
-      } catch (err) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
-        span.recordException(err);
-        throw err;
-      } finally {
-        span.end();
-      }
-    });
+    hashRecoverMessage: string,
+    fromSequenceNumber: number,
+    entries: LogEntry[],
+  ): RecoverUpdateRequest {
+    const toSequenceNumber = entries.reduce(
+      (max, entry) => (entry.sequenceNumber > max ? entry.sequenceNumber : max),
+      BigInt(fromSequenceNumber),
+    );
+    return signRecoveryMessage(
+      this.signer,
+      RecoverUpdateRequestSchema,
+      create(RecoverUpdateRequestSchema, {
+        sessionId: sessionData.id,
+        contextId: sessionData.transferContextId,
+        messageType: RECOVERY_MESSAGE_TYPE.RECOVER_UPDATE,
+        hashRecoverMessage,
+        recoveredLogs: create(LogDiffSchema, {
+          fromSequenceNumber: BigInt(fromSequenceNumber),
+          toSequenceNumber,
+          entries,
+        }),
+      }),
+    );
   }
 
-  public async createRollbackRequest(
+  /** RECOVER-UPDATE-ACK (§5.1 step 3). */
+  public createRecoverUpdateAckRequest(
     sessionData: SessionData,
-    rollbackState: RollbackState,
-  ): Promise<RollbackRequest> {
-    const fnTag = `${CrashRecoveryClientService.name}#createRollbackRequest`;
-    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    return context.with(ctx, () => {
-      try {
-        this.log.debug(
-          `${fnTag} - Creating RollbackRequest for sessionId: ${sessionData.id}`,
-        );
+    success: boolean,
+    hashRecoverUpdateMessage: string,
+    entriesChanged: string[],
+  ): RecoverUpdateAckRequest {
+    return signRecoveryMessage(
+      this.signer,
+      RecoverUpdateAckRequestSchema,
+      create(RecoverUpdateAckRequestSchema, {
+        sessionId: sessionData.id,
+        contextId: sessionData.transferContextId,
+        messageType: RECOVERY_MESSAGE_TYPE.RECOVER_UPDATE_ACK,
+        hashRecoverUpdateMessage,
+        success,
+        entriesChanged,
+      }),
+    );
+  }
 
-        const rollbackMessage = create(RollbackRequestSchema, {
-          sessionId: sessionData.id,
-          messageType: "urn:ietf:SATP-2pc:msgtype:rollback-msg",
-          success: rollbackState.status === "COMPLETED",
-          actionsPerformed: rollbackState.rollbackLogEntries.map(
-            (entry) => entry.action,
-          ),
-          proofs: [],
-          clientSignature: "",
-        });
+  /** RECOVER-SUCCESS (§5.3.3). */
+  public createRecoverSuccessRequest(
+    sessionData: SessionData,
+    hashRecoverUpdateMessage: string,
+    entriesChanged: string[],
+  ): RecoverSuccessRequest {
+    return signRecoveryMessage(
+      this.signer,
+      RecoverSuccessRequestSchema,
+      create(RecoverSuccessRequestSchema, {
+        sessionId: sessionData.id,
+        contextId: sessionData.transferContextId,
+        messageType: RECOVERY_MESSAGE_TYPE.RECOVER_SUCCESS,
+        hashRecoverUpdateMessage,
+        success: true,
+        entriesChanged,
+      }),
+    );
+  }
 
-        const signature = bufArray2HexStr(
-          sign(this.signer, safeStableStringify(rollbackMessage)),
-        );
+  /** ROLLBACK (§5.3.4): what this gateway undid on its own ledger. */
+  public createRollbackRequest(
+    sessionData: SessionData,
+    outcome: IRollbackOutcome,
+  ): RollbackRequest {
+    return signRecoveryMessage(
+      this.signer,
+      RollbackRequestSchema,
+      create(RollbackRequestSchema, {
+        sessionId: sessionData.id,
+        contextId: sessionData.transferContextId,
+        messageType: RECOVERY_MESSAGE_TYPE.ROLLBACK,
+        success: outcome.completed,
+        actionsPerformed: outcome.actionsPerformed,
+        proofs: outcome.proofs.map((proof) => proof.proofHash),
+      }),
+    );
+  }
 
-        rollbackMessage.clientSignature = signature;
-
-        this.log.debug(`${fnTag} - RollbackRequest created:`, rollbackMessage);
-
-        return rollbackMessage;
-      } catch (err) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
-        span.recordException(err);
-        throw err;
-      } finally {
-        span.end();
-      }
-    });
+  /**
+   * ROLLBACK-ACK (§5.3.5): what this gateway undid in response.
+   * `hashRollbackMessage` is empty when no ROLLBACK was received (§5.4.3).
+   */
+  public createRollbackAckRequest(
+    sessionData: SessionData,
+    outcome: IRollbackOutcome,
+    hashRollbackMessage: string,
+  ): RollbackAckRequest {
+    return signRecoveryMessage(
+      this.signer,
+      RollbackAckRequestSchema,
+      create(RollbackAckRequestSchema, {
+        sessionId: sessionData.id,
+        contextId: sessionData.transferContextId,
+        messageType: RECOVERY_MESSAGE_TYPE.ROLLBACK_ACK,
+        success: outcome.completed,
+        actionsPerformed: outcome.actionsPerformed,
+        proofs: outcome.proofs.map((proof) =>
+          create(RollbackProofSchema, {
+            action: proof.action,
+            stage: proof.stage,
+            proofHash: proof.proofHash,
+            timestamp: BigInt(proof.timestampMs),
+          }),
+        ),
+        hashRollbackMessage,
+        failedActions: outcome.failedActions,
+      }),
+    );
   }
 }

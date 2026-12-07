@@ -84,15 +84,27 @@ The plugin supports both bidirectional and unidirectional asset transfers with t
 
 ## Assumptions
 
-Regarding the crash recovery procedure in place, at the moment we only support crashes of gateways under certain assumptions detailed as follows:
+Crash recovery is off unless `enableCrashRecovery` is `true`. It assumes
+that:
 
-- Gateways crash only after receiving a message (and before sending the next one)
-- Gateways crash only after logging to the Log Storage the previously received message
-- Gateways never lose their long term keys
-- Gateways do not have Byzantine behavior
-- Gateways are assumed to always recover from a crash
+- gateways never lose their long-term keys, and a gateway restarts with the
+  same identity: a backup gateway taking over (primary-backup mode) is not
+  supported;
+- gateways do not have Byzantine behavior;
+- a gateway restarts with its local log and with the wrapper contract
+  addresses of its bridge configuration.
 
-We will be working on reducing these assumptions and making the system more resilient to faults.
+A crash inside a protocol step is handled: the step runs again, after a
+ledger check, when the transfer continues. When a gateway restarts, it
+recovers each session it was running with the counterparty, and the
+application continues the transfer with `SATPManager.resume`. A gateway that
+does not come back within its counterparty's crash timeout has the transfer
+rolled back. When neither the log nor the ledger can tell whether a ledger
+action took effect, the session is held for an operator.
+
+See the [crash recovery operations guide][package-doc-docs-crash-recovery-md]
+and the known limits in the
+[crash recovery integration architecture][package-doc-docs-knowledge-integration-architecture-md].
 
 ## Usage
 
@@ -168,15 +180,33 @@ The `Asset` message in the SATP protobuf schema exposes two distinct identifiers
 
 ### Crash Recovery Integration
 
-The crash recovery protocol ensures session consistency across all stages of SATP. Each session's state, logs, hashes, timestamps, and signatures are stored and recovered using the following mechanisms:
+With `enableCrashRecovery: true` the gateway implements the self-healing
+mode of the
+[SATP gateway crash recovery draft](https://datatracker.ietf.org/doc/html/draft-belchior-satp-gateway-recovery).
+Temporal runs the recovery and rollback workflows.
 
-1. **Session Logs**: A persistent log storage mechanism ensures crash-resilient state recovery.
-2. **Consistency Checks**: Ensures all messages and actions are consistent across both gateways and the connected ledgers.
-3. **Stage Recovery**: Recovers interrupted sessions by validating logs, hashes, timestamps, and signatures to maintain protocol integrity.
-4. **Rollback Operations**: In the event of a timeout or irrecoverable failure, rollback messages ensure the state reverts back the current stage.
-5. **Logging & Proofs**: The database is leveraged for state consistency and proof accountability across gateways.
+1. **Log**: the forward flow writes a row to the local database (SQLite or
+   PostgreSQL) before and after each protocol step and each ledger action.
+2. **Detection**: at startup the gateway rebuilds its sessions from the log
+   and recovers each one it was running. While it runs, it rolls back a
+   session whose counterparty stayed silent past the crash timeout.
+3. **Recovery**: RECOVER, RECOVER-UPDATE, RECOVER-UPDATE-ACK and
+   RECOVER-SUCCESS send the crashed gateway the log entries it missed. The
+   session ends `RECOVERED` and continues when the application calls
+   `SATPManager.resume`.
+4. **Rollback**: when recovery fails, a per-stage strategy undoes the
+   session's ledger actions after checking the ledger, and ROLLBACK and
+   ROLLBACK-ACK tell the counterparty. A session whose outcome cannot be
+   settled is held for an operator.
+5. **Requests sent twice**: a server answers a request it already answered
+   with its stored response, and runs a step that a crash cut short again
+   after a ledger check. A client sends a request again while the server
+   answers `Unavailable`.
 
-Refer to the [Crash Recovery Sequence](https://datatracker.ietf.org/doc/html/draft-belchior-satp-gateway-recovery) for more details.
+The [crash recovery operations guide][package-doc-docs-crash-recovery-md]
+covers configuration and operation, and the
+[integration architecture][package-doc-docs-knowledge-integration-architecture-md]
+the design.
 
 ### Application-to-Gateway API (API Type 1)
 
@@ -221,13 +251,16 @@ There are Client and Server GRPC Endpoints for each type of message detailed in 
   - CommitFinalAcknowledgementReceiptResponseMessage
   - TransferCompleteRequestMessage
 
-There are also defined the endpoints for the crash recovery procedure (the endpoint to receive the Rollback message is still pending):
+The crash recovery procedure uses the six RPCs of `CrashRecoveryService`
+(`src/main/proto/cacti/satp/v13/service/crash_recovery.proto`), served under
+`/crash` on the gateway server port when crash recovery is enabled:
 
-- RecoverV1Message
-- RecoverUpdateV1Message
-- RecoverUpdateAckV1Message
-- RecoverSuccessV1Message
-- RollbackV1Message
+- Recover
+- RecoverUpdate
+- RecoverUpdateAck
+- RecoverSuccess
+- Rollback
+- RollbackAck
 
 #### Connection Persistence
 
@@ -474,3 +507,5 @@ This distribution is published under the Apache License Version 2.0 found in the
 [package-doc-docs-operations-md]: ./docs/operations.md
 [package-doc-docs-api3-adapter-spec-md]: ./docs/api3-adapter-spec.md
 [package-doc-docs-satp-release-process-md]: docs/satp-release-process.md
+[package-doc-docs-crash-recovery-md]: ../../docs/docs/satp-hermes/crash-recovery.md
+[package-doc-docs-knowledge-integration-architecture-md]: ./docs/knowledge/integration-architecture.md

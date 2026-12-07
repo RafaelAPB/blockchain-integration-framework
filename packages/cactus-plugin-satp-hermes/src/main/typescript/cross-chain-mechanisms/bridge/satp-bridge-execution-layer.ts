@@ -335,63 +335,62 @@ export abstract class SATPBridgeExecutionLayer {
    */
   public abstract assignAsset(asset: Asset): Promise<TransactionReceipt>;
   /**
-   * Verifies the existence of an asset on the blockchain network.
+   * Tells whether an asset is wrapped by the bridge on this ledger.
    *
    * @description
-   * Queries the blockchain to confirm whether a specific asset exists within
-   * the bridge wrapper contract or native blockchain state. This verification
-   * is essential for cross-chain operations to ensure asset availability
-   * before attempting transfer operations.
+   * Reads the bridge wrapper contract. It does not change ledger state.
+   * Crash recovery uses it to find out whether a wrap whose outcome was not
+   * logged took place.
    *
-   * **Verification Process:**
-   * - Queries blockchain state for asset existence
-   * - Validates asset metadata and ownership information
-   * - Checks asset availability for operations
-   * - Returns verification status with confidence level
-   *
-   * @param assetId - Unique identifier of the asset to verify
-   * @param invocationType - Blockchain-specific invocation method (call/send)
-   * @returns Promise resolving to verification result or undefined if inconclusive
-   *
-   * @throws {InvalidAssetIdError} When asset ID format is invalid
-   * @throws {NetworkConnectivityError} When blockchain network is unreachable
-   * @throws {ContractQueryError} When contract query fails
+   * @param asset - Asset to look up, by its bridge id
+   * @returns `true` when the wrapper contract knows the asset
+   * @throws When the ledger cannot be read
    *
    * @since 0.0.3-beta
    * @see {@link https://www.ietf.org/archive/id/draft-ietf-satp-core-16.txt} SATP Core Section 4.5
    */
-  public abstract verifyAssetExistence(
-    assetId: string,
-    invocationType: unknown,
-  ): Promise<boolean | undefined>;
+  public abstract verifyAssetExistence(asset: Asset): Promise<boolean>;
+
   /**
-   * Verifies if an asset is currently locked within the bridge wrapper contract.
+   * Tells whether the bridge currently holds an asset on this ledger.
    *
    * @description
-   * Queries the blockchain to determine the lock status of a specific asset
-   * within the bridge wrapper contract. This verification is crucial for
-   * cross-chain transfer operations to ensure assets are properly secured
-   * before initiating cross-chain operations.
+   * Reads the bridge wrapper contract. It does not change ledger state.
    *
-   * **Lock Verification Process:**
-   * - Queries bridge wrapper contract for asset lock status
-   * - Validates lock conditions and timeout parameters
-   * - Checks lock ownership and authorization details
-   * - Returns lock status with expiration information
+   * - Fungible asset: `true` when the bridge holds at least `asset.amount`
+   *   under the asset's id. On a source ledger that is the locked amount, on
+   *   a destination ledger the minted amount that was not yet assigned.
+   * - Non-fungible asset: `true` when the bridge holds the token with the
+   *   asset's unique descriptor.
    *
-   * @param assetId - Unique identifier of the asset to check for lock status
-   * @param invocationType - Blockchain-specific invocation method (call/send)
-   * @returns Promise resolving to lock verification result or undefined if inconclusive
+   * The wrapper contract keeps one balance per asset id. When several
+   * transfers of the same asset id are in flight, a `true` result does not
+   * say which of them the balance belongs to.
    *
-   * @throws {InvalidAssetIdError} When asset ID format is invalid
-   * @throws {NetworkConnectivityError} When blockchain network is unreachable
-   * @throws {ContractQueryError} When wrapper contract query fails
+   * @param asset - Asset and amount (or descriptor) to check
+   * @returns `true` when the bridge holds the asset; `false` when it does
+   *   not, or when the asset is not wrapped
+   * @throws When the ledger cannot be read
    *
    * @since 0.0.3-beta
    * @see {@link https://www.ietf.org/archive/id/draft-ietf-satp-core-16.txt} SATP Core Section 4.5
    */
-  public abstract verifyLockAsset(
-    assetId: string,
-    invocationType: unknown,
-  ): Promise<boolean | undefined>;
+  public abstract verifyLockAsset(asset: Asset): Promise<boolean>;
+
+  /**
+   * Reads the proof of an asset's current state on this ledger, in the
+   * claim format of this layer: the same proof an operation returns.
+   *
+   * @description
+   * It does not change ledger state. Crash recovery uses it to rebuild the
+   * claim of an operation that an earlier run of the gateway performed,
+   * whose receipt was lost.
+   *
+   * @param asset - Asset to read
+   * @returns The proof, empty for the default claim format
+   * @throws When the ledger cannot be read or the format is not supported
+   *
+   * @since 0.0.3-beta
+   */
+  public abstract getProof(asset: Asset): Promise<string>;
 }

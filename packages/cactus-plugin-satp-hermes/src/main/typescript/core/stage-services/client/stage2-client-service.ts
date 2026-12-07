@@ -23,6 +23,7 @@ import {
   saveTimestamp,
   SessionType,
   TimestampType,
+  saveMessageInSessionData,
 } from "../../session-utils";
 import { SATPSession } from "../../../core/satp-session";
 import { stringify as safeStableStringify } from "safe-stable-stringify";
@@ -46,6 +47,8 @@ import { create } from "@bufbuild/protobuf";
 import { BridgeManagerClientInterface } from "../../../cross-chain-mechanisms/bridge/interfaces/bridge-manager-client-interface";
 import { context, SpanStatusCode } from "@opentelemetry/api";
 import { buildAndCheckAsset, SessionSide } from "../../satp-utils";
+import { Type } from "../../../generated/proto/cacti/satp/v13/session/session_pb";
+import { receiptOfEarlierRun } from "../../crash-management/ledger-actions";
 
 export class Stage2ClientService extends SATPService {
   public static readonly SATP_STAGE = "2";
@@ -66,6 +69,7 @@ export class Stage2ClientService extends SATPService {
       bridgeManager: ops.bridgeManager,
       dbLogger: ops.dbLogger,
       monitorService: ops.monitorService,
+      sessions: ops.sessions,
     };
     super(commonOptions);
 
@@ -176,6 +180,10 @@ export class Stage2ClientService extends SATPService {
             TimestampType.PROCESSED,
           );
 
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(sessionData, lockAssertionRequestMessage);
+
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,
             type: messageType,
@@ -268,6 +276,25 @@ export class Stage2ClientService extends SATPService {
         session.verify(fnTag, SessionType.CLIENT);
 
         const sessionData = session.getClientSessionData();
+        const { token, networkId } = buildAndCheckAsset(
+          fnTag,
+          stepTag,
+          this.Log,
+          sessionData,
+          SessionSide.CLIENT,
+        );
+        const bridge = this.bridgeManager.getSATPExecutionLayer(
+          networkId,
+          this.claimFormat,
+        );
+        const earlier = await this.checkEarlierRun(
+          sessionData,
+          Type.CLIENT,
+          "lock",
+          bridge,
+          token,
+        );
+
         this.Log.info(`init-${stepTag}`);
         await this.dbLogger.storeProof({
           sessionId: sessionData.id,
@@ -287,22 +314,11 @@ export class Stage2ClientService extends SATPService {
           });
           this.Log.info(`${fnTag}, Locking Asset...`);
 
-          const tokenBuildData = buildAndCheckAsset(
-            fnTag,
-            stepTag,
-            this.Log,
-            sessionData,
-            SessionSide.CLIENT,
-          );
-
-          const bridge = this.bridgeManager.getSATPExecutionLayer(
-            tokenBuildData.networkId,
-            this.claimFormat,
-          );
-
           sessionData.lockAssertionClaim = create(LockAssertionClaimSchema, {});
 
-          const res = await bridge.lockAsset(tokenBuildData.token);
+          const res = earlier.tookEffect
+            ? await receiptOfEarlierRun(bridge, token, "lock", earlier.evidence)
+            : await bridge.lockAsset(token);
 
           sessionData.lockAssertionClaim.receipt = res.receipt;
 

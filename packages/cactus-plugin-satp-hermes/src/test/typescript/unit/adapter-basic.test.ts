@@ -787,6 +787,66 @@ describe("AdapterManager decideInboundWebhook", () => {
     expect(result.timestamp).toBeDefined();
   });
 
+  it("reports a session as awaiting a decision only while an adapter holds it", async () => {
+    const manager = new AdapterManager({
+      config: {
+        adapters: [
+          {
+            id: "approval-adapter",
+            name: "Approval Adapter",
+            active: true,
+            priority: 1,
+            executionPoints: [
+              {
+                stage: SatpStageKey.Stage0,
+                step: "newSessionRequest",
+                point: "after" as const,
+              },
+            ],
+            inboundWebhook: { timeoutMs: 5000 },
+          },
+        ],
+        global: { logLevel: "debug" as const },
+      },
+      monitorService: createMonitorStub(),
+      logLevel: TEST_LOG_LEVEL,
+    });
+    expect(manager.isSessionAwaitingInboundDecision(TEST_SESSION_ID)).toBe(
+      false,
+    );
+
+    const executionPromise = manager.executeAdapters({
+      stage: 0,
+      stepTag: "newSessionRequest",
+      stepOrder: "after",
+      sessionId: TEST_SESSION_ID,
+      contextId: TEST_CONTEXT_ID,
+      gatewayId: TEST_GATEWAY_ID,
+      metadata: {},
+      payload: {},
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(manager.isSessionAwaitingInboundDecision(TEST_SESSION_ID)).toBe(
+      true,
+    );
+    // Another session is not affected, even one whose id extends this one.
+    expect(
+      manager.isSessionAwaitingInboundDecision(`${TEST_SESSION_ID}-other`),
+    ).toBe(false);
+
+    await manager.decideInboundWebhook({
+      adapterId: "approval-adapter",
+      sessionId: TEST_SESSION_ID,
+      continue: true,
+    });
+    await executionPromise;
+
+    expect(manager.isSessionAwaitingInboundDecision(TEST_SESSION_ID)).toBe(
+      false,
+    );
+  });
+
   it("rejects decision for unknown adapter", async () => {
     const config = {
       adapters: [

@@ -227,3 +227,8 @@ export {
   IBuildImageBesuAllInOneLatestResponse,
   buildImageBesuAllInOneLatest,
 } from "./corda/build-image-besu-all-in-one-latest";
+
+export {
+  ITemporalTestServerOptions,
+  TemporalTestServer,
+} from "./temporal/temporal-test-server";

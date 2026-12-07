@@ -3,10 +3,23 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { RecoverRequest, RecoverResponse, RecoverSuccessRequest, RecoverSuccessResponse, RollbackRequest, RollbackResponse } from "./crash_recovery_pb.js";
+import { RecoverRequest, RecoverResponse, RecoverSuccessRequest, RecoverSuccessResponse, RecoverUpdateAckRequest, RecoverUpdateAckResponse, RecoverUpdateRequest, RecoverUpdateResponse, RollbackAckRequest, RollbackAckResponse, RollbackRequest, RollbackResponse } from "./crash_recovery_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
+ * Crash Recovery — non-standard extension service.
+ * draft-ietf-satp-core-16 §10.8 leaves session recovery and resumption to a
+ * separate specification; this service implements
+ * draft-belchior-satp-gateway-recovery-06 §5.3.
+ *
+ * Every RPC returns a signed receipt. Results travel in their own message:
+ *   1. RECOVER            crashed gateway -> counterparty          (§5.3.1)
+ *   2. RECOVER-UPDATE     counterparty -> crashed, carries LogDiff (§5.3.2)
+ *   3. RECOVER-UPDATE-ACK crashed -> counterparty, diff applied    (§5.1)
+ *   4. RECOVER-SUCCESS    counterparty -> crashed, state in sync   (§5.3.3)
+ *   5. ROLLBACK           initiator -> responder, rollback done    (§5.3.4)
+ *   6. ROLLBACK-ACK       responder -> initiator, own rollback done (§5.3.5)
+ *
  * @generated from service cacti.satp.v13.service.CrashRecoveryService
  */
 export const CrashRecoveryService = {
@@ -19,6 +32,24 @@ export const CrashRecoveryService = {
       name: "Recover",
       I: RecoverRequest,
       O: RecoverResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverUpdate
+     */
+    recoverUpdate: {
+      name: "RecoverUpdate",
+      I: RecoverUpdateRequest,
+      O: RecoverUpdateResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverUpdateAck
+     */
+    recoverUpdateAck: {
+      name: "RecoverUpdateAck",
+      I: RecoverUpdateAckRequest,
+      O: RecoverUpdateAckResponse,
       kind: MethodKind.Unary,
     },
     /**
@@ -37,6 +68,15 @@ export const CrashRecoveryService = {
       name: "Rollback",
       I: RollbackRequest,
       O: RollbackResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RollbackAck
+     */
+    rollbackAck: {
+      name: "RollbackAck",
+      I: RollbackAckRequest,
+      O: RollbackAckResponse,
       kind: MethodKind.Unary,
     },
   }

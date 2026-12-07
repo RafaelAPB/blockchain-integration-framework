@@ -1,0 +1,39 @@
+%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'16px', 'fontFamily':'Segoe UI, system-ui, sans-serif', 'primaryColor':'#22c55e','primaryTextColor':'#ffffff','primaryBorderColor':'#16a34a','lineColor':'#86efac','secondaryColor':'#4ade80','tertiaryColor':'#86efac', 'noteBkgColor':'#d1fae5', 'noteTextColor':'#065f46', 'clusterBkg':'#f0fdf4', 'clusterBorder':'#22c55e', 'edgeLabelBackground':'#ffffff', 'mainBkg':'#ffffff'}}}%%
+flowchart TD
+  A(["Transfer in progress"]) --> B{"A gateway crashes?"}
+  B -->|"No"| A
+  B -->|"Yes"| C{"Recovery mode?"}
+
+  C -->|"Self-healing"| D["The gateway restarts<br/>and keeps its keys"]
+  C -->|"Primary-backup"| E["A backup detects the crash<br/>by timeout"]
+
+  E --> F["Session resumption<br/>certificate checks of section 6.1"]
+  F --> G["The backup acts for the crashed gateway"]
+  D --> H["Send RECOVER to the counterparty"]
+  G --> H
+
+  H --> I["Counterparty computes the log diff<br/>from the sequence number in RECOVER"]
+  I --> J["Counterparty sends RECOVER-UPDATE"]
+  J --> K["Recovered gateway updates its log"]
+  K --> L{"Log consistent?"}
+  L -->|"Yes"| M["Send RECOVER-UPDATE-ACK"]
+  L -->|"No"| N["RECOVER-DISPUTE<br/>named in section 5.3.3, not defined"]
+  M --> O["Counterparty sends RECOVER-SUCCESS"]
+  O --> P(["Resume SATP"])
+
+  B -->|"Not recovered within<br/>the transfer timeout"| Q["Rollback starts"]
+  Q --> R["Undo own ledger actions<br/>for example UNLOCK, BURN"]
+  R --> S["Send ROLLBACK"]
+  S --> T["Counterparty undoes its ledger actions"]
+  T --> U["Counterparty sends ROLLBACK-ACK"]
+  U --> V(["Transfer aborted"])
+
+  classDef startEnd fill:#22c55e,stroke:#16a34a,stroke-width:3px,color:#ffffff,rx:10,ry:10
+  classDef decisionNode fill:#fbbf24,stroke:#f59e0b,stroke-width:3px,color:#1a1a1a
+  classDef processNode fill:#4ade80,stroke:#22c55e,stroke-width:3px,color:#065f46,rx:10,ry:10
+  classDef errorNode fill:#ef4444,stroke:#dc2626,stroke-width:3px,color:#ffffff,rx:10,ry:10
+
+  class A,P,V startEnd
+  class B,C,L decisionNode
+  class D,E,F,G,H,I,J,K,M,O,Q,R,S,T,U processNode
+  class N errorNode

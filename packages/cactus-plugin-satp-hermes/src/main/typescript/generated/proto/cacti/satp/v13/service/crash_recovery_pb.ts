@@ -4,15 +4,19 @@
 
 import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv1";
 import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv1";
+import type { LogDiff } from "../common/crash_recovery_log_pb";
+import { file_cacti_satp_v13_common_crash_recovery_log } from "../common/crash_recovery_log_pb";
 import type { Message } from "@bufbuild/protobuf";
 
 /**
  * Describes the file cacti/satp/v13/service/crash_recovery.proto.
  */
 export const file_cacti_satp_v13_service_crash_recovery: GenFile = /*@__PURE__*/
-  fileDesc("CitjYWN0aS9zYXRwL3YxMy9zZXJ2aWNlL2NyYXNoX3JlY292ZXJ5LnByb3RvEhZjYWN0aS5zYXRwLnYxMy5zZXJ2aWNlItMBCg5SZWNvdmVyUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhQKDG1lc3NhZ2VfdHlwZRgCIAEoCRISCgpzYXRwX3BoYXNlGAMgASgJEhcKD3NlcXVlbmNlX251bWJlchgEIAEoBRIRCglpc19iYWNrdXAYBSABKAgSHwoXbmV3X2lkZW50aXR5X3B1YmxpY19rZXkYBiABKAkSHAoUbGFzdF9lbnRyeV90aW1lc3RhbXAYByABKAMSGAoQY2xpZW50X3NpZ25hdHVyZRgIIAEoCSK0AQoPUmVjb3ZlclJlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSFAoMbWVzc2FnZV90eXBlGAIgASgJEhwKFGhhc2hfcmVjb3Zlcl9tZXNzYWdlGAMgASgJEj8KDnJlY292ZXJlZF9sb2dzGAQgAygLMicuY2FjdGkuc2F0cC52MTMuc2VydmljZS5QZXJzaXN0TG9nRW50cnkSGAoQc2VydmVyX3NpZ25hdHVyZRgFIAEoCSKqAQoVUmVjb3ZlclN1Y2Nlc3NSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSFAoMbWVzc2FnZV90eXBlGAIgASgJEiMKG2hhc2hfcmVjb3Zlcl91cGRhdGVfbWVzc2FnZRgDIAEoCRIPCgdzdWNjZXNzGAQgASgIEhcKD2VudHJpZXNfY2hhbmdlZBgFIAMoCRIYChBjbGllbnRfc2lnbmF0dXJlGAYgASgJIlgKFlJlY292ZXJTdWNjZXNzUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghyZWNlaXZlZBgCIAEoCBIYChBzZXJ2ZXJfc2lnbmF0dXJlGAMgASgJIpEBCg9Sb2xsYmFja1JlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRIUCgxtZXNzYWdlX3R5cGUYAiABKAkSDwoHc3VjY2VzcxgDIAEoCBIZChFhY3Rpb25zX3BlcmZvcm1lZBgEIAMoCRIOCgZwcm9vZnMYBSADKAkSGAoQY2xpZW50X3NpZ25hdHVyZRgGIAEoCSKSAQoQUm9sbGJhY2tSZXNwb25zZRISCgpzZXNzaW9uX2lkGAEgASgJEhQKDG1lc3NhZ2VfdHlwZRgCIAEoCRIPCgdzdWNjZXNzGAMgASgIEhkKEWFjdGlvbnNfcGVyZm9ybWVkGAQgAygJEg4KBnByb29mcxgFIAMoCRIYChBzZXJ2ZXJfc2lnbmF0dXJlGAYgASgJIo0BCg9QZXJzaXN0TG9nRW50cnkSEgoKc2Vzc2lvbl9pZBgBIAEoCRIMCgR0eXBlGAIgASgJEgsKA2tleRgDIAEoCRIRCglvcGVyYXRpb24YBCABKAkSEQoJdGltZXN0YW1wGAUgASgJEgwKBGRhdGEYBiABKAkSFwoPc2VxdWVuY2VfbnVtYmVyGAcgASgFInkKEFJvbGxiYWNrTG9nRW50cnkSEgoKc2Vzc2lvbl9pZBgBIAEoCRINCgVzdGFnZRgCIAEoCRIRCgl0aW1lc3RhbXAYAyABKAkSDgoGYWN0aW9uGAQgASgJEg4KBnN0YXR1cxgFIAEoCRIPCgdkZXRhaWxzGAYgASgJIqMBCg1Sb2xsYmFja1N0YXRlEhIKCnNlc3Npb25faWQYASABKAkSFQoNY3VycmVudF9zdGFnZRgCIAEoCRJGChRyb2xsYmFja19sb2dfZW50cmllcxgDIAMoCzIoLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUm9sbGJhY2tMb2dFbnRyeRIOCgZzdGF0dXMYBCABKAkSDwoHZGV0YWlscxgFIAEoCTLCAgoUQ3Jhc2hSZWNvdmVyeVNlcnZpY2USWgoHUmVjb3ZlchImLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclJlcXVlc3QaJy5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJSZXNwb25zZRJvCg5SZWNvdmVyU3VjY2VzcxItLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclN1Y2Nlc3NSZXF1ZXN0Gi4uY2FjdGkuc2F0cC52MTMuc2VydmljZS5SZWNvdmVyU3VjY2Vzc1Jlc3BvbnNlEl0KCFJvbGxiYWNrEicuY2FjdGkuc2F0cC52MTMuc2VydmljZS5Sb2xsYmFja1JlcXVlc3QaKC5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJvbGxiYWNrUmVzcG9uc2ViBnByb3RvMw");
+  fileDesc("CitjYWN0aS9zYXRwL3YxMy9zZXJ2aWNlL2NyYXNoX3JlY292ZXJ5LnByb3RvEhZjYWN0aS5zYXRwLnYxMy5zZXJ2aWNlIucBCg5SZWNvdmVyUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhQKDG1lc3NhZ2VfdHlwZRgCIAEoCRISCgpzYXRwX3BoYXNlGAMgASgJEhcKD3NlcXVlbmNlX251bWJlchgEIAEoAxIRCglpc19iYWNrdXAYBSABKAgSHwoXbmV3X2lkZW50aXR5X3B1YmxpY19rZXkYBiABKAkSHAoUbGFzdF9lbnRyeV90aW1lc3RhbXAYByABKAMSGAoQY2xpZW50X3NpZ25hdHVyZRgIIAEoCRISCgpjb250ZXh0X2lkGAkgASgJIpcBCg9SZWNvdmVyUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIYChBzZXJ2ZXJfc2lnbmF0dXJlGAUgASgJEhAKCHJlY2VpdmVkGAYgASgISgQIAhADSgQIAxAESgQIBBAFUgxtZXNzYWdlX3R5cGVSFGhhc2hfcmVjb3Zlcl9tZXNzYWdlUg5yZWNvdmVyZWRfbG9ncyLEAQoUUmVjb3ZlclVwZGF0ZVJlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRISCgpjb250ZXh0X2lkGAIgASgJEhQKDG1lc3NhZ2VfdHlwZRgDIAEoCRIcChRoYXNoX3JlY292ZXJfbWVzc2FnZRgEIAEoCRI2Cg5yZWNvdmVyZWRfbG9ncxgFIAEoCzIeLmNhY3RpLnNhdHAudjEzLmNvbW1vbi5Mb2dEaWZmEhgKEHNlbmRlcl9zaWduYXR1cmUYBiABKAkiVwoVUmVjb3ZlclVwZGF0ZVJlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSEAoIcmVjZWl2ZWQYAiABKAgSGAoQc2VydmVyX3NpZ25hdHVyZRgDIAEoCSLAAQoXUmVjb3ZlclVwZGF0ZUFja1JlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRISCgpjb250ZXh0X2lkGAIgASgJEhQKDG1lc3NhZ2VfdHlwZRgDIAEoCRIjChtoYXNoX3JlY292ZXJfdXBkYXRlX21lc3NhZ2UYBCABKAkSDwoHc3VjY2VzcxgFIAEoCBIYChBzZW5kZXJfc2lnbmF0dXJlGAYgASgJEhcKD2VudHJpZXNfY2hhbmdlZBgHIAMoCSJaChhSZWNvdmVyVXBkYXRlQWNrUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghyZWNlaXZlZBgCIAEoCBIYChBzZXJ2ZXJfc2lnbmF0dXJlGAMgASgJIr4BChVSZWNvdmVyU3VjY2Vzc1JlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRIUCgxtZXNzYWdlX3R5cGUYAiABKAkSIwobaGFzaF9yZWNvdmVyX3VwZGF0ZV9tZXNzYWdlGAMgASgJEg8KB3N1Y2Nlc3MYBCABKAgSFwoPZW50cmllc19jaGFuZ2VkGAUgAygJEhgKEGNsaWVudF9zaWduYXR1cmUYBiABKAkSEgoKY29udGV4dF9pZBgHIAEoCSJYChZSZWNvdmVyU3VjY2Vzc1Jlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSEAoIcmVjZWl2ZWQYAiABKAgSGAoQc2VydmVyX3NpZ25hdHVyZRgDIAEoCSKlAQoPUm9sbGJhY2tSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSFAoMbWVzc2FnZV90eXBlGAIgASgJEg8KB3N1Y2Nlc3MYAyABKAgSGQoRYWN0aW9uc19wZXJmb3JtZWQYBCADKAkSDgoGcHJvb2ZzGAUgAygJEhgKEGNsaWVudF9zaWduYXR1cmUYBiABKAkSEgoKY29udGV4dF9pZBgHIAEoCSKyAQoQUm9sbGJhY2tSZXNwb25zZRISCgpzZXNzaW9uX2lkGAEgASgJEhgKEHNlcnZlcl9zaWduYXR1cmUYBiABKAkSEAoIcmVjZWl2ZWQYByABKAhKBAgCEANKBAgDEARKBAgEEAVKBAgFEAZKBAgIEAlSDG1lc3NhZ2VfdHlwZVIHc3VjY2Vzc1IRYWN0aW9uc19wZXJmb3JtZWRSBnByb29mc1IOZmFpbGVkX2FjdGlvbnMiZAoNUm9sbGJhY2tQcm9vZhIOCgZhY3Rpb24YASABKAkSDQoFc3RhZ2UYAiABKAkSEgoKcHJvb2ZfaGFzaBgDIAEoCRINCgV0eF9pZBgEIAEoCRIRCgl0aW1lc3RhbXAYBSABKAMihgIKElJvbGxiYWNrQWNrUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhIKCmNvbnRleHRfaWQYAiABKAkSFAoMbWVzc2FnZV90eXBlGAMgASgJEg8KB3N1Y2Nlc3MYBCABKAgSGQoRYWN0aW9uc19wZXJmb3JtZWQYBSADKAkSNQoGcHJvb2ZzGAYgAygLMiUuY2FjdGkuc2F0cC52MTMuc2VydmljZS5Sb2xsYmFja1Byb29mEhgKEHNlbmRlcl9zaWduYXR1cmUYByABKAkSHQoVaGFzaF9yb2xsYmFja19tZXNzYWdlGAggASgJEhYKDmZhaWxlZF9hY3Rpb25zGAkgAygJIlUKE1JvbGxiYWNrQWNrUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghyZWNlaXZlZBgCIAEoCBIYChBzZXJ2ZXJfc2lnbmF0dXJlGAMgASgJInkKEFJvbGxiYWNrTG9nRW50cnkSEgoKc2Vzc2lvbl9pZBgBIAEoCRINCgVzdGFnZRgCIAEoCRIRCgl0aW1lc3RhbXAYAyABKAkSDgoGYWN0aW9uGAQgASgJEg4KBnN0YXR1cxgFIAEoCRIPCgdkZXRhaWxzGAYgASgJIqMBCg1Sb2xsYmFja1N0YXRlEhIKCnNlc3Npb25faWQYASABKAkSFQoNY3VycmVudF9zdGFnZRgCIAEoCRJGChRyb2xsYmFja19sb2dfZW50cmllcxgDIAMoCzIoLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUm9sbGJhY2tMb2dFbnRyeRIOCgZzdGF0dXMYBCABKAkSDwoHZGV0YWlscxgFIAEoCTKPBQoUQ3Jhc2hSZWNvdmVyeVNlcnZpY2USWgoHUmVjb3ZlchImLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclJlcXVlc3QaJy5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJSZXNwb25zZRJsCg1SZWNvdmVyVXBkYXRlEiwuY2FjdGkuc2F0cC52MTMuc2VydmljZS5SZWNvdmVyVXBkYXRlUmVxdWVzdBotLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclVwZGF0ZVJlc3BvbnNlEnUKEFJlY292ZXJVcGRhdGVBY2sSLy5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJVcGRhdGVBY2tSZXF1ZXN0GjAuY2FjdGkuc2F0cC52MTMuc2VydmljZS5SZWNvdmVyVXBkYXRlQWNrUmVzcG9uc2USbwoOUmVjb3ZlclN1Y2Nlc3MSLS5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJTdWNjZXNzUmVxdWVzdBouLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclN1Y2Nlc3NSZXNwb25zZRJdCghSb2xsYmFjaxInLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUm9sbGJhY2tSZXF1ZXN0GiguY2FjdGkuc2F0cC52MTMuc2VydmljZS5Sb2xsYmFja1Jlc3BvbnNlEmYKC1JvbGxiYWNrQWNrEiouY2FjdGkuc2F0cC52MTMuc2VydmljZS5Sb2xsYmFja0Fja1JlcXVlc3QaKy5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJvbGxiYWNrQWNrUmVzcG9uc2ViBnByb3RvMw", [file_cacti_satp_v13_common_crash_recovery_log]);
 
 /**
+ * RECOVER (draft §5.3.1) — sent by the crashed gateway.
+ *
  * @generated from message cacti.satp.v13.service.RecoverRequest
  */
 export type RecoverRequest = Message<"cacti.satp.v13.service.RecoverRequest"> & {
@@ -27,16 +31,22 @@ export type RecoverRequest = Message<"cacti.satp.v13.service.RecoverRequest"> & 
   messageType: string;
 
   /**
+   * last phase reached before the crash
+   *
    * @generated from field: string satp_phase = 3;
    */
   satpPhase: string;
 
   /**
-   * @generated from field: int32 sequence_number = 4;
+   * last sequence number logged locally
+   *
+   * @generated from field: int64 sequence_number = 4;
    */
-  sequenceNumber: number;
+  sequenceNumber: bigint;
 
   /**
+   * primary-backup mode (§6.1); rejected
+   *
    * @generated from field: bool is_backup = 5;
    */
   isBackup: boolean;
@@ -47,6 +57,8 @@ export type RecoverRequest = Message<"cacti.satp.v13.service.RecoverRequest"> & 
   newIdentityPublicKey: string;
 
   /**
+   * epoch ms of the last local log entry
+   *
    * @generated from field: int64 last_entry_timestamp = 7;
    */
   lastEntryTimestamp: bigint;
@@ -55,6 +67,11 @@ export type RecoverRequest = Message<"cacti.satp.v13.service.RecoverRequest"> & 
    * @generated from field: string client_signature = 8;
    */
   clientSignature: string;
+
+  /**
+   * @generated from field: string context_id = 9;
+   */
+  contextId: string;
 };
 
 /**
@@ -65,6 +82,8 @@ export const RecoverRequestSchema: GenMessage<RecoverRequest> = /*@__PURE__*/
   messageDesc(file_cacti_satp_v13_service_crash_recovery, 0);
 
 /**
+ * Receipt for RECOVER. The log diff travels in RECOVER-UPDATE.
+ *
  * @generated from message cacti.satp.v13.service.RecoverResponse
  */
 export type RecoverResponse = Message<"cacti.satp.v13.service.RecoverResponse"> & {
@@ -74,24 +93,14 @@ export type RecoverResponse = Message<"cacti.satp.v13.service.RecoverResponse"> 
   sessionId: string;
 
   /**
-   * @generated from field: string message_type = 2;
-   */
-  messageType: string;
-
-  /**
-   * @generated from field: string hash_recover_message = 3;
-   */
-  hashRecoverMessage: string;
-
-  /**
-   * @generated from field: repeated cacti.satp.v13.service.PersistLogEntry recovered_logs = 4;
-   */
-  recoveredLogs: PersistLogEntry[];
-
-  /**
    * @generated from field: string server_signature = 5;
    */
   serverSignature: string;
+
+  /**
+   * @generated from field: bool received = 6;
+   */
+  received: boolean;
 };
 
 /**
@@ -102,6 +111,162 @@ export const RecoverResponseSchema: GenMessage<RecoverResponse> = /*@__PURE__*/
   messageDesc(file_cacti_satp_v13_service_crash_recovery, 1);
 
 /**
+ * RECOVER-UPDATE (draft §5.3.2) — sent by the counterparty with its log diff.
+ *
+ * @generated from message cacti.satp.v13.service.RecoverUpdateRequest
+ */
+export type RecoverUpdateRequest = Message<"cacti.satp.v13.service.RecoverUpdateRequest"> & {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId: string;
+
+  /**
+   * @generated from field: string context_id = 2;
+   */
+  contextId: string;
+
+  /**
+   * @generated from field: string message_type = 3;
+   */
+  messageType: string;
+
+  /**
+   * hash of the RECOVER being answered
+   *
+   * @generated from field: string hash_recover_message = 4;
+   */
+  hashRecoverMessage: string;
+
+  /**
+   * @generated from field: cacti.satp.v13.common.LogDiff recovered_logs = 5;
+   */
+  recoveredLogs?: LogDiff;
+
+  /**
+   * @generated from field: string sender_signature = 6;
+   */
+  senderSignature: string;
+};
+
+/**
+ * Describes the message cacti.satp.v13.service.RecoverUpdateRequest.
+ * Use `create(RecoverUpdateRequestSchema)` to create a new message.
+ */
+export const RecoverUpdateRequestSchema: GenMessage<RecoverUpdateRequest> = /*@__PURE__*/
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 2);
+
+/**
+ * @generated from message cacti.satp.v13.service.RecoverUpdateResponse
+ */
+export type RecoverUpdateResponse = Message<"cacti.satp.v13.service.RecoverUpdateResponse"> & {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId: string;
+
+  /**
+   * @generated from field: bool received = 2;
+   */
+  received: boolean;
+
+  /**
+   * @generated from field: string server_signature = 3;
+   */
+  serverSignature: string;
+};
+
+/**
+ * Describes the message cacti.satp.v13.service.RecoverUpdateResponse.
+ * Use `create(RecoverUpdateResponseSchema)` to create a new message.
+ */
+export const RecoverUpdateResponseSchema: GenMessage<RecoverUpdateResponse> = /*@__PURE__*/
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 3);
+
+/**
+ * RECOVER-UPDATE-ACK (draft §5.1 step 3) — sent by the crashed gateway after
+ * it stored the diff.
+ *
+ * @generated from message cacti.satp.v13.service.RecoverUpdateAckRequest
+ */
+export type RecoverUpdateAckRequest = Message<"cacti.satp.v13.service.RecoverUpdateAckRequest"> & {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId: string;
+
+  /**
+   * @generated from field: string context_id = 2;
+   */
+  contextId: string;
+
+  /**
+   * @generated from field: string message_type = 3;
+   */
+  messageType: string;
+
+  /**
+   * hash of the RECOVER-UPDATE
+   *
+   * @generated from field: string hash_recover_update_message = 4;
+   */
+  hashRecoverUpdateMessage: string;
+
+  /**
+   * @generated from field: bool success = 5;
+   */
+  success: boolean;
+
+  /**
+   * @generated from field: string sender_signature = 6;
+   */
+  senderSignature: string;
+
+  /**
+   * payload hashes of stored entries
+   *
+   * @generated from field: repeated string entries_changed = 7;
+   */
+  entriesChanged: string[];
+};
+
+/**
+ * Describes the message cacti.satp.v13.service.RecoverUpdateAckRequest.
+ * Use `create(RecoverUpdateAckRequestSchema)` to create a new message.
+ */
+export const RecoverUpdateAckRequestSchema: GenMessage<RecoverUpdateAckRequest> = /*@__PURE__*/
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 4);
+
+/**
+ * @generated from message cacti.satp.v13.service.RecoverUpdateAckResponse
+ */
+export type RecoverUpdateAckResponse = Message<"cacti.satp.v13.service.RecoverUpdateAckResponse"> & {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId: string;
+
+  /**
+   * @generated from field: bool received = 2;
+   */
+  received: boolean;
+
+  /**
+   * @generated from field: string server_signature = 3;
+   */
+  serverSignature: string;
+};
+
+/**
+ * Describes the message cacti.satp.v13.service.RecoverUpdateAckResponse.
+ * Use `create(RecoverUpdateAckResponseSchema)` to create a new message.
+ */
+export const RecoverUpdateAckResponseSchema: GenMessage<RecoverUpdateAckResponse> = /*@__PURE__*/
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 5);
+
+/**
+ * RECOVER-SUCCESS (draft §5.3.3) — sent by the counterparty as the last step.
+ *
  * @generated from message cacti.satp.v13.service.RecoverSuccessRequest
  */
 export type RecoverSuccessRequest = Message<"cacti.satp.v13.service.RecoverSuccessRequest"> & {
@@ -116,6 +281,8 @@ export type RecoverSuccessRequest = Message<"cacti.satp.v13.service.RecoverSucce
   messageType: string;
 
   /**
+   * hash of the RECOVER-UPDATE
+   *
    * @generated from field: string hash_recover_update_message = 3;
    */
   hashRecoverUpdateMessage: string;
@@ -126,6 +293,8 @@ export type RecoverSuccessRequest = Message<"cacti.satp.v13.service.RecoverSucce
   success: boolean;
 
   /**
+   * echoed from the ack
+   *
    * @generated from field: repeated string entries_changed = 5;
    */
   entriesChanged: string[];
@@ -134,6 +303,11 @@ export type RecoverSuccessRequest = Message<"cacti.satp.v13.service.RecoverSucce
    * @generated from field: string client_signature = 6;
    */
   clientSignature: string;
+
+  /**
+   * @generated from field: string context_id = 7;
+   */
+  contextId: string;
 };
 
 /**
@@ -141,7 +315,7 @@ export type RecoverSuccessRequest = Message<"cacti.satp.v13.service.RecoverSucce
  * Use `create(RecoverSuccessRequestSchema)` to create a new message.
  */
 export const RecoverSuccessRequestSchema: GenMessage<RecoverSuccessRequest> = /*@__PURE__*/
-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 2);
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 6);
 
 /**
  * @generated from message cacti.satp.v13.service.RecoverSuccessResponse
@@ -168,9 +342,11 @@ export type RecoverSuccessResponse = Message<"cacti.satp.v13.service.RecoverSucc
  * Use `create(RecoverSuccessResponseSchema)` to create a new message.
  */
 export const RecoverSuccessResponseSchema: GenMessage<RecoverSuccessResponse> = /*@__PURE__*/
-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 3);
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 7);
 
 /**
+ * ROLLBACK (draft §5.3.4) — the initiator reports its own rollback.
+ *
  * @generated from message cacti.satp.v13.service.RollbackRequest
  */
 export type RollbackRequest = Message<"cacti.satp.v13.service.RollbackRequest"> & {
@@ -203,6 +379,11 @@ export type RollbackRequest = Message<"cacti.satp.v13.service.RollbackRequest"> 
    * @generated from field: string client_signature = 6;
    */
   clientSignature: string;
+
+  /**
+   * @generated from field: string context_id = 7;
+   */
+  contextId: string;
 };
 
 /**
@@ -210,9 +391,11 @@ export type RollbackRequest = Message<"cacti.satp.v13.service.RollbackRequest"> 
  * Use `create(RollbackRequestSchema)` to create a new message.
  */
 export const RollbackRequestSchema: GenMessage<RollbackRequest> = /*@__PURE__*/
-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 4);
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 8);
 
 /**
+ * Receipt for ROLLBACK. The responder's result travels in ROLLBACK-ACK.
+ *
  * @generated from message cacti.satp.v13.service.RollbackResponse
  */
 export type RollbackResponse = Message<"cacti.satp.v13.service.RollbackResponse"> & {
@@ -222,29 +405,14 @@ export type RollbackResponse = Message<"cacti.satp.v13.service.RollbackResponse"
   sessionId: string;
 
   /**
-   * @generated from field: string message_type = 2;
-   */
-  messageType: string;
-
-  /**
-   * @generated from field: bool success = 3;
-   */
-  success: boolean;
-
-  /**
-   * @generated from field: repeated string actions_performed = 4;
-   */
-  actionsPerformed: string[];
-
-  /**
-   * @generated from field: repeated string proofs = 5;
-   */
-  proofs: string[];
-
-  /**
    * @generated from field: string server_signature = 6;
    */
   serverSignature: string;
+
+  /**
+   * @generated from field: bool received = 7;
+   */
+  received: boolean;
 };
 
 /**
@@ -252,54 +420,136 @@ export type RollbackResponse = Message<"cacti.satp.v13.service.RollbackResponse"
  * Use `create(RollbackResponseSchema)` to create a new message.
  */
 export const RollbackResponseSchema: GenMessage<RollbackResponse> = /*@__PURE__*/
-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 5);
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 9);
 
 /**
- * @generated from message cacti.satp.v13.service.PersistLogEntry
+ * @generated from message cacti.satp.v13.service.RollbackProof
  */
-export type PersistLogEntry = Message<"cacti.satp.v13.service.PersistLogEntry"> & {
+export type RollbackProof = Message<"cacti.satp.v13.service.RollbackProof"> & {
+  /**
+   * @generated from field: string action = 1;
+   */
+  action: string;
+
+  /**
+   * @generated from field: string stage = 2;
+   */
+  stage: string;
+
+  /**
+   * @generated from field: string proof_hash = 3;
+   */
+  proofHash: string;
+
+  /**
+   * @generated from field: string tx_id = 4;
+   */
+  txId: string;
+
+  /**
+   * epoch ms
+   *
+   * @generated from field: int64 timestamp = 5;
+   */
+  timestamp: bigint;
+};
+
+/**
+ * Describes the message cacti.satp.v13.service.RollbackProof.
+ * Use `create(RollbackProofSchema)` to create a new message.
+ */
+export const RollbackProofSchema: GenMessage<RollbackProof> = /*@__PURE__*/
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 10);
+
+/**
+ * ROLLBACK-ACK (draft §5.3.5) — the responder reports its own rollback.
+ * hash_rollback_message and failed_actions are extensions to the draft: the
+ * first binds the ack to the ROLLBACK it answers (empty when the responder
+ * learned of the rollback from the log, draft §5.4.3), the second names the
+ * compensations that did not complete.
+ *
+ * @generated from message cacti.satp.v13.service.RollbackAckRequest
+ */
+export type RollbackAckRequest = Message<"cacti.satp.v13.service.RollbackAckRequest"> & {
   /**
    * @generated from field: string session_id = 1;
    */
   sessionId: string;
 
   /**
-   * @generated from field: string type = 2;
+   * @generated from field: string context_id = 2;
    */
-  type: string;
+  contextId: string;
 
   /**
-   * @generated from field: string key = 3;
+   * @generated from field: string message_type = 3;
    */
-  key: string;
+  messageType: string;
 
   /**
-   * @generated from field: string operation = 4;
+   * @generated from field: bool success = 4;
    */
-  operation: string;
+  success: boolean;
 
   /**
-   * @generated from field: string timestamp = 5;
+   * @generated from field: repeated string actions_performed = 5;
    */
-  timestamp: string;
+  actionsPerformed: string[];
 
   /**
-   * @generated from field: string data = 6;
+   * @generated from field: repeated cacti.satp.v13.service.RollbackProof proofs = 6;
    */
-  data: string;
+  proofs: RollbackProof[];
 
   /**
-   * @generated from field: int32 sequence_number = 7;
+   * @generated from field: string sender_signature = 7;
    */
-  sequenceNumber: number;
+  senderSignature: string;
+
+  /**
+   * @generated from field: string hash_rollback_message = 8;
+   */
+  hashRollbackMessage: string;
+
+  /**
+   * @generated from field: repeated string failed_actions = 9;
+   */
+  failedActions: string[];
 };
 
 /**
- * Describes the message cacti.satp.v13.service.PersistLogEntry.
- * Use `create(PersistLogEntrySchema)` to create a new message.
+ * Describes the message cacti.satp.v13.service.RollbackAckRequest.
+ * Use `create(RollbackAckRequestSchema)` to create a new message.
  */
-export const PersistLogEntrySchema: GenMessage<PersistLogEntry> = /*@__PURE__*/
-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 6);
+export const RollbackAckRequestSchema: GenMessage<RollbackAckRequest> = /*@__PURE__*/
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 11);
+
+/**
+ * @generated from message cacti.satp.v13.service.RollbackAckResponse
+ */
+export type RollbackAckResponse = Message<"cacti.satp.v13.service.RollbackAckResponse"> & {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId: string;
+
+  /**
+   * @generated from field: bool received = 2;
+   */
+  received: boolean;
+
+  /**
+   * @generated from field: string server_signature = 3;
+   */
+  serverSignature: string;
+};
+
+/**
+ * Describes the message cacti.satp.v13.service.RollbackAckResponse.
+ * Use `create(RollbackAckResponseSchema)` to create a new message.
+ */
+export const RollbackAckResponseSchema: GenMessage<RollbackAckResponse> = /*@__PURE__*/
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 12);
 
 /**
  * @generated from message cacti.satp.v13.service.RollbackLogEntry
@@ -341,7 +591,7 @@ export type RollbackLogEntry = Message<"cacti.satp.v13.service.RollbackLogEntry"
  * Use `create(RollbackLogEntrySchema)` to create a new message.
  */
 export const RollbackLogEntrySchema: GenMessage<RollbackLogEntry> = /*@__PURE__*/
-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 7);
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 13);
 
 /**
  * @generated from message cacti.satp.v13.service.RollbackState
@@ -378,9 +628,22 @@ export type RollbackState = Message<"cacti.satp.v13.service.RollbackState"> & {
  * Use `create(RollbackStateSchema)` to create a new message.
  */
 export const RollbackStateSchema: GenMessage<RollbackState> = /*@__PURE__*/
-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 8);
+  messageDesc(file_cacti_satp_v13_service_crash_recovery, 14);
 
 /**
+ * Crash Recovery — non-standard extension service.
+ * draft-ietf-satp-core-16 §10.8 leaves session recovery and resumption to a
+ * separate specification; this service implements
+ * draft-belchior-satp-gateway-recovery-06 §5.3.
+ *
+ * Every RPC returns a signed receipt. Results travel in their own message:
+ *   1. RECOVER            crashed gateway -> counterparty          (§5.3.1)
+ *   2. RECOVER-UPDATE     counterparty -> crashed, carries LogDiff (§5.3.2)
+ *   3. RECOVER-UPDATE-ACK crashed -> counterparty, diff applied    (§5.1)
+ *   4. RECOVER-SUCCESS    counterparty -> crashed, state in sync   (§5.3.3)
+ *   5. ROLLBACK           initiator -> responder, rollback done    (§5.3.4)
+ *   6. ROLLBACK-ACK       responder -> initiator, own rollback done (§5.3.5)
+ *
  * @generated from service cacti.satp.v13.service.CrashRecoveryService
  */
 export const CrashRecoveryService: GenService<{
@@ -391,6 +654,22 @@ export const CrashRecoveryService: GenService<{
     methodKind: "unary";
     input: typeof RecoverRequestSchema;
     output: typeof RecoverResponseSchema;
+  },
+  /**
+   * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverUpdate
+   */
+  recoverUpdate: {
+    methodKind: "unary";
+    input: typeof RecoverUpdateRequestSchema;
+    output: typeof RecoverUpdateResponseSchema;
+  },
+  /**
+   * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverUpdateAck
+   */
+  recoverUpdateAck: {
+    methodKind: "unary";
+    input: typeof RecoverUpdateAckRequestSchema;
+    output: typeof RecoverUpdateAckResponseSchema;
   },
   /**
    * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverSuccess
@@ -407,6 +686,14 @@ export const CrashRecoveryService: GenService<{
     methodKind: "unary";
     input: typeof RollbackRequestSchema;
     output: typeof RollbackResponseSchema;
+  },
+  /**
+   * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RollbackAck
+   */
+  rollbackAck: {
+    methodKind: "unary";
+    input: typeof RollbackAckRequestSchema;
+    output: typeof RollbackAckResponseSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_cacti_satp_v13_service_crash_recovery, 0);

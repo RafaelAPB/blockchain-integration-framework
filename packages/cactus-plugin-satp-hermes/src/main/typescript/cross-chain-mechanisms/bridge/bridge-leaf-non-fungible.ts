@@ -286,6 +286,26 @@ export abstract class BridgeLeafNonFungible {
    * @param transactionId - Hash identifying the transaction
    */
   public abstract getReceipt(transactionId: string): Promise<string>;
+
+  /**
+   * Lists the ids of the assets currently wrapped by the bridge wrapper
+   * contract on this ledger.
+   */
+  public abstract getAssets(): Promise<string[]>;
+
+  /**
+   * Reads a wrapped non-fungible asset from the bridge wrapper contract.
+   * The returned `uniqueDescriptor` is zero when the bridge does not hold
+   * the token with that descriptor.
+   *
+   * @param assetId - Id the asset was wrapped under
+   * @param uniqueDescriptor - Descriptor of the token to look up
+   * @throws When the asset is not wrapped
+   */
+  public abstract getAsset(
+    assetId: string,
+    uniqueDescriptor?: UniqueTokenID,
+  ): Promise<Asset>;
   // TODO: Implement comprehensive non-fungible bridge operations
   //
   // The following methods should be implemented for complete NFT bridge functionality:

@@ -50,6 +50,11 @@
  */
 
 import { JsObjectSigner } from "@hyperledger-cacti/cactus-common";
+import type { GenMessage } from "@bufbuild/protobuf/codegenv1";
+export type { GenMessage };
+import { toJson } from "@bufbuild/protobuf";
+import type { BridgeManagerClientInterface } from "../cross-chain-mechanisms/bridge/interfaces/bridge-manager-client-interface";
+import type { NetworkId } from "../public-api";
 import { SHA256 } from "crypto-js";
 import { stringify as safeStableStringify } from "safe-stable-stringify";
 
@@ -246,6 +251,69 @@ export function signAssertionClaim(
 }
 
 /**
+ * Canonical signature over a proto message (proto-JSON form).
+ *
+ * Signing MUST use a serialization that is byte-identical on both sides of
+ * the wire. Stringifying the message INSTANCE directly is not: locally
+ * created instances and deserialized instances materialize fields
+ * differently, so `safeStableStringify(instance)` differs across the wire
+ * for any message carrying nested messages or bytes — a signed
+ * RECOVER-UPDATE failed verification on arrival exactly this way. Proto
+ * JSON (toJson) is canonical: every field materialized, bytes base64,
+ * int64 as strings, enums as names, and deterministic under
+ * safeStableStringify's key ordering.
+ *
+ * The signature field is emptied in the canonical form, matching the
+ * historical verifySignature convention.
+ *
+ * @param schema - The buf schema of the message (e.g. RecoverV2RequestSchema).
+ * @param msg - The message to sign; its signature field is ignored.
+ * @param signatureField - Field holding the signature, default "senderSignature".
+ * @returns Hex-encoded signature over the canonical form.
+ */
+export function signProtoMessage(
+  objectSigner: JsObjectSigner,
+  schema: GenMessage<any>,
+  msg: any,
+  signatureField = "senderSignature",
+): string {
+  const jsonForm: Record<string, unknown> = {
+    ...(toJson(schema, msg) as Record<string, unknown>),
+  };
+  jsonForm[signatureField] = "";
+  return bufArray2HexStr(sign(objectSigner, safeStableStringify(jsonForm)));
+}
+
+/**
+ * Verify a signature produced by {@link signProtoMessage} — canonical
+ * proto-JSON form, signature field emptied. Use this (not verifySignature)
+ * for messages that crossed the wire and carry nested messages or bytes.
+ */
+export function verifyProtoMessage(
+  objectSigner: JsObjectSigner,
+  schema: GenMessage<any>,
+  msg: any,
+  pubKey: string,
+  signatureField = "senderSignature",
+): boolean {
+  const jsonForm: Record<string, unknown> = {
+    ...(toJson(schema, msg) as Record<string, unknown>),
+  };
+  const sigHex = jsonForm[signatureField];
+  if (typeof sigHex !== "string" || sigHex.length === 0) {
+    return false;
+  }
+  jsonForm[signatureField] = "";
+  const sourceSignature = new Uint8Array(Buffer.from(sigHex, "hex"));
+  const sourcePubkey = new Uint8Array(Buffer.from(pubKey, "hex"));
+  return objectSigner.verify(
+    safeStableStringify(jsonForm),
+    sourceSignature,
+    sourcePubkey,
+  );
+}
+
+/**
  * Verify digital signature on SATP protocol messages for authenticity.
  *
  * @description
@@ -325,7 +393,25 @@ export function verifySignature(
 ): boolean {
   const copy = JSON.parse(safeStableStringify(obj)!);
 
-  if (copy.clientSignature) {
+  if (copy.senderSignature) {
+    const sourceSignature = new Uint8Array(
+      Buffer.from(copy.senderSignature, "hex"),
+    );
+
+    const sourcePubkey = new Uint8Array(Buffer.from(pubKey, "hex"));
+
+    copy.senderSignature = "";
+    if (
+      !objectSigner.verify(
+        safeStableStringify(copy),
+        sourceSignature,
+        sourcePubkey,
+      )
+    ) {
+      return false;
+    }
+    return true;
+  } else if (copy.clientSignature) {
     const sourceSignature = new Uint8Array(
       Buffer.from(copy.clientSignature, "hex"),
     );
@@ -515,4 +601,38 @@ export function getSatpLogKey(
  */
 export function getHash(object: unknown): string {
   return SHA256(safeStableStringify(object) ?? "").toString();
+}
+
+/**
+ * Resolves the real registered NetworkId for a gateway network id string.
+ *
+ * @description
+ * The SATP session data only carries the counterparty network identifier as
+ * a plain string; the ledger type comes from the bridge manager's registered
+ * endpoints. Throws when no registered endpoint matches — silently casting
+ * the id string as a LedgerType produced a bogus NetworkId that only failed
+ * later, deep inside ledger client selection.
+ *
+ * @param bridgesManager - The gateway bridge manager with registered endpoints.
+ * @param networkIdString - The network id string from the session data.
+ * @returns The registered NetworkId.
+ * @throws When networkIdString does not match any registered endpoint id.
+ */
+export function resolveNetworkId(
+  bridgesManager: BridgeManagerClientInterface,
+  networkIdString: string,
+): NetworkId {
+  const registered = bridgesManager
+    .getAvailableEndPoints()
+    .find((n) => n.id === networkIdString);
+  if (registered) {
+    return registered;
+  }
+  const available = bridgesManager
+    .getAvailableEndPoints()
+    .map((n) => n.id)
+    .join(", ");
+  throw new Error(
+    `resolveNetworkId: no registered endpoint matches network id '${networkIdString}' (registered: ${available || "none"})`,
+  );
 }

@@ -1090,12 +1090,18 @@ export function getCrashedStage(sessionData: SessionData): SATPStage {
     hashes.stage0?.preSatpTransferResponseMessageHash
   );
 
+  // Stage-1 completeness on the INIT-ACCEPT flow: proposal → receipt →
+  // commence request → commence response. transferProposalRejectMessageHash is
+  // set only on the INIT-REJECT flow and must NOT be required here: requiring
+  // it made every INIT-ACCEPT session look stage-1-crashed, so stage-2/3
+  // crashes ran the stage-1 rollback strategy. A rejected session (reject
+  // hash, no commence hashes) still classifies as SATP_STAGE_1, which is
+  // correct — the stage-1 strategy performs no ledger operations.
   const isStage1Complete =
     isStage0Complete &&
     !!(
       hashes.stage1?.transferProposalRequestMessageHash &&
       hashes.stage1?.transferProposalReceiptMessageHash &&
-      hashes.stage1?.transferProposalRejectMessageHash &&
       hashes.stage1?.transferCommenceRequestMessageHash &&
       hashes.stage1?.transferCommenceResponseMessageHash
     );

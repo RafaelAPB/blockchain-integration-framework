@@ -40,6 +40,7 @@ import { SatpStage1Service } from "../../generated/proto/cacti/satp/v13/service/
 import { SatpStage2Service } from "../../generated/proto/cacti/satp/v13/service/stage_2_pb";
 import { SatpStage3Service } from "../../generated/proto/cacti/satp/v13/service/stage_3_pb";
 import { CrashRecoveryService } from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+import { ProtocolMessageService } from "../../generated/proto/cacti/satp/v13/service/protocol_messages_pb";
 import { SatpStageKey } from "../../generated/gateway-client/typescript-axios";
 
 export interface IGatewayOrchestratorOptions {
@@ -303,8 +304,21 @@ export class GatewayOrchestrator {
     });
   }
 
+  // Merges instead of replacing: SATPManager (stages 0-3, protocol) and
+  // CrashManager (crash) each register their own handlers, and replacing the
+  // map would drop the routes registered first.
   public addHandlers(handlers: Map<string, SATPHandler>): void {
-    this.handlers = handlers;
+    const fnTag = `${this.label}#addHandlers()`;
+    for (const [key, handler] of handlers) {
+      if (this.handlers.has(key)) {
+        this.logger.warn(`${fnTag} overriding existing handler: ${key}`);
+      }
+      this.handlers.set(key, handler);
+    }
+  }
+
+  public getHandlerKeys(): string[] {
+    return [...this.handlers.keys()];
   }
 
   async startupGatewayOrchestrator(): Promise<void> {
@@ -647,6 +661,16 @@ export class GatewayOrchestrator {
           nodeOptions: { agent: keepAliveAgent },
         });
 
+        // Control messages (v13 §8.5, §10.6, §10.7). The server mounts
+        // /protocol with JWS verification, so the client must sign.
+        const transportProtocol = createGrpcWebTransport({
+          baseUrl:
+            identity.address + ":" + identity.gatewayServerPort + `/protocol`,
+          httpVersion: "1.1",
+          interceptors: [signingInterceptor, responseVerificationInterceptor],
+          nodeOptions: { agent: keepAliveAgent },
+        });
+
         const clients: Map<
           string,
           ConnectClient<SATPServiceInstance>
@@ -660,6 +684,10 @@ export class GatewayOrchestrator {
         if (this.crashEnabled) {
           clients.set("crash", this.createCrashServiceClient(transportCrash));
         }
+        clients.set(
+          "protocol",
+          this.createProtocolServiceClient(transportProtocol),
+        );
         // todo perform healthcheck on startup; should be in stage 0
         return clients;
       } catch (error) {
@@ -766,6 +794,31 @@ export class GatewayOrchestrator {
         );
         const client = createClient(SatpStage3Service, transport);
         return client;
+      } catch (error) {
+        span.setStatus({
+          code: SpanStatusCode.ERROR,
+          message: String(error),
+        });
+        span.recordException(error);
+        throw error;
+      } finally {
+        span.end();
+      }
+    });
+  }
+
+  private createProtocolServiceClient(
+    transport: ConnectTransport,
+  ): ConnectClient<typeof ProtocolMessageService> {
+    const fnTag = `${this.label}#createProtocolServiceClient()`;
+    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+    return context.with(ctx, () => {
+      try {
+        this.logger.debug(
+          "Creating protocol-message service client, with transport: ",
+          transport,
+        );
+        return createClient(ProtocolMessageService, transport);
       } catch (error) {
         span.setStatus({
           code: SpanStatusCode.ERROR,

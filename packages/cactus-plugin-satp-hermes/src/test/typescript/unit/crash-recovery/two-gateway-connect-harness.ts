@@ -18,6 +18,12 @@
  * layer, not via JWS transport interceptors) — only the socket is replaced
  * by function dispatch.
  *
+ * Recovery and rollback run as the real workflow functions and the real
+ * activities, hosted by `InProcessWorkflows` instead of a Temporal server
+ * (see in-process-temporal.ts for what that does and does not cover). Each
+ * node has a fake bridge that tracks balances, so rollback tests can assert
+ * what happened on each ledger.
+ *
  * Why not two `SATPGateway` instances like the v02 suites: v13 production
  * refuses to construct a gateway with `enableCrashRecovery: true`
  * (`SATPGateway` constructor throws "Crash recovery and rollback are not
@@ -39,15 +45,12 @@ import { LedgerType } from "@hyperledger-cacti/cactus-core-api";
 import { create } from "@bufbuild/protobuf";
 import { v4 as uuidv4 } from "uuid";
 import { stringify as safeStableStringify } from "safe-stable-stringify";
+import { CrashRecoveryService } from "../../../../main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_pb";
 import {
-  CrashRecoveryService,
-  type RecoverRequest,
-  type RecoverResponse,
-  type RecoverSuccessRequest,
-  type RecoverSuccessResponse,
-  type RollbackRequest,
-  type RollbackResponse,
-} from "../../../../main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+  AssetSchema,
+  NetworkIdSchema,
+  TokenType,
+} from "../../../../main/typescript/generated/proto/cacti/satp/v13/common/message_pb";
 import {
   MessageStagesHashesSchema,
   MessageStagesSignaturesSchema,
@@ -80,38 +83,134 @@ import {
 import type { SATPServiceInstance } from "../../../../main/typescript/core/stage-services/satp-service";
 import type { SATPSession } from "../../../../main/typescript/core/satp-session";
 import { GatewayOrchestrator } from "../../../../main/typescript/services/gateway/gateway-orchestrator";
-import { CrashManager } from "../../../../main/typescript/services/gateway/crash-manager";
+import {
+  CrashManager,
+  type ICrashRecoveryManagerOptions,
+} from "../../../../main/typescript/services/gateway/crash-manager";
 import type { SATPCrossChainManager } from "../../../../main/typescript/cross-chain-mechanisms/satp-cc-manager";
 import { KnexLocalLogRepository } from "../../../../main/typescript/database/repository/knex-local-log-repository";
 import { MonitorService } from "../../../../main/typescript/services/monitoring/monitor";
+import { makeCrashRecoveryActivities } from "../../../../main/typescript/temporal/activities/crash-recovery-activities";
+import type { IRecoveryWorkflows } from "../../../../main/typescript/temporal/workflow-launcher";
+import { InProcessWorkflows } from "./in-process-temporal";
 import {
   bufArray2HexStr,
   getSatpLogKey,
 } from "../../../../main/typescript/utils/gateway-utils";
+
+/**
+ * Recovery timing of the test gateways: one second instead of the 60 s
+ * default, so that a test waiting out a silent counterparty stays short.
+ */
+export const TEST_RECOVERY_TIMEOUT_MS = 1_000;
+export const TEST_MAX_RECOVERY_RETRIES = 3;
 
 export const CLIENT_GATEWAY_ID = "convergence-client-gateway";
 export const SERVER_GATEWAY_ID = "convergence-server-gateway";
 export const SENDER_NETWORK_ID = "sender-network";
 export const RECIPIENT_NETWORK_ID = "recipient-network";
 
-/** Wire traffic observed on a node's outgoing crash channel. */
-export interface CrashWireCapture {
-  recoverRequests: RecoverRequest[];
-  recoverResponses: RecoverResponse[];
-  recoverSuccessRequests: RecoverSuccessRequest[];
-  recoverSuccessResponses: RecoverSuccessResponse[];
-  rollbackRequests: RollbackRequest[];
-  rollbackResponses: RollbackResponse[];
+/** One RPC a node sent on its outgoing crash channel. */
+export interface CrashWireCall {
+  /** RPC name as in the proto service, e.g. "Recover", "RollbackAck". */
+  method: string;
+  request: unknown;
+  /** Absent when the peer refused the call. */
+  response?: unknown;
+  error?: unknown;
 }
 
-function newWireCapture(): CrashWireCapture {
-  return {
-    recoverRequests: [],
-    recoverResponses: [],
-    recoverSuccessRequests: [],
-    recoverSuccessResponses: [],
-    rollbackRequests: [],
-    rollbackResponses: [],
+/**
+ * Ledger of one node's fake bridge. `locked` and `minted` are what the
+ * bridge holds for transfers in flight; every bridge call is recorded.
+ */
+export class FakeLedger {
+  /** What the asset owner holds on a source ledger. */
+  public owner = 0;
+  /** What the beneficiary holds on a destination ledger. */
+  public beneficiary = 0;
+  public locked = 0;
+  public minted = 0;
+  public wrapped = false;
+  public readonly calls: string[] = [];
+  /** Make the next call of this operation throw. */
+  public failNext: string | undefined;
+  /** Make reads of the ledger throw, as an unreachable node would. */
+  public unreadable = false;
+
+  private read<T>(value: T): T {
+    if (this.unreadable) {
+      throw new Error("ledger unreachable");
+    }
+    return value;
+  }
+
+  private async record(name: string, apply: () => void) {
+    this.calls.push(name);
+    if (this.failNext === name) {
+      this.failNext = undefined;
+      throw new Error(`${name} reverted`);
+    }
+    apply();
+    return { receipt: `${name}-receipt`, proof: `${name}-proof` };
+  }
+
+  /** The execution layer the rollback executor resolves for this ledger. */
+  public readonly executionLayer = {
+    verifyAssetExistence: async () => this.read(this.wrapped),
+    // What the bridge holds: locked on a source ledger, minted on a
+    // destination ledger.
+    verifyLockAsset: async (asset: { amount: number }) =>
+      this.read(this.locked + this.minted >= asset.amount),
+    getProof: async () => this.read("bridge-proof"),
+    wrapAsset: () =>
+      this.record("wrapAsset", () => {
+        this.wrapped = true;
+      }),
+    unwrapAsset: () =>
+      this.record("unwrapAsset", () => {
+        if (this.locked + this.minted > 0) {
+          throw new Error("unwrapAsset: the bridge still holds the asset");
+        }
+        this.wrapped = false;
+      }),
+    lockAsset: (asset: { amount: number }) =>
+      this.record("lockAsset", () => {
+        this.owner -= asset.amount;
+        this.locked += asset.amount;
+      }),
+    unlockAsset: (asset: { amount: number }) =>
+      this.record("unlockAsset", () => {
+        if (this.locked < asset.amount) {
+          throw new Error("unlockAsset: nothing locked");
+        }
+        this.locked -= asset.amount;
+        this.owner += asset.amount;
+      }),
+    assignAsset: (asset: { amount: number }) =>
+      this.record("assignAsset", () => {
+        if (this.minted < asset.amount) {
+          throw new Error("assignAsset: nothing minted");
+        }
+        this.minted -= asset.amount;
+        this.beneficiary += asset.amount;
+      }),
+    mintAsset: (asset: { amount: number }) =>
+      this.record("mintAsset", () => {
+        this.minted += asset.amount;
+      }),
+    // The bridge burns what it holds: a locked asset on the source ledger,
+    // a minted one on the destination ledger.
+    burnAsset: (asset: { amount: number }) =>
+      this.record("burnAsset", () => {
+        if (this.minted >= asset.amount) {
+          this.minted -= asset.amount;
+        } else if (this.locked >= asset.amount) {
+          this.locked -= asset.amount;
+        } else {
+          throw new Error("burnAsset: the bridge holds nothing to burn");
+        }
+      }),
   };
 }
 
@@ -124,8 +223,14 @@ export interface GatewayNode {
   orchestrator: GatewayOrchestrator;
   crashManager: CrashManager;
   localRepository: KnexLocalLogRepository;
-  /** Messages this node sent / received on its outgoing crash channel. */
-  wire: CrashWireCapture;
+  /** The session map the node's CrashManager works on. */
+  sessions: Map<string, SATPSession>;
+  /** The node's recovery and rollback workflow runs. */
+  workflows: InProcessWorkflows;
+  /** The ledger behind the node's fake bridge. */
+  ledger: FakeLedger;
+  /** RPCs this node sent on its outgoing crash channel, in order. */
+  wire: CrashWireCall[];
 }
 
 export interface GatewayPair {
@@ -134,35 +239,25 @@ export interface GatewayPair {
 }
 
 /**
- * Records the request a node sends and the response it receives back on
- * the crash channel. The recorded messages are the exact instances handed
- * to (from) the connect transport, i.e. what the wire would carry.
+ * Records every RPC a node sends on the crash channel: the request before
+ * it is awaited (a refused call still traveled), then the response or the
+ * error.
  */
-function wireRecordingInterceptor(capture: CrashWireCapture): Interceptor {
+function wireRecordingInterceptor(capture: CrashWireCall[]): Interceptor {
   return (next) => async (req) => {
-    // Record the outgoing request before awaiting: a rejected call (e.g.
-    // the server rejecting a tampered request) must still show up as wire
-    // traffic that traveled. The proto rpc names are Recover /
-    // RecoverSuccess / Rollback.
-    const method = req.method.name.toLowerCase();
-    if (method === "recover") {
-      capture.recoverRequests.push(req.message as RecoverRequest);
-    } else if (method === "recoversuccess") {
-      capture.recoverSuccessRequests.push(req.message as RecoverSuccessRequest);
-    } else if (method === "rollback") {
-      capture.rollbackRequests.push(req.message as RollbackRequest);
+    const call: CrashWireCall = {
+      method: req.method.name,
+      request: req.message,
+    };
+    capture.push(call);
+    try {
+      const response = await next(req);
+      call.response = response.message;
+      return response;
+    } catch (error) {
+      call.error = error;
+      throw error;
     }
-    const response = await next(req);
-    if (method === "recover") {
-      capture.recoverResponses.push(response.message as RecoverResponse);
-    } else if (method === "recoversuccess") {
-      capture.recoverSuccessResponses.push(
-        response.message as RecoverSuccessResponse,
-      );
-    } else if (method === "rollback") {
-      capture.rollbackResponses.push(response.message as RollbackResponse);
-    }
-    return response;
   };
 }
 
@@ -196,6 +291,11 @@ async function createGatewayNode(options: {
   keyPair: { privateKey: Uint8Array; publicKey: Uint8Array };
   counterpartyIdentities: GatewayIdentity[];
   monitorService: MonitorService;
+  /** Replaces the in-process workflows, to observe what the manager starts. */
+  recoveryWorkflows?: IRecoveryWorkflows;
+  isAwaitingExternalDecision?: (sessionId: string) => boolean;
+  /** Further CrashManager options, applied last. */
+  managerOptions?: Partial<ICrashRecoveryManagerOptions>;
 }): Promise<GatewayNode> {
   const signer = new JsObjectSigner({
     privateKey: new Uint8Array(options.keyPair.privateKey),
@@ -220,13 +320,22 @@ async function createGatewayNode(options: {
   });
   orchestrator.addGateways(options.counterpartyIdentities);
 
-  // Only getClientBridgeManagerInterface() is consumed by the CrashManager
-  // (to build its rollback strategy factory, which the convergence loop
-  // does not exercise).
+  // Only getClientBridgeManagerInterface() is consumed by the CrashManager,
+  // to build its rollback executor.
+  const ledger = new FakeLedger();
   const ccManager = {
-    getClientBridgeManagerInterface: () => undefined,
+    getClientBridgeManagerInterface: () => ({
+      getSATPExecutionLayer: () => ledger.executionLayer,
+    }),
   } as unknown as SATPCrossChainManager;
 
+  const sessions = new Map<string, SATPSession>();
+  // The activities need the CrashManager's services, which exist only once
+  // it is constructed; the workflows resolve them on first use.
+  const node = {} as GatewayNode;
+  const workflows = new InProcessWorkflows(() =>
+    makeCrashRecoveryActivities(node.crashManager["activityDeps"]()),
+  );
   const crashManager = new CrashManager({
     instanceId: uuidv4(),
     logLevel: "silent",
@@ -235,17 +344,26 @@ async function createGatewayNode(options: {
     localRepository,
     signer,
     monitorService: options.monitorService,
+    sessions,
+    recoveryWorkflows: options.recoveryWorkflows ?? workflows,
+    recoveryTimeoutMs: TEST_RECOVERY_TIMEOUT_MS,
+    maxRecoveryRetries: TEST_MAX_RECOVERY_RETRIES,
+    ...options.managerOptions,
+    isAwaitingExternalDecision: options.isAwaitingExternalDecision,
   });
 
-  return {
+  return Object.assign(node, {
     identity,
     signer,
     pubKey,
     orchestrator,
     crashManager,
     localRepository,
-    wire: newWireCapture(),
-  };
+    sessions,
+    workflows,
+    ledger,
+    wire: [],
+  });
 }
 
 /**
@@ -266,10 +384,12 @@ function wireGatewayPair(
      * tampering sits here, exactly where a wire attacker would).
      */
     clientToServerInterceptors?: Interceptor[];
+    /** Same, on the server -> client crash channel. */
+    serverToClientInterceptors?: Interceptor[];
   } = {},
 ): void {
-  const clientCrashHandler = client.crashManager["crashRecoveryHandler"]!;
-  const serverCrashHandler = server.crashManager["crashRecoveryHandler"]!;
+  const clientCrashHandler = client.crashManager["crashRecoveryHandler"];
+  const serverCrashHandler = server.crashManager["crashRecoveryHandler"];
 
   const clientToServerTransport = createRouterTransport(
     (router) => serverCrashHandler.setupRouter(router),
@@ -283,8 +403,16 @@ function wireGatewayPair(
     },
   );
 
-  const serverToClientTransport = createRouterTransport((router) =>
-    clientCrashHandler.setupRouter(router),
+  const serverToClientTransport = createRouterTransport(
+    (router) => clientCrashHandler.setupRouter(router),
+    {
+      transport: {
+        interceptors: [
+          wireRecordingInterceptor(server.wire),
+          ...(options.serverToClientInterceptors ?? []),
+        ],
+      },
+    },
   );
 
   const clientChannel = {
@@ -321,6 +449,8 @@ export async function createWiredGatewayPair(
   options: {
     /** Extra transport interceptors on the client -> server direction. */
     clientToServerInterceptors?: Interceptor[];
+    /** Extra transport interceptors on the server -> client direction. */
+    serverToClientInterceptors?: Interceptor[];
   } = {},
 ): Promise<GatewayPair> {
   const clientKeyPair = Secp256k1Keys.generateKeyPairsBuffer();
@@ -353,10 +483,33 @@ export async function createWiredGatewayPair(
   return { client, server };
 }
 
+/**
+ * One gateway node with no counterparty channel, for tests of the crash
+ * manager alone.
+ */
+export async function createStandaloneGatewayNode(
+  monitorService: MonitorService,
+  options: {
+    recoveryWorkflows?: IRecoveryWorkflows;
+    isAwaitingExternalDecision?: (sessionId: string) => boolean;
+    managerOptions?: Partial<ICrashRecoveryManagerOptions>;
+  } = {},
+): Promise<GatewayNode> {
+  return createGatewayNode({
+    id: CLIENT_GATEWAY_ID,
+    keyPair: Secp256k1Keys.generateKeyPairsBuffer(),
+    counterpartyIdentities: [],
+    monitorService,
+    ...options,
+  });
+}
+
 /** Stop crash schedulers and drop in-memory databases of both nodes. */
 export async function shutdownGatewayPair(pair: GatewayPair): Promise<void> {
   pair.client.crashManager.stopScheduler();
   pair.server.crashManager.stopScheduler();
+  await pair.client.workflows.settled();
+  await pair.server.workflows.settled();
   await pair.client.localRepository.destroy();
   await pair.server.localRepository.destroy();
 }
@@ -476,6 +629,20 @@ function buildStageBodies(
   return bodies;
 }
 
+export const TRANSFER_AMOUNT = 100;
+
+function makeAsset(networkId: string, ledgerType: LedgerType) {
+  return create(AssetSchema, {
+    tokenId: "token-1",
+    referenceId: "token-1-reference",
+    tokenType: TokenType.NONSTANDARD_FUNGIBLE,
+    owner: "owner",
+    amount: BigInt(TRANSFER_AMOUNT),
+    contractName: "token-contract",
+    networkId: create(NetworkIdSchema, { id: networkId, type: ledgerType }),
+  });
+}
+
 /**
  * Session data for one side of the crashed session. The client holds a
  * partial stage (crashed mid-stage), the server holds the stage completed.
@@ -499,14 +666,15 @@ function makeSessionData(options: {
     version: SATP_CORE_VERSION,
     role: options.role,
     state: State.ONGOING,
-    maxTimeout: "60000",
-    maxRetries: "3",
     lastSequenceNumber: options.role === Type.CLIENT ? BigInt(1) : BigInt(2),
     lastMessageReceivedTimestamp: Date.now().toString(),
+    transferContextId: `context-${options.sessionId}`,
     clientGatewayPubkey: options.clientPubKey,
     serverGatewayPubkey: options.serverPubKey,
     senderGatewayNetworkId: SENDER_NETWORK_ID,
     recipientGatewayNetworkId: RECIPIENT_NETWORK_ID,
+    senderAsset: makeAsset(SENDER_NETWORK_ID, LedgerType.Besu2X),
+    receiverAsset: makeAsset(RECIPIENT_NETWORK_ID, LedgerType.Fabric2),
     hashes: create(MessageStagesHashesSchema, {
       stage0: create(Stage0HashesSchema, bodies.hashes.stage0),
       stage1: create(Stage1HashesSchema, bodies.hashes.stage1),
@@ -574,6 +742,24 @@ export function makeStageFixture(
 }
 
 /**
+ * A session in the commit stage: the client sent commit-preparation, the
+ * server answered commit-ready (core-16 Figure 2 steps 3.1 to 3.3).
+ */
+export function makeCommitStageFixture(
+  client: { pubKey: string; signer: JsObjectSigner },
+  server: { pubKey: string; signer: JsObjectSigner },
+): StageFixture {
+  const fixture = makeStageFixture(3, client, server);
+  const stage3 = fixture.serverSessionData.hashes!.stage3!;
+  fixture.serverSessionData.hashes!.stage3 = create(Stage3HashesSchema, {
+    commitPreparationRequestMessageHash:
+      stage3.commitPreparationRequestMessageHash,
+    commitReadyResponseMessageHash: stage3.commitReadyResponseMessageHash,
+  });
+  return fixture;
+}
+
+/**
  * Persist a session's current state as a local log entry, the way the
  * protocol logger does at each stage operation. The stage label follows
  * the session's furthest recorded stage request.
@@ -582,7 +768,7 @@ export async function insertStageLog(
   repository: KnexLocalLogRepository,
   sessionData: SessionData,
   operation: string,
-  timestamp = new Date().toISOString(),
+  timestamp = Date.now().toString(),
 ): Promise<LocalLog> {
   const hashes = sessionData.hashes;
   const stage = hashes?.stage3?.commitPreparationRequestMessageHash
@@ -599,6 +785,32 @@ export async function insertStageLog(
     data: safeStableStringify(sessionData)!,
     sequenceNumber: Number(sessionData.lastSequenceNumber),
   };
-  await repository.create(logEntry);
+  await repository.upsert(logEntry);
   return logEntry;
+}
+
+/**
+ * Records a ledger action of the forward flow the way the stage services
+ * do: one row per operation under the action's type.
+ */
+export async function insertLedgerActionLog(
+  repository: KnexLocalLogRepository,
+  sessionData: SessionData,
+  type: string,
+  operations: string[],
+  timestamp = Date.now().toString(),
+): Promise<void> {
+  for (const operation of operations) {
+    await repository.upsert({
+      sessionId: sessionData.id,
+      type,
+      key: getSatpLogKey(sessionData.id, type, operation),
+      operation,
+      timestamp,
+      // Like production: the `done` row of a ledger action holds a proof,
+      // not a session snapshot.
+      data: operation === "done" ? "ledger-proof" : "",
+      sequenceNumber: Number(sessionData.lastSequenceNumber),
+    });
+  }
 }

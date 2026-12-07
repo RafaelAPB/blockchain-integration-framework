@@ -39,6 +39,7 @@ import {
   SupportedSigningAlgorithms,
   type GatewayIdentity,
   type ShutdownHook,
+  type GrpcAddress,
 } from "./core/types";
 import {
   validateTlsConfig,
@@ -91,7 +92,10 @@ import {
   type ISATPCrossChainManagerOptions,
   SATPCrossChainManager,
 } from "./cross-chain-mechanisms/satp-cc-manager";
-import { CrashManager } from "./services/gateway/crash-manager";
+import {
+  CrashManager,
+  type ICrashRecoveryManagerOptions,
+} from "./services/gateway/crash-manager";
 import { OraclePersistence } from "./database/oracle-persistence";
 import * as OAS from "../json/oapi-api1-bundled.json";
 import {
@@ -382,16 +386,52 @@ export interface SATPGatewayConfig extends ICactusPluginOptions {
   /**
    * Enable crash recovery mechanisms.
    * @description
-   * **NOT YET SUPPORTED.** Crash recovery and rollback are defined in the
-   * IETF SATP Crash Recovery draft
-   * ({@link https://datatracker.ietf.org/doc/draft-belchior-satp-gateway-recovery/})
-   * and will be supported in a future release.
-   *
-   * Setting this option to `true` will throw an error at gateway startup.
-   *
-   * @deprecated Not yet implemented — will throw if set to `true`.
+   * When set to `true`, the gateway activates the IETF SATP Crash Recovery
+   * sub-protocols (draft-belchior-satp-gateway-recovery-06).  Requires
+   * {@link temporalAddress} to be set — Temporal orchestrates the durable
+   * recovery and rollback workflows.
    */
   enableCrashRecovery?: boolean;
+
+  /**
+   * Temporal frontend gRPC address.
+   * @description
+   * Required when {@link enableCrashRecovery} is `true`.  The gateway uses
+   * this address to connect to the Temporal server that orchestrates crash
+   * recovery workflows (e.g. `"temporal:7233"` or `"localhost:7233"`).
+   * Also readable from the `TEMPORAL_ADDRESS` environment variable.
+   */
+  temporalAddress?: GrpcAddress;
+
+  /**
+   * Temporal namespace of this gateway's workflows.
+   * @description
+   * The namespace must exist on the Temporal server. Also readable from the
+   * `TEMPORAL_NAMESPACE` environment variable. Defaults to `satp`.
+   */
+  temporalNamespace?: string;
+
+  /**
+   * Crash-recovery timeout in milliseconds.
+   * @description
+   * How long the counterparty gateway may stay silent before a session is
+   * rolled back, and how long each recovery or rollback step waits for the
+   * counterparty's answer. Applies to sessions that carry no `maxTimeout`
+   * of their own. Defaults to 60000 (60 seconds). It also bounds how long a
+   * client sends a request again while the server answers `Unavailable`;
+   * that applies whether or not {@link enableCrashRecovery} is `true`.
+   */
+  crashRecoveryTimeoutMs?: number;
+
+  /**
+   * Crash-recovery attempts.
+   * @description
+   * How many times a gateway that crashed tries to recover a session with
+   * its counterparty before rolling the session back. Applies to sessions
+   * that carry no `maxRetries` of their own. Defaults to 3. Only used when
+   * {@link enableCrashRecovery} is `true`.
+   */
+  crashRecoveryMaxRetries?: number;
 
   /**
    * Monitoring service for observability and tracing.
@@ -444,6 +484,26 @@ export interface SATPGatewayConfig extends ICactusPluginOptions {
    * considered supported.
    */
   supportedLedgers?: LedgerType[];
+
+  /**
+   * STRICT MODE for control-RPC (Reject/Error/Abort) authentication.
+   * @description
+   * Opt-in guardrail (adversarial-review risk R2-H1). The gateway always
+   * SIGNS its outgoing control messages and always VERIFIES the signatures of
+   * incoming signed ones. This flag only controls what happens to UNSIGNED
+   * incoming control messages:
+   *
+   * - `false` / omitted (DEFAULT, lenient): unsigned Reject/Error/Abort
+   *   messages are accepted and processed, with a LOUD warning logged for
+   *   every one — embedders with unsigned control traffic keep working.
+   * - `true`: unsigned control messages are REJECTED (fail-closed). Only
+   *   enable when every counterparty gateway signs its control messages
+   *   (in-tree senders `rejectTransfer` / `errorTransfer` / `abortTransfer`
+   *   always sign).
+   *
+   * Present-but-invalid signatures are rejected in BOTH modes.
+   */
+  strictControlMessageAuth?: boolean;
 
   /**
    * Plugin registry for extensibility.
@@ -901,6 +961,8 @@ export class SATPGateway implements IPluginWebService, ICactusPlugin {
           monitorService: this.monitorService,
           adapterManager: this.adapterManager,
           supportedLedgers: this.config.supportedLedgers,
+          strictControlMessageAuth: this.config.strictControlMessageAuth,
+          crashRecoveryTimeoutMs: this.config.crashRecoveryTimeoutMs,
         };
 
         if (!this.config.gid || !dispatcherOps.instanceId) {
@@ -910,11 +972,45 @@ export class SATPGateway implements IPluginWebService, ICactusPlugin {
         this.BLODispatcher = new BLODispatcher(dispatcherOps);
 
         if (this.config.enableCrashRecovery) {
-          throw new Error(
-            "Crash recovery and rollback are not yet supported. " +
-              "They are defined in the IETF SATP Crash Recovery draft " +
-              "(https://datatracker.ietf.org/doc/draft-belchior-satp-gateway-recovery/) " +
-              "and will be supported in a future release.",
+          const crashManagerOptions: ICrashRecoveryManagerOptions = {
+            instanceId: this.config.gid.id,
+            logLevel: this.config.logLevel,
+            localRepository: this.localRepository,
+            remoteRepository: this.remoteRepository,
+            ccManager: this.SATPCCManager,
+            orchestrator: this.gatewayOrchestrator,
+            signer: this.signer,
+            monitorService: this.monitorService,
+            // The forward path's session map, so crash detection and the
+            // recovery handlers see the sessions of running transfers.
+            sessions: this.BLODispatcher?.satpManager?.getSessions(),
+            recoveryTimeoutMs: this.config.crashRecoveryTimeoutMs,
+            maxRecoveryRetries: this.config.crashRecoveryMaxRetries,
+            isAwaitingExternalDecision: (sessionId) =>
+              this.adapterManager?.isSessionAwaitingInboundDecision(
+                sessionId,
+              ) ?? false,
+            temporalAddress:
+              this.config.temporalAddress ??
+              process.env["TEMPORAL_ADDRESS"] ??
+              "localhost:7233",
+            // Left undefined, CrashManager falls back to TEMPORAL_NAMESPACE
+            // and then to its default.
+            temporalNamespace: this.config.temporalNamespace,
+            // NOTE: temporalTaskQueue is deliberately NOT set here. CrashManager
+            // applies TEMPORAL_TASK_QUEUE with an instance-id suffix so that
+            // gateways sharing one Temporal namespace never execute each
+            // other's recovery workflows on a shared default queue.
+          };
+          this.crashManager = new CrashManager(crashManagerOptions);
+          this.onShutdown({
+            name: "shutdown-temporal-worker",
+            hook: async () => {
+              await this.crashManager?.shutdownTemporalWorker();
+            },
+          });
+          this.logger.info(
+            "CrashManager is enabled — the Temporal worker starts in startup().",
           );
         } else {
           this.logger.info("CrashManager is disabled!");
@@ -1256,6 +1352,11 @@ export class SATPGateway implements IPluginWebService, ICactusPlugin {
 
         // start everything before starting the GOL server
         await this.startupGOLServer();
+
+        // After the GOL server: recovery sends RECOVER and the counterparty
+        // answers on this gateway's /crash route. A gateway that cannot
+        // reach Temporal has no recovery, so this fails startup.
+        await this.crashManager?.startTemporalWorker();
         this.initialSpanContext.span.setStatus({ code: SpanStatusCode.OK });
       } catch (err) {
         this.initialSpanContext.span.setStatus({

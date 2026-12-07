@@ -85,7 +85,10 @@
  */
 
 import { ConnectRouter } from "@connectrpc/connect";
-import { SatpStage2Service } from "../../generated/proto/cacti/satp/v13/service/stage_2_pb";
+import {
+  LockAssertionResponseSchema,
+  SatpStage2Service,
+} from "../../generated/proto/cacti/satp/v13/service/stage_2_pb";
 import { Stage2ServerService } from "../stage-services/server/stage2-server-service";
 import { SATPSession } from "../satp-session";
 import {
@@ -112,6 +115,7 @@ import {
   buildAdapterPayload,
   applyCrossStageProtocolMessage,
   abortOnReceivedProtocolTermination,
+  StepsInFlight,
 } from "./handler-utils";
 import { getMessageTypeName } from "../satp-utils";
 import { MessageType } from "../../generated/proto/cacti/satp/v13/common/message_pb";
@@ -261,6 +265,9 @@ export class Stage2SATPHandler implements SATPHandler {
    * @private
    */
   private sessions: Map<string, SATPSession>;
+
+  /** The requests this handler is processing now. */
+  private readonly stepsInFlight = new StepsInFlight();
 
   /**
    * Server-side service implementation for Stage 2 operations.
@@ -690,7 +697,15 @@ export class Stage2SATPHandler implements SATPHandler {
         const that = this;
         router.service(SatpStage2Service, {
           async lockAssertion(req): Promise<LockAssertionResponse> {
-            return await that.LockAssertionImplementation(req);
+            return that.stepsInFlight.serve(
+              req.common?.sessionId ?? "",
+              that.sessions.get(req.common?.sessionId ?? ""),
+              req,
+              MessageType.LOCK_ASSERT,
+              MessageType.ASSERTION_RECEIPT,
+              LockAssertionResponseSchema,
+              () => that.LockAssertionImplementation(req),
+            );
           },
         });
       } catch (err) {

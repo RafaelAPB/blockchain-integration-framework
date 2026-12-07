@@ -15,6 +15,8 @@ import { Stage1ServerService } from "../../../main/typescript/core/stage-service
 import { Stage2ServerService } from "../../../main/typescript/core/stage-services/server/stage2-server-service";
 import { Stage3ServerService } from "../../../main/typescript/core/stage-services/server/stage3-server-service";
 import { SATPSession } from "../../../main/typescript/core/satp-session";
+import { TERMINAL_STATE_LOG_TYPE } from "../../../main/typescript/core/crash-management/recovery-messages";
+import { getSatpLogKey } from "../../../main/typescript/utils/gateway-utils";
 import {
   DEFAULT_TLS13_CIPHER_SUITE,
   SATP_CORE_VERSION,
@@ -40,15 +42,21 @@ import {
   TransferProposalResponseSchema,
   TransferProposalRequest,
   TransferProposalRequestSchema,
+  TransferCommenceResponseSchema,
 } from "../../../main/typescript/generated/proto/cacti/satp/v13/service/stage_1_pb";
 import {
   LockAssertionRequest,
   LockAssertionResponse,
+  LockAssertionRequestSchema,
+  LockAssertionResponseSchema,
 } from "../../../main/typescript/generated/proto/cacti/satp/v13/service/stage_2_pb";
 import {
   SessionData,
+  SessionDataSchema,
   State as SessionState,
+  Type as SessionRole,
 } from "../../../main/typescript/generated/proto/cacti/satp/v13/session/session_pb";
+import { fromJson } from "@bufbuild/protobuf";
 import {
   CommitFinalAssertionResponse,
   CommitFinalAssertionRequest,
@@ -56,9 +64,20 @@ import {
   CommitPreparationResponse,
   TransferCompleteRequest,
   TransferCompleteResponse,
+  CommitFinalAssertionRequestSchema,
+  CommitFinalAssertionResponseSchema,
+  CommitPreparationRequestSchema,
+  CommitPreparationResponseSchema,
+  TransferCompleteRequestSchema,
+  TransferCompleteResponseSchema,
 } from "../../../main/typescript/generated/proto/cacti/satp/v13/service/stage_3_pb";
 
-import { getMessageHash } from "../../../main/typescript/core/session-utils";
+import {
+  getMessageHash,
+  getMessageInSessionData,
+} from "../../../main/typescript/core/session-utils";
+import { replayAnsweredRequest } from "../../../main/typescript/core/stage-handlers/handler-utils";
+import { parseSessionSnapshot } from "../../../main/typescript/core/crash-management/session-snapshot";
 import { Stage0ClientService } from "../../../main/typescript/core/stage-services/client/stage0-client-service";
 import { Stage0ServerService } from "../../../main/typescript/core/stage-services/server/stage0-server-service";
 import {
@@ -67,6 +86,10 @@ import {
   PreSATPTransferRequest,
   PreSATPTransferResponse,
   STATUS,
+  NewSessionRequestSchema,
+  NewSessionResponseSchema,
+  PreSATPTransferRequestSchema,
+  PreSATPTransferResponseSchema,
 } from "../../../main/typescript/generated/proto/cacti/satp/v13/service/stage_0_pb";
 import { TokenType } from "../../../main/typescript/generated/proto/cacti/satp/v13/common/message_pb";
 import {
@@ -79,7 +102,15 @@ import { KnexLocalLogRepository as LocalLogRepository } from "../../../main/type
 import { KnexRemoteLogRepository as RemoteLogRepository } from "../../../main/typescript/database/repository/knex-remote-log-repository";
 import { KnexAuditEntryRepository as AuditLogRepository } from "../../../main/typescript/database/repository/knex-audit-repository";
 import { GatewayPersistence } from "../../../main/typescript/database/gateway-persistence";
-import { create, isMessage } from "@bufbuild/protobuf";
+import {
+  clone,
+  create,
+  fromBinary,
+  isMessage,
+  toBinary,
+  type DescMessage,
+  type MessageShape,
+} from "@bufbuild/protobuf";
 
 let knexInstanceClient: Knex; // test as a client
 let knexInstanceRemote: Knex;
@@ -375,6 +406,12 @@ describe("SATP Services Testing", () => {
     expect(newSessionRequestMessage.contextId).toBe(
       mockSession.getClientSessionData()?.transferContextId,
     );
+
+    expectStoredForResend(
+      NewSessionRequestSchema,
+      MessageType.NEW_SESSION_REQUEST,
+      newSessionRequestMessage,
+    );
   });
   it("Service0Server checkNewSessionRequest", async () => {
     expect(satpServerService0).toBeDefined();
@@ -406,6 +443,29 @@ describe("SATP Services Testing", () => {
       mockSession.getServerSessionData()?.transferContextId,
     );
     expect(newSessionResponseMessage.status).toBe(STATUS.STATUS_ACCEPTED);
+
+    expectReplay(
+      NewSessionRequestSchema,
+      MessageType.NEW_SESSION_REQUEST,
+      NewSessionResponseSchema,
+      MessageType.NEW_SESSION_RESPONSE,
+      newSessionResponseMessage,
+    );
+    await expectRunsAgainAfterCrash(
+      NewSessionRequestSchema,
+      MessageType.NEW_SESSION_REQUEST,
+      NewSessionResponseSchema,
+      MessageType.NEW_SESSION_RESPONSE,
+      newSessionResponseMessage,
+      async (request, session) => {
+        await satpServerService0.checkNewSessionRequest(
+          request,
+          session,
+          Buffer.from(keyPairs.publicKey).toString("hex"),
+        );
+        return satpServerService0.newSessionResponse(request, session);
+      },
+    );
   });
   it("Service0Client checkNewSessionResponse", async () => {
     expect(satpClientService0).toBeDefined();
@@ -418,6 +478,13 @@ describe("SATP Services Testing", () => {
       mockSession,
       sessionIDs,
     );
+
+    // The server ECHOES the client's session id, so the "session id changed"
+    // branch in checkNewSessionResponse never runs. The CLIENT role must
+    // therefore be assigned unconditionally — a session left UNSPECIFIED
+    // breaks SATPSession.recreateSession ("Invalid gateway type!") during
+    // post-crash reconstruction and every role-guarded recovery activity.
+    expect(mockSession.getClientSessionData().role).toBe(SessionRole.CLIENT);
   });
   it("Service0Client preSATPTransferRequest", async () => {
     expect(satpClientService0).toBeDefined();
@@ -447,6 +514,12 @@ describe("SATP Services Testing", () => {
     expect(preSATPTransferRequestMessage.senderAsset).toBeDefined();
     expect(preSATPTransferRequestMessage.receiverAsset).toBeDefined();
     expect(preSATPTransferRequestMessage.wrapAssertionClaim).toBeDefined();
+
+    expectStoredForResend(
+      PreSATPTransferRequestSchema,
+      MessageType.PRE_SATP_TRANSFER_REQUEST,
+      preSATPTransferRequestMessage,
+    );
   });
   it("Service0Server checkPreSATPTransferRequest", async () => {
     expect(satpServerService0).toBeDefined();
@@ -505,6 +578,36 @@ describe("SATP Services Testing", () => {
     expect(
       preSATPTransferResponseMessage.recipientGatewayNetworkId,
     ).toBeDefined();
+    // recipientGatewayNetworkId must be the RECEIVER asset's network id —
+    // stage 0 used to pollute it with the approve/spender contract address
+    // (MOCK_APPROVE_ADDRESS), which the client copies from this response and
+    // which then breaks counterparty channel resolution and server-side
+    // rollback network lookup on BOTH gateways.
+    expect(preSATPTransferResponseMessage.recipientGatewayNetworkId).toBe(
+      "FABRIC",
+    );
+    expect(mockSession.getServerSessionData().recipientGatewayNetworkId).toBe(
+      "FABRIC",
+    );
+
+    expectReplay(
+      PreSATPTransferRequestSchema,
+      MessageType.PRE_SATP_TRANSFER_REQUEST,
+      PreSATPTransferResponseSchema,
+      MessageType.PRE_SATP_TRANSFER_RESPONSE,
+      preSATPTransferResponseMessage,
+    );
+    await expectRunsAgainAfterCrash(
+      PreSATPTransferRequestSchema,
+      MessageType.PRE_SATP_TRANSFER_REQUEST,
+      PreSATPTransferResponseSchema,
+      MessageType.PRE_SATP_TRANSFER_RESPONSE,
+      preSATPTransferResponseMessage,
+      async (request, session) => {
+        await satpServerService0.checkPreSATPTransferRequest(request, session);
+        return satpServerService0.preSATPTransferResponse(request, session);
+      },
+    );
   });
   it("Service1Client checkPreSATPTransferResponse", async () => {
     expect(satpClientService1).toBeDefined();
@@ -602,9 +705,19 @@ describe("SATP Services Testing", () => {
     expect(
       transferProposalRequestMessage.transferInitClaims?.senderGatewayOwnerId,
     ).toBe("MOCK_SENDER_GATEWAY_OWNER_ID");
+    // senderGatewayNetworkId must be the network id the bridge endpoints are
+    // registered under — stage 0 used to pollute it with the approve/spender
+    // contract address (MOCK_APPROVE_ADDRESS), which later made
+    // resolveNetworkId() fail for every real flow.
     expect(
       transferProposalRequestMessage.transferInitClaims?.senderGatewayNetworkId,
-    ).toBe("MOCK_APPROVE_ADDRESS");
+    ).toBe("BESU");
+
+    expectStoredForResend(
+      TransferProposalRequestSchema,
+      MessageType.INIT_PROPOSAL,
+      transferProposalRequestMessage,
+    );
   });
   it("Service1Server checkTransferProposalRequest", async () => {
     expect(satpServerService1).toBeDefined();
@@ -641,6 +754,30 @@ describe("SATP Services Testing", () => {
     expect(
       transferProposalResponseMessage.hashTransferInitClaims,
     ).toBeDefined();
+
+    expectReplay(
+      TransferProposalRequestSchema,
+      MessageType.INIT_PROPOSAL,
+      TransferProposalResponseSchema,
+      MessageType.INIT_RECEIPT,
+      transferProposalResponseMessage,
+    );
+    await expectRunsAgainAfterCrash(
+      TransferProposalRequestSchema,
+      MessageType.INIT_PROPOSAL,
+      TransferProposalResponseSchema,
+      MessageType.INIT_RECEIPT,
+      transferProposalResponseMessage,
+      async (request, session) => {
+        await satpServerService1.checkTransferProposalRequestMessage(
+          request,
+          session,
+          connectedDLTs,
+        );
+        return satpServerService1.transferProposalResponse(request, session);
+      },
+      ["timestamp"],
+    );
   });
   it("Service1Client checkTransferProposalResponse", async () => {
     await satpClientService1.checkTransferProposalResponse(
@@ -668,6 +805,12 @@ describe("SATP Services Testing", () => {
       SATP_CORE_VERSION,
     );
     expect(transferCommenceRequestMessage.hashTransferInitClaims).toBeDefined();
+
+    expectStoredForResend(
+      TransferCommenceRequestSchema,
+      MessageType.TRANSFER_COMMENCE_REQUEST,
+      transferCommenceRequestMessage,
+    );
   });
 
   it("Service1Server checkTransferCommenceRequest", async () => {
@@ -695,6 +838,28 @@ describe("SATP Services Testing", () => {
     );
     expect(transferCommenceResponseMessage.common?.messageType).toBe(
       MessageType.TRANSFER_COMMENCE_RESPONSE,
+    );
+
+    expectReplay(
+      TransferCommenceRequestSchema,
+      MessageType.TRANSFER_COMMENCE_REQUEST,
+      TransferCommenceResponseSchema,
+      MessageType.TRANSFER_COMMENCE_RESPONSE,
+      transferCommenceResponseMessage,
+    );
+    await expectRunsAgainAfterCrash(
+      TransferCommenceRequestSchema,
+      MessageType.TRANSFER_COMMENCE_REQUEST,
+      TransferCommenceResponseSchema,
+      MessageType.TRANSFER_COMMENCE_RESPONSE,
+      transferCommenceResponseMessage,
+      async (request, session) => {
+        await satpServerService1.checkTransferCommenceRequestMessage(
+          request,
+          session,
+        );
+        return satpServerService1.transferCommenceResponse(request, session);
+      },
     );
   });
   it("Service2Client checkTransferCommenceResponse", async () => {
@@ -756,6 +921,12 @@ describe("SATP Services Testing", () => {
     expect(lockAssertionRequestMessage.lockAssertionClaimFormat).toBeDefined();
     expect(lockAssertionRequestMessage.lockAssertionExpiration).toBe(
       expectedExpiration,
+    );
+
+    expectStoredForResend(
+      LockAssertionRequestSchema,
+      MessageType.LOCK_ASSERT,
+      lockAssertionRequestMessage,
     );
   });
   it("Service2Server rejects expired lock assertions", async () => {
@@ -825,6 +996,25 @@ describe("SATP Services Testing", () => {
     expect(lockAssertionReceiptMessage.common?.messageType).toBe(
       MessageType.ASSERTION_RECEIPT,
     );
+
+    expectReplay(
+      LockAssertionRequestSchema,
+      MessageType.LOCK_ASSERT,
+      LockAssertionResponseSchema,
+      MessageType.ASSERTION_RECEIPT,
+      lockAssertionReceiptMessage,
+    );
+    await expectRunsAgainAfterCrash(
+      LockAssertionRequestSchema,
+      MessageType.LOCK_ASSERT,
+      LockAssertionResponseSchema,
+      MessageType.ASSERTION_RECEIPT,
+      lockAssertionReceiptMessage,
+      async (request, session) => {
+        await satpServerService2.checkLockAssertionRequest(request, session);
+        return satpServerService2.lockAssertionResponse(request, session);
+      },
+    );
   });
   it("Service3Client checkLockAssertionResponse", async () => {
     expect(satpClientService3).toBeDefined();
@@ -860,6 +1050,12 @@ describe("SATP Services Testing", () => {
     );
     expect(commitPreparationRequestMessage.common?.messageType).toBe(
       MessageType.COMMIT_PREPARE,
+    );
+
+    expectStoredForResend(
+      CommitPreparationRequestSchema,
+      MessageType.COMMIT_PREPARE,
+      commitPreparationRequestMessage,
     );
   });
   it("Service3Server checkCommitPreparationRequest", async () => {
@@ -906,6 +1102,28 @@ describe("SATP Services Testing", () => {
     expect(commitReadyResponseMessage.common?.version).toBe(SATP_CORE_VERSION);
     expect(commitReadyResponseMessage.common?.messageType).toBe(
       MessageType.COMMIT_READY,
+    );
+
+    expectReplay(
+      CommitPreparationRequestSchema,
+      MessageType.COMMIT_PREPARE,
+      CommitPreparationResponseSchema,
+      MessageType.COMMIT_READY,
+      commitReadyResponseMessage,
+    );
+    await expectRunsAgainAfterCrash(
+      CommitPreparationRequestSchema,
+      MessageType.COMMIT_PREPARE,
+      CommitPreparationResponseSchema,
+      MessageType.COMMIT_READY,
+      commitReadyResponseMessage,
+      async (request, session) => {
+        await satpServerService3.checkCommitPreparationRequest(
+          request,
+          session,
+        );
+        return satpServerService3.commitReadyResponse(request, session);
+      },
     );
   });
   it("Service3Client checkCommitPreparationResponse", async () => {
@@ -964,6 +1182,12 @@ describe("SATP Services Testing", () => {
       MessageType.COMMIT_FINAL,
     );
     expect(commitFinalAssertionRequestMessage.burnAssertionClaim).toBeDefined();
+
+    expectStoredForResend(
+      CommitFinalAssertionRequestSchema,
+      MessageType.COMMIT_FINAL,
+      commitFinalAssertionRequestMessage,
+    );
   });
   it("Service3Server checkCommitFinalAssertionRequest", async () => {
     expect(satpServerService3).toBeDefined();
@@ -1017,6 +1241,31 @@ describe("SATP Services Testing", () => {
       commitFinalAcknowledgementReceiptResponseMessage.common
         ?.transferContextId,
     ).toBe(commitFinalAssertionRequestMessage.common?.transferContextId);
+
+    expectReplay(
+      CommitFinalAssertionRequestSchema,
+      MessageType.COMMIT_FINAL,
+      CommitFinalAssertionResponseSchema,
+      MessageType.ACK_COMMIT_FINAL,
+      commitFinalAcknowledgementReceiptResponseMessage,
+    );
+    await expectRunsAgainAfterCrash(
+      CommitFinalAssertionRequestSchema,
+      MessageType.COMMIT_FINAL,
+      CommitFinalAssertionResponseSchema,
+      MessageType.ACK_COMMIT_FINAL,
+      commitFinalAcknowledgementReceiptResponseMessage,
+      async (request, session) => {
+        await satpServerService3.checkCommitFinalAssertionRequest(
+          request,
+          session,
+        );
+        return satpServerService3.commitFinalAcknowledgementReceiptResponse(
+          request,
+          session,
+        );
+      },
+    );
   });
   it("Service3Client checkCommitFinalAssertionResponse", async () => {
     expect(satpClientService3).toBeDefined();
@@ -1070,6 +1319,12 @@ describe("SATP Services Testing", () => {
         MessageType.TRANSFER_COMMENCE_REQUEST,
       ),
     );
+
+    expectStoredForResend(
+      TransferCompleteRequestSchema,
+      MessageType.COMMIT_TRANSFER_COMPLETE,
+      transferCompleteRequestMessage,
+    );
   });
   it("Service3Server checkTransferCompleteRequest", async () => {
     expect(satpServerService3).toBeDefined();
@@ -1107,6 +1362,25 @@ describe("SATP Services Testing", () => {
     expect(transferCompleteResponseMessage.common?.messageType).toBe(
       MessageType.COMMIT_TRANSFER_COMPLETE_RESPONSE,
     );
+
+    expectReplay(
+      TransferCompleteRequestSchema,
+      MessageType.COMMIT_TRANSFER_COMPLETE,
+      TransferCompleteResponseSchema,
+      MessageType.COMMIT_TRANSFER_COMPLETE_RESPONSE,
+      transferCompleteResponseMessage,
+    );
+    await expectRunsAgainAfterCrash(
+      TransferCompleteRequestSchema,
+      MessageType.COMMIT_TRANSFER_COMPLETE,
+      TransferCompleteResponseSchema,
+      MessageType.COMMIT_TRANSFER_COMPLETE_RESPONSE,
+      transferCompleteResponseMessage,
+      async (request, session) => {
+        await satpServerService3.checkTransferCompleteRequest(request, session);
+        return satpServerService3.transferCompleteResponse(request, session);
+      },
+    );
   });
   it("Service3Client checkTransferCompleteResponse", async () => {
     expect(satpClientService3).toBeDefined();
@@ -1121,8 +1395,166 @@ describe("SATP Services Testing", () => {
     expect(mockSession.getClientSessionData().state).toBe(
       SessionState.COMPLETED,
     );
+
+    // COMPLETED must be persisted as the session's terminal snapshot, or a
+    // restarted gateway reads a pre-COMPLETED snapshot and treats the
+    // finished transfer as crashed.
+    const doneRow = await localRepository.readById(
+      getSatpLogKey(
+        mockSession.getSessionId(),
+        TERMINAL_STATE_LOG_TYPE,
+        "done",
+      ),
+    );
+    expect(doneRow).toBeDefined();
+    expect(doneRow!.operation).toBe("done");
+    expect(doneRow!.sessionId).toBe(mockSession.getSessionId());
+    const persistedSnapshot = fromJson(
+      SessionDataSchema,
+      JSON.parse(doneRow!.data!),
+      { ignoreUnknownFields: true },
+    );
+    expect(persistedSnapshot.state).toBe(SessionState.COMPLETED);
+  });
+
+  it("persists two log entries of one session in the same millisecond", async () => {
+    const now = jest.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    try {
+      for (const operation of ["same-ms-first", "same-ms-second"]) {
+        await dbLogger.persistLogEntry({
+          sessionId: "same-ms-session",
+          type: "same-ms",
+          operation,
+          data: "{}",
+          sequenceNumber: 1,
+        });
+      }
+    } finally {
+      now.mockRestore();
+    }
   });
 });
+
+/** The `done` row of the step that just ran, as a restarted gateway reads it. */
+function rebuiltFromLastDoneRow(): SessionData {
+  const done = persistLogEntrySpy.mock.calls
+    .map(([row]) => row as { operation: string; data: string })
+    .filter((row) => row.operation === "done")
+    .at(-1);
+  return parseSessionSnapshot(done!.data);
+}
+
+/** What a client rebuilt from its log would send for each request. */
+const resent = new Map<MessageType, Uint8Array>();
+
+/**
+ * A gateway rebuilt after the step that just ran holds the message the step
+ * built, and would put the same bytes on the wire.
+ */
+function expectStoredForResend<Desc extends DescMessage>(
+  schema: Desc,
+  messageType: MessageType,
+  built: MessageShape<Desc>,
+): void {
+  const stored = getMessageInSessionData(rebuiltFromLastDoneRow(), messageType);
+  expect(isMessage(stored, schema)).toBe(true);
+  const bytes = toBinary(schema, stored as MessageShape<Desc>);
+  expect(bytes).toEqual(toBinary(schema, built));
+  resent.set(messageType, bytes);
+}
+
+/**
+ * The request the server just answered, sent again by a client rebuilt from
+ * its log: it gets the same response from this session, and from one
+ * rebuilt after a restart of the server.
+ */
+function expectReplay<Req extends DescMessage, Res extends DescMessage>(
+  requestSchema: Req,
+  requestType: MessageType,
+  responseSchema: Res,
+  responseType: MessageType,
+  response: MessageShape<Res>,
+): void {
+  const delivered = fromBinary(requestSchema, resent.get(requestType)!);
+  const replay = (session: SATPSession) =>
+    replayAnsweredRequest(
+      session,
+      delivered,
+      requestType,
+      responseType,
+      responseSchema,
+      false,
+    );
+
+  expect(replay(mockSession)).toBe(response);
+
+  const restarted = SATPSession.recreateSession(
+    rebuiltFromLastDoneRow(),
+    monitorService,
+  );
+  expect(toBinary(responseSchema, replay(restarted)!)).toEqual(
+    toBinary(responseSchema, response),
+  );
+}
+
+/**
+ * The server stopped inside the step that just ran, after the step's `init`
+ * row and before its response left. The gateway rebuilt from that row holds
+ * the request and no response, so the client's resend is let through and the
+ * step runs again on the rebuilt session, on the same log. The client never
+ * saw the first response, so only `mayChange` (what the step reads from the
+ * clock) may differ from it; afterwards the session answers a further resend.
+ */
+async function expectRunsAgainAfterCrash<
+  Req extends DescMessage,
+  Res extends DescMessage,
+>(
+  requestSchema: Req,
+  requestType: MessageType,
+  responseSchema: Res,
+  responseType: MessageType,
+  response: MessageShape<Res>,
+  runStep: (
+    request: MessageShape<Req>,
+    session: SATPSession,
+  ) => Promise<unknown>,
+  mayChange: readonly string[] = [],
+): Promise<void> {
+  const init = persistLogEntrySpy.mock.calls
+    .map(([row]) => row as { operation: string; data: string })
+    .find((row) => row.operation === "init");
+  const crashed = SATPSession.recreateSession(
+    parseSessionSnapshot(init!.data),
+    monitorService,
+  );
+  const delivery = () => fromBinary(requestSchema, resent.get(requestType)!);
+  const replay = () =>
+    replayAnsweredRequest(
+      crashed,
+      delivery(),
+      requestType,
+      responseType,
+      responseSchema,
+      false,
+    );
+
+  expect(replay()).toBeUndefined();
+
+  const again = await runStep(delivery(), crashed);
+  expect(isMessage(again, responseSchema)).toBe(true);
+  const defaults = create(responseSchema) as Record<string, unknown>;
+  const comparable = (message: MessageShape<Res>) => {
+    const copy = clone(responseSchema, message) as Record<string, unknown>;
+    for (const field of mayChange) {
+      copy[field] = defaults[field];
+    }
+    return toBinary(responseSchema, copy as MessageShape<Res>);
+  };
+  expect(comparable(again as MessageShape<Res>)).toEqual(comparable(response));
+  expect(toBinary(responseSchema, replay()!)).toEqual(
+    toBinary(responseSchema, again as MessageShape<Res>),
+  );
+}
 
 function initializeServiceOptions(
   serviceClasses: (new (options: ISATPServiceOptions) => SATPService)[],

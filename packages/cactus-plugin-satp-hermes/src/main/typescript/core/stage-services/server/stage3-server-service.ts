@@ -31,6 +31,7 @@ import {
   saveTimestamp,
   SessionType,
   TimestampType,
+  saveMessageInSessionData,
 } from "../../session-utils";
 import { stringify as safeStableStringify } from "safe-stable-stringify";
 import { getStepByTag } from "../../satp-protocol-map";
@@ -42,7 +43,11 @@ import {
   ISATPServiceOptions,
 } from "../satp-service";
 import { SATPSession } from "../../../core/satp-session";
-import { State } from "../../../generated/proto/cacti/satp/v13/session/session_pb";
+import {
+  State,
+  Type,
+} from "../../../generated/proto/cacti/satp/v13/session/session_pb";
+import { receiptOfEarlierRun } from "../../crash-management/ledger-actions";
 import {
   verifyCommitFinalAssertionRequestMessage,
   verifyCommitPreparationRequestMessage,
@@ -83,6 +88,7 @@ export class Stage3ServerService extends SATPService {
       bridgeManager: ops.bridgeManager,
       dbLogger: ops.dbLogger,
       monitorService: ops.monitorService,
+      sessions: ops.sessions,
     };
     super(commonOptions);
     if (ops.bridgeManager == undefined) {
@@ -178,6 +184,10 @@ export class Stage3ServerService extends SATPService {
             MessageType.COMMIT_READY,
             TimestampType.PROCESSED,
           );
+
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(sessionData, commitReadyMessage);
 
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,
@@ -336,6 +346,13 @@ export class Stage3ServerService extends SATPService {
             sessionData,
             MessageType.ACK_COMMIT_FINAL,
             TimestampType.PROCESSED,
+          );
+
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(
+            sessionData,
+            commitFinalAcknowledgementReceiptResponseMessage,
           );
 
           await this.dbLogger.persistLogEntry({
@@ -512,7 +529,6 @@ export class Stage3ServerService extends SATPService {
         );
 
         const sessionData = session.getServerSessionData();
-        sessionData.state = State.COMPLETED;
         saveHash(
           sessionData,
           MessageType.COMMIT_TRANSFER_COMPLETE,
@@ -615,6 +631,17 @@ export class Stage3ServerService extends SATPService {
             TimestampType.PROCESSED,
           );
 
+          // Not before the `init` row: a gateway rebuilt from that row finds
+          // the session ONGOING, and runs this step again on the resend.
+          sessionData.state = State.COMPLETED;
+
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(
+            sessionData,
+            transferCompleteResponseMessage,
+          );
+
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,
             type: messageType,
@@ -688,6 +715,25 @@ export class Stage3ServerService extends SATPService {
         session.verify(fnTag, SessionType.SERVER);
 
         const sessionData = session.getServerSessionData();
+        const { token, networkId } = buildAndCheckAsset(
+          fnTag,
+          stepTag,
+          this.Log,
+          sessionData,
+          SessionSide.SERVER,
+        );
+        const bridge = this.bridgeManager.getSATPExecutionLayer(
+          networkId,
+          this.claimFormat,
+        );
+        const earlier = await this.checkEarlierRun(
+          sessionData,
+          Type.SERVER,
+          "mint",
+          bridge,
+          token,
+        );
+
         await this.dbLogger.persistLogEntry({
           sessionId: sessionData.id,
           type: "mint-asset",
@@ -706,22 +752,11 @@ export class Stage3ServerService extends SATPService {
           });
           this.Log.info(`${fnTag}, Minting Asset...`);
 
-          const tokenBuildData = buildAndCheckAsset(
-            fnTag,
-            stepTag,
-            this.Log,
-            sessionData,
-            SessionSide.SERVER,
-          );
-
-          const bridge = this.bridgeManager.getSATPExecutionLayer(
-            tokenBuildData.networkId,
-            this.claimFormat,
-          );
-
           sessionData.mintAssertionClaim = create(MintAssertionClaimSchema, {});
 
-          const res = await bridge.mintAsset(tokenBuildData.token);
+          const res = earlier.tookEffect
+            ? await receiptOfEarlierRun(bridge, token, "mint", earlier.evidence)
+            : await bridge.mintAsset(token);
 
           sessionData.mintAssertionClaim.receipt = res.receipt;
 
@@ -787,6 +822,25 @@ export class Stage3ServerService extends SATPService {
 
         session.verify(fnTag, SessionType.SERVER);
         const sessionData = session.getServerSessionData();
+        const { token, networkId } = buildAndCheckAsset(
+          fnTag,
+          stepTag,
+          this.Log,
+          sessionData,
+          SessionSide.SERVER,
+        );
+        const bridge = this.bridgeManager.getSATPExecutionLayer(
+          networkId,
+          this.claimFormat,
+        );
+        const earlier = await this.checkEarlierRun(
+          sessionData,
+          Type.SERVER,
+          "assign",
+          bridge,
+          token,
+        );
+
         await this.dbLogger.persistLogEntry({
           sessionId: sessionData.id,
           type: "assign-asset",
@@ -805,25 +859,19 @@ export class Stage3ServerService extends SATPService {
             sequenceNumber: Number(sessionData.lastSequenceNumber),
           });
 
-          const tokenBuildData = buildAndCheckAsset(
-            fnTag,
-            stepTag,
-            this.Log,
-            sessionData,
-            SessionSide.SERVER,
-          );
-
-          const bridge = this.bridgeManager.getSATPExecutionLayer(
-            tokenBuildData.networkId,
-            this.claimFormat,
-          );
-
           sessionData.assignmentAssertionClaim = create(
             AssignmentAssertionClaimSchema,
             {},
           );
 
-          const res = await bridge.assignAsset(tokenBuildData.token);
+          const res = earlier.tookEffect
+            ? await receiptOfEarlierRun(
+                bridge,
+                token,
+                "assign",
+                earlier.evidence,
+              )
+            : await bridge.assignAsset(token);
 
           sessionData.assignmentAssertionClaim.receipt = res.receipt;
 

@@ -600,4 +600,19 @@ export abstract class BridgeLeafFungible {
    * @see {@link runTransaction} for transaction execution
    */
   public abstract getReceipt(transactionId: string): Promise<string>;
+
+  /**
+   * Lists the ids of the assets currently wrapped by the bridge wrapper
+   * contract on this ledger.
+   */
+  public abstract getAssets(): Promise<string[]>;
+
+  /**
+   * Reads a wrapped asset from the bridge wrapper contract. For a fungible
+   * asset, `amount` is what the bridge currently holds under that id.
+   *
+   * @param assetId - Id the asset was wrapped under
+   * @throws When the asset is not wrapped
+   */
+  public abstract getAsset(assetId: string): Promise<Asset>;
 }

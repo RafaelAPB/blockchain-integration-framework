@@ -105,12 +105,27 @@ export interface ILocalLogRepository extends IRepository<LocalLog, string> {
   readById(id: string): Promise<LocalLog>;
   /** Read all logs excluding proof-type entries */
   readLogsNotProofs(): Promise<LocalLog[]>;
-  /** Read logs created after specified timestamp */
-  readLogsMoreRecentThanTimestamp(timestamp: string): Promise<LocalLog[]>;
+  /**
+   * Read logs created after the given cutoff, excluding proofs. The cutoff
+   * is epoch milliseconds (number) or a numeric-ms/ISO string; row
+   * timestamps in BOTH encodings (numeric-ms strings — the production
+   * convention — and legacy ISO strings) are normalized before comparing,
+   * so heartbeat staleness math holds regardless of which writer produced
+   * the row.
+   */
+  readLogsMoreRecentThanTimestamp(
+    timestamp: number | string,
+  ): Promise<LocalLog[]>;
   /** Read most recent log entry for a specific session */
   readLastestLog(sessionID: string): Promise<LocalLog>;
   /** Create new local log entry */
   create(log: LocalLog): Promise<LocalLog>;
+  /**
+   * Insert a log entry, or overwrite the existing row if an entry with the
+   * same key already exists. Idempotent under Temporal activity retries and
+   * RECOVER-UPDATE replays (the logs table PRIMARY KEY is `key`).
+   */
+  upsert(log: LocalLog): Promise<void>;
   /** Delete all logs associated with a session ID */
   deleteBySessionId(log: string): any;
   /** Fetch logs from a specific sequence number onwards */

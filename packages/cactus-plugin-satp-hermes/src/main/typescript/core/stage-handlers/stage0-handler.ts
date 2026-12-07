@@ -103,7 +103,11 @@ import { SatpStageKey } from "../../generated/gateway-client/typescript-axios";
 import { stringify as safeStableStringify } from "safe-stable-stringify";
 
 import { ConnectRouter } from "@connectrpc/connect";
-import { SatpStage0Service } from "../../generated/proto/cacti/satp/v13/service/stage_0_pb";
+import {
+  NewSessionResponseSchema,
+  PreSATPTransferResponseSchema,
+  SatpStage0Service,
+} from "../../generated/proto/cacti/satp/v13/service/stage_0_pb";
 import {
   NewSessionRequest,
   NewSessionResponse,
@@ -132,6 +136,7 @@ import {
   buildAdapterPayload,
   applyCrossStageProtocolMessage,
   abortOnReceivedProtocolTermination,
+  StepsInFlight,
 } from "./handler-utils";
 
 /**
@@ -267,6 +272,9 @@ export class Stage0SATPHandler implements SATPHandler {
    * @private
    */
   private sessions: Map<string, SATPSession>;
+
+  /** The requests this handler is processing now. */
+  private readonly stepsInFlight = new StepsInFlight();
 
   /**
    * Server-side service implementation for Stage 0 operations.
@@ -509,10 +517,26 @@ export class Stage0SATPHandler implements SATPHandler {
         const that = this;
         router.service(SatpStage0Service, {
           async newSession(req): Promise<NewSessionResponse> {
-            return await that.NewSessionImplementation(req);
+            return that.stepsInFlight.serve(
+              req.sessionId,
+              that.sessions.get(req.sessionId),
+              req,
+              MessageType.NEW_SESSION_REQUEST,
+              MessageType.NEW_SESSION_RESPONSE,
+              NewSessionResponseSchema,
+              () => that.NewSessionImplementation(req),
+            );
           },
           async preSATPTransfer(req): Promise<PreSATPTransferResponse> {
-            return await that.PreSATPTransferImplementation(req);
+            return that.stepsInFlight.serve(
+              req.sessionId,
+              that.sessions.get(req.sessionId),
+              req,
+              MessageType.PRE_SATP_TRANSFER_REQUEST,
+              MessageType.PRE_SATP_TRANSFER_RESPONSE,
+              PreSATPTransferResponseSchema,
+              () => that.PreSATPTransferImplementation(req),
+            );
           },
         });
       } catch (err) {

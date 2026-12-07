@@ -109,6 +109,7 @@ import {
   type SATPGatewayConfig,
 } from "./plugin-satp-hermes-gateway";
 import { provisionLocalSigningPrivateKey } from "./core/cryptography/signing-keys";
+import type { GrpcAddress } from "./core/types";
 
 // Process-level error handlers for container/CLI deployment
 // These ensure that unhandled errors are properly logged before exit
@@ -143,6 +144,7 @@ import { validateSatpMergePolicies } from "./services/validation/config-validati
 import { validateSatpKeyPairJSON } from "./services/validation/config-validating-functions/validate-key-pair-json";
 import { validateCCConfig } from "./services/validation/config-validating-functions/validate-cc-config";
 import { validateSatpEnableCrashRecovery } from "./services/validation/config-validating-functions/validate-satp-enable-crash-recovery";
+import { validateSatpCrashRecoveryTiming } from "./services/validation/config-validating-functions/validate-satp-crash-recovery-timing";
 import { validateKnexRepositoryConfig } from "./services/validation/config-validating-functions/validate-knex-repository-config";
 import { PluginRegistry } from "@hyperledger-cacti/cactus-core";
 import { validateInstanceId } from "./services/validation/config-validating-functions/validate-instance-id";
@@ -405,6 +407,29 @@ export async function launchGateway(
     () =>
       validateSatpEnableCrashRecovery({
         configValue: config.enableCrashRecovery,
+        temporalAddress:
+          (config.temporalAddress as GrpcAddress | undefined) ??
+          process.env["TEMPORAL_ADDRESS"],
+      }),
+  );
+
+  const crashRecoveryTimeoutMs = await runValidation(
+    "SATP Crash Recovery Timeout",
+    logger,
+    () =>
+      validateSatpCrashRecoveryTiming({
+        configValue: config.crashRecoveryTimeoutMs,
+        field: "crashRecoveryTimeoutMs",
+      }),
+  );
+
+  const crashRecoveryMaxRetries = await runValidation(
+    "SATP Crash Recovery Max Retries",
+    logger,
+    () =>
+      validateSatpCrashRecoveryTiming({
+        configValue: config.crashRecoveryMaxRetries,
+        field: "crashRecoveryMaxRetries",
       }),
   );
 
@@ -467,6 +492,12 @@ export async function launchGateway(
     mergePolicies,
     ccConfig,
     enableCrashRecovery,
+    // Validated above together with enableCrashRecovery. Without passing
+    // them on, an address given only in the config file was ignored.
+    temporalAddress: config.temporalAddress as GrpcAddress | undefined,
+    temporalNamespace: config.temporalNamespace as string | undefined,
+    crashRecoveryTimeoutMs,
+    crashRecoveryMaxRetries,
     devMode,
     tls: tls as IGatewayTlsConfig | undefined,
     localRepository,

@@ -16,3 +16,4 @@
 [package-doc-configuration-md]: configuration.md
 [package-doc-programmatic-test]: https://github.com/hyperledger-cacti/cacti/blob/main/packages/cactus-plugin-satp-hermes/src/test/typescript/integration/gateway/dev-mode-tls.test.ts
 [package-doc-openapi-json]: https://github.com/hyperledger-cacti/cacti/blob/main/packages/cactus-plugin-satp-hermes/src/main/json/oapi-api1-bundled.json
+[package-doc-crash-recovery-md]: crash-recovery.md

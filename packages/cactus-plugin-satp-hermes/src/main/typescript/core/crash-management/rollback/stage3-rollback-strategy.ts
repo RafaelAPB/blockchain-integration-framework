@@ -1,279 +1,108 @@
-import type { SATPLogger as Logger } from "../../satp-logger";
-import type { SATPSession } from "../../satp-session";
-import type { RollbackStrategy } from "./rollback-strategy-factory";
 import {
-  RollbackLogEntrySchema,
-  type RollbackState,
-  RollbackStateSchema,
-} from "../../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
-import { create } from "@bufbuild/protobuf";
-import {
-  Type,
   SATPStage,
-  type SessionData,
+  Type,
 } from "../../../generated/proto/cacti/satp/v13/session/session_pb";
-import { ClaimFormat } from "../../../generated/proto/cacti/satp/v13/common/message_pb";
-import { LedgerType } from "@hyperledger-cacti/cactus-core-api";
-import { FungibleAsset } from "../../../cross-chain-mechanisms/bridge/ontology/assets/asset";
-import { protoToAsset } from "../../stage-services/service-utils";
-import { BridgeManagerClientInterface } from "../../../cross-chain-mechanisms/bridge/interfaces/bridge-manager-client-interface";
-import { context, SpanStatusCode } from "@opentelemetry/api";
-import { MonitorService } from "../../../services/monitoring/monitor";
+import {
+  BaseRollbackStrategy,
+  holdOnUnknown,
+  RollbackAction,
+  type AssetAction,
+  type ILedgerActionLog,
+  type IRollbackFacts,
+  type RollbackDecision,
+} from "./base-rollback-strategy";
+import { LedgerActionStatus } from "../ledger-actions";
 
-export class Stage3RollbackStrategy implements RollbackStrategy {
-  private log: Logger;
-  private bridgeManager: BridgeManagerClientInterface;
-  private readonly monitorService: MonitorService;
+/**
+ * Stage 3 (commitment) did not complete, or the transfer finished.
+ *
+ * | Role   | Log, settled against the ledger     | Decision                |
+ * |--------|-------------------------------------|-------------------------|
+ * | client | burn done                           | past point of no return |
+ * | client | burn done and the peer rolled back  | hold: re-issue needed   |
+ * | client | lock done, burn not done            | unlock                  |
+ * | server | commit-final seen or assign done    | past point of no return |
+ * | server | mint done, assign not done          | burn the minted asset   |
+ * | either | an action that could not be settled | hold                    |
+ * | either | nothing done                        | no ledger action        |
+ *
+ * A gateway that compensates also undoes its wrap afterwards.
+ */
+export class Stage3RollbackStrategy extends BaseRollbackStrategy {
+  protected readonly stage = SATPStage.SATP_STAGE_3;
 
-  constructor(
-    bridgesManager: BridgeManagerClientInterface,
-    log: Logger,
-    monitorService: MonitorService,
-  ) {
-    this.log = log;
-    this.bridgeManager = bridgesManager;
-    this.monitorService = monitorService;
+  protected performable(role: Type): readonly AssetAction[] {
+    return role === Type.CLIENT ? ["lock", "burn"] : ["mint", "assign"];
   }
 
-  public async execute(
-    session: SATPSession,
+  public decide(
     role: Type,
-  ): Promise<RollbackState> {
-    const fnTag = "Stage3RollbackStrategy#execute";
-    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    return context.with(ctx, async () => {
-      try {
-        this.log.info(`${fnTag} Executing rollback for Stage 3`);
-
-        if (!session) {
-          throw new Error(
-            `${fnTag}, session data is not correctly initialized`,
-          );
-        }
-
-        const rollbackState = create(RollbackStateSchema, {
-          sessionId: session.getSessionId(),
-          currentStage: SATPStage[4],
-          rollbackLogEntries: [],
-          status: "IN_PROGRESS",
-          details: "",
-        });
-
-        // client-rollback
-        if (session.hasClientSessionData() && role === Type.CLIENT) {
-          const clientSessionData = session.getClientSessionData();
-          await this.handleClientSideRollback(clientSessionData, rollbackState);
-        }
-
-        // server-rollback
-        if (session.hasServerSessionData() && role === Type.SERVER) {
-          const serverSessionData = session.getServerSessionData();
-          await this.handleServerSideRollback(serverSessionData, rollbackState);
-        }
-
-        rollbackState.status = rollbackState.rollbackLogEntries.some(
-          (entry) => entry.status === "FAILED",
-        )
-          ? "FAILED"
-          : "COMPLETED";
-
-        this.log.info(
-          `${fnTag} Rollback of ${SATPStage[4]} completed with status: ${rollbackState.status}`,
-        );
-        return rollbackState;
-      } catch (err) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
-        span.recordException(err);
-        throw err;
-      } finally {
-        span.end();
-      }
-    });
+    log: ILedgerActionLog,
+    facts: IRollbackFacts,
+  ): RollbackDecision {
+    return role === Type.CLIENT
+      ? this.decideForSource(log, facts)
+      : this.decideForDestination(log, facts);
   }
 
-  private async handleClientSideRollback(
-    clientSessionData: SessionData,
-    rollbackState: RollbackState,
-  ): Promise<void> {
-    const fnTag = "Stage3RollbackStrategy#handleClientSideRollback";
-    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    context.with(ctx, async () => {
-      try {
-        try {
-          const networkId = {
-            id: clientSessionData.senderGatewayNetworkId,
-            ledgerType: clientSessionData.senderGatewayNetworkId as LedgerType,
+  private decideForSource(
+    log: ILedgerActionLog,
+    facts: IRollbackFacts,
+  ): RollbackDecision {
+    if (log.burn === LedgerActionStatus.DONE) {
+      // The destination burned what it minted while the source asset was
+      // already burned: the asset now exists on neither ledger. Re-issuing
+      // it mints value, so it is left to an operator.
+      return facts.peerRolledBack
+        ? {
+            kind: "hold",
+            reason:
+              "the source asset was burned and the counterparty rolled back; the source asset must be re-issued",
+          }
+        : {
+            kind: "past-point-of-no-return",
+            reason: "the source asset was burned",
           };
-          if (!networkId) {
-            throw new Error(
-              `${fnTag}: Missing recipientGatewayNetworkId for server!`,
-            );
-          }
-
-          const bridge = this.bridgeManager.getSATPExecutionLayer(
-            networkId,
-            ClaimFormat.DEFAULT,
-          );
-
-          if (!bridge) {
-            throw new Error(
-              `${fnTag}: No bridge found for network: ${networkId}`,
-            );
-          }
-
-          if (!clientSessionData.senderAsset) {
-            throw new Error(`${fnTag}: receiverAsset is undefined`);
-          }
-
-          const asset: FungibleAsset = protoToAsset(
-            clientSessionData.senderAsset,
-            networkId,
-          ) as FungibleAsset;
-
-          this.log.info(`${fnTag} Minting Asset ${asset}`);
-          await bridge.mintAsset(asset);
-
-          rollbackState.rollbackLogEntries.push(
-            create(RollbackLogEntrySchema, {
-              sessionId: clientSessionData.id,
-              stage: SATPStage[4],
-              timestamp: new Date().toISOString(),
-              action: "MINT_ASSET_SOURCE",
-              status: "SUCCESS",
-              details: "Client-side minting completed",
-            }),
-          );
-        } catch (error) {
-          this.log.error(`${fnTag} Error in client-side rollback: ${error}`);
-          rollbackState.rollbackLogEntries.push(
-            create(RollbackLogEntrySchema, {
-              sessionId: clientSessionData.id,
-              stage: SATPStage[4],
-              timestamp: new Date().toISOString(),
-              action: "MINT_ASSET_SOURCE",
-              status: "FAILED",
-              details: `Client-side rollback failed: ${error}`,
-            }),
-          );
-        }
-      } catch (err) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
-        span.recordException(err);
-        throw err;
-      } finally {
-        span.end();
-      }
-    });
+    }
+    if (log.burn === LedgerActionStatus.UNKNOWN) {
+      return holdOnUnknown("burn-asset");
+    }
+    if (log.lock === LedgerActionStatus.UNKNOWN) {
+      return holdOnUnknown("lock-asset");
+    }
+    return this.thenUnwrap(
+      log,
+      log.lock === LedgerActionStatus.DONE ? [RollbackAction.UNLOCK_ASSET] : [],
+    );
   }
 
-  private async handleServerSideRollback(
-    serverSessionData: SessionData,
-    rollbackState: RollbackState,
-  ): Promise<void> {
-    const fnTag = "Stage3RollbackStrategy#handleServerSideRollback";
-    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    context.with(ctx, async () => {
-      try {
-        try {
-          const networkId = {
-            id: serverSessionData.recipientGatewayNetworkId,
-            ledgerType:
-              serverSessionData.recipientGatewayNetworkId as LedgerType,
-          };
-          if (!networkId) {
-            throw new Error(
-              `${fnTag}: Missing recipientGatewayNetworkId for server!`,
-            );
-          }
-
-          const bridge = this.bridgeManager.getSATPExecutionLayer(
-            networkId,
-            ClaimFormat.DEFAULT,
-          );
-
-          if (!bridge) {
-            throw new Error(
-              `${fnTag}: No bridge found for network: ${networkId}`,
-            );
-          }
-
-          if (!serverSessionData.receiverAsset) {
-            throw new Error(`${fnTag}: senderAsset is undefined`);
-          }
-
-          const asset: FungibleAsset = protoToAsset(
-            serverSessionData.receiverAsset,
-            networkId,
-          ) as FungibleAsset;
-
-          this.log.info(`${fnTag} Burning Asset: ${asset}`);
-          await bridge.burnAsset(asset);
-
-          rollbackState.rollbackLogEntries.push(
-            create(RollbackLogEntrySchema, {
-              sessionId: serverSessionData.id,
-              stage: SATPStage[4],
-              timestamp: new Date().toISOString(),
-              action: "BURN_ASSET_DESTINATION",
-              status: "SUCCESS",
-              details: "Server-side burning completed",
-            }),
-          );
-        } catch (error) {
-          this.log.error(`${fnTag} Error in server-side rollback: ${error}`);
-          rollbackState.rollbackLogEntries.push(
-            create(RollbackLogEntrySchema, {
-              sessionId: serverSessionData.id,
-              stage: SATPStage[4],
-              timestamp: new Date().toISOString(),
-              action: "BURN_ASSET_DESTINATION",
-              status: "FAILED",
-              details: `Server-side rollback failed: ${error}`,
-            }),
-          );
-        }
-      } catch (err) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
-        span.recordException(err);
-        throw err;
-      } finally {
-        span.end();
-      }
-    });
-  }
-
-  async cleanup(
-    session: SATPSession,
-    state: RollbackState,
-  ): Promise<RollbackState> {
-    const fnTag = "Stage3RollbackStrategy#cleanup";
-    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    return context.with(ctx, () => {
-      try {
-        this.log.info(`${fnTag} Cleaning up after Stage 3 rollback`);
-
-        if (!session) {
-          this.log.error(`${fnTag} Session not found`);
-          return state;
-        }
-
-        try {
-          // TODO: Implement Stage 3 specific cleanup logic
-
-          // TODO: Update other state properties as needed
-
-          return state;
-        } catch (error) {
-          this.log.error(`${fnTag} Cleanup failed: ${error}`);
-          return state;
-        }
-      } catch (err) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
-        span.recordException(err);
-        throw err;
-      } finally {
-        span.end();
-      }
-    });
+  private decideForDestination(
+    log: ILedgerActionLog,
+    facts: IRollbackFacts,
+  ): RollbackDecision {
+    if (facts.commitFinalSeen) {
+      return {
+        kind: "past-point-of-no-return",
+        reason: "commit-final was received: the source asset was burned",
+      };
+    }
+    if (log.assign === LedgerActionStatus.DONE) {
+      return {
+        kind: "past-point-of-no-return",
+        reason: "the asset was assigned to the beneficiary",
+      };
+    }
+    if (log.assign === LedgerActionStatus.UNKNOWN) {
+      return holdOnUnknown("assign-asset");
+    }
+    if (log.mint === LedgerActionStatus.UNKNOWN) {
+      return holdOnUnknown("mint-asset");
+    }
+    return this.thenUnwrap(
+      log,
+      log.mint === LedgerActionStatus.DONE
+        ? [RollbackAction.BURN_MINTED_ASSET]
+        : [],
+    );
   }
 }

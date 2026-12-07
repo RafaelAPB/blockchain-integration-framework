@@ -11,7 +11,10 @@
  * @since 0.0.3-beta
  */
 
-import type { LocalLog } from "../../core/types";
+import {
+  NON_SNAPSHOT_LOG_TYPE_PREFIXES,
+  type LocalLog,
+} from "../../core/types";
 import type { ILocalLogRepository } from "./interfaces/repository";
 import knex, { type Knex } from "knex";
 import { knexLocalInstance } from "../knexfile";
@@ -23,6 +26,32 @@ const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 200;
 /** Maximum delay in milliseconds for exponential backoff */
 const MAX_DELAY_MS = 3000;
+
+/**
+ * Normalizes a log-row timestamp to epoch milliseconds.
+ *
+ * The logs table stores timestamps as STRINGS in two shapes:
+ *  - numeric-ms strings (`Date.now().toString()`) — the production writer
+ *    convention (GatewayPersistence, buildTerminalStateLogEntry, every
+ *    Temporal-path writer); and
+ *  - legacy ISO-8601 strings (`new Date().toISOString()`, documented in the
+ *    migration and used by older/foreign writers).
+ *
+ * Parsing is numeric-first: an ISO string is never a finite `Number`, so it
+ * falls through to `Date` parsing. This is the SAME convention
+ * `CrashManager#checkCrash` uses for staleness. Returns `NaN` for undefined
+ * or unparseable values — callers must treat those as "not comparable".
+ */
+export function parseLogTimestampMs(timestamp: string | undefined): number {
+  if (!timestamp) {
+    return Number.NaN;
+  }
+  const numeric = Number(timestamp);
+  if (Number.isFinite(numeric)) {
+    return numeric;
+  }
+  return new Date(timestamp).getTime();
+}
 
 /**
  * Knex.js-based implementation of local SATP gateway log repository.
@@ -138,23 +167,66 @@ export class KnexLocalLogRepository implements ILocalLogRepository {
    * @since 0.0.3-beta
    */
   readLastestLog(sessionID: string): Promise<LocalLog> {
-    return this.getLogsTable()
-      .orderBy("timestamp", "desc")
-      .where({ sessionID: sessionID })
+    return this.snapshotRows()
+      .where({ sessionId: sessionID })
+      .orderBy([
+        { column: "timestamp", order: "desc" },
+        { column: "sequenceNumber", order: "desc" },
+        { column: "key", order: "desc" },
+      ])
       .first();
+  }
+
+  /**
+   * Rows whose `data` is a SessionData snapshot. Counterparty entries,
+   * recovery hashes and the rollback log live in the same table but must
+   * never be read as this gateway's own session state.
+   */
+  private snapshotRows(): Knex.QueryBuilder {
+    let query = this.getLogsTable();
+    for (const prefix of NON_SNAPSHOT_LOG_TYPE_PREFIXES) {
+      query = query.whereNot("type", "like", `${prefix}%`);
+    }
+    return query;
   }
 
   /**
    * Read all logs created after the specified timestamp, excluding proofs.
    *
-   * @param timestamp - ISO timestamp string for filtering
-   * @returns Promise resolving to array of matching log entries
-   * @since 0.0.3-beta
+   * @param timestamp - Cutoff in epoch milliseconds (number) or as a
+   *   numeric-ms/ISO string; normalized through `parseLogTimestampMs`.
+   * @returns Promise resolving to matching log entries
+   *
+   * Semantics (adversarial-review risk #6): the cutoff is compared against
+   * each row's timestamp normalized to epoch ms, so numeric-ms rows (the
+   * production writer convention) AND legacy ISO-8601 rows are both handled
+   * per the same rule. Previously the raw string comparison
+   * `timestamp > <ISO cutoff>` was ALWAYS false for numeric-ms rows ("1797…"
+   * sorts before "2026-…"), which made every session look stale to the
+   * heartbeat monitor. Rows with unparseable timestamps are EXCLUDED (they
+   * cannot be proven recent). The recency filter runs in JS over the
+   * non-proof rows: the heartbeat monitor already full-scans the table via
+   * `readLogsNotProofs()` in the same tick, and a JS normalization handles
+   * both encodings portably (no SQLite/Postgres-specific SQL).
    */
-  readLogsMoreRecentThanTimestamp(timestamp: string): Promise<LocalLog[]> {
-    return this.getLogsTable()
-      .where("timestamp", ">", timestamp)
-      .whereNot("type", "like", "%proof%");
+  async readLogsMoreRecentThanTimestamp(
+    timestamp: number | string,
+  ): Promise<LocalLog[]> {
+    const cutoffMs =
+      typeof timestamp === "number"
+        ? timestamp
+        : parseLogTimestampMs(timestamp);
+    const rows: LocalLog[] = await this.snapshotRows().whereNot(
+      "type",
+      "like",
+      "%proof%",
+    );
+    return rows.filter((row) => {
+      const tsMs = parseLogTimestampMs(row.timestamp);
+      return (
+        Number.isFinite(tsMs) && Number.isFinite(cutoffMs) && tsMs > cutoffMs
+      );
+    });
   }
 
   /**
@@ -170,6 +242,27 @@ export class KnexLocalLogRepository implements ILocalLogRepository {
   async create(log: LocalLog): Promise<LocalLog> {
     await this.executeWithRetry(() => this.getLogsTable().insert(log));
     return log;
+  }
+
+  /**
+   * Insert a local log entry, or overwrite the existing row when an entry
+   * with the same key already exists.
+   *
+   * Uses `INSERT ... ON CONFLICT(key) DO UPDATE` so repeated invocations are
+   * idempotent — required for Temporal activity retries and RECOVER-UPDATE
+   * replays, since the logs table PRIMARY KEY is `key` (a plain INSERT would
+   * fail with a constraint violation on replay).
+   *
+   * Uses retry logic with exponential backoff to handle SQLITE_BUSY errors
+   * that can occur during concurrent database access.
+   *
+   * @param log - Local log entry to persist
+   * @since 0.0.3-beta
+   */
+  async upsert(log: LocalLog): Promise<void> {
+    await this.executeWithRetry(() =>
+      this.getLogsTable().insert(log).onConflict("key").merge(),
+    );
   }
 
   /**
@@ -223,27 +316,59 @@ export class KnexLocalLogRepository implements ILocalLogRepository {
    * @todo Fix return type annotation
    */
   deleteBySessionId(sessionID: string): any {
-    return this.database().where({ sessionID: sessionID }).del();
+    return this.getLogsTable().where({ sessionId: sessionID }).del();
   }
 
   /**
    * Read all logs excluding proof-type entries, grouped by session.
    *
-   * Returns the latest log for each session that is not a proof entry,
-   * useful for getting current session states without proof evidence.
+   * Returns exactly the LATEST non-proof log per session. The pick is a
+   * deterministic, standard-SQL `ROW_NUMBER()` window (adversarial-review
+   * risk #5) instead of the previous SQLite-only
+   * `GROUP BY sessionID` + bare-columns-with-`MAX(timestamp)` idiom, whose
+   * bare-column values were unspecified per the standard (and which never
+   * returned `sequenceNumber` at all).
+   *
+   * Ordering (documented tiebreak): latest `timestamp` wins; same-millisecond
+   * ties are broken by the highest `sequenceNumber` (protocol progression);
+   * a full tie (same ms AND same sequence number, e.g. a terminal-state row
+   * vs a protocol exec row written in the same millisecond) falls to the
+   * lexicographically greatest `key` so the result is a TOTAL order — one
+   * row per session, deterministically, on every driver. Window functions
+   * are standard SQL:2003 (SQLite ≥ 3.25 and Postgres both support them), so
+   * Postgres correctness is a config swap, not a rewrite.
+   *
+   * Column casing note: the explicit select list mirrors the schema's
+   * `sessionId`/`sequenceNumber` casing, which is what the node-sqlite3
+   * driver already returned and what every consumer (`CrashManager#recoverSessions`,
+   * monitor activities) keys on — unchanged.
    *
    * @returns Promise resolving to array of non-proof log entries
    * @since 0.0.3-beta
    */
-  readLogsNotProofs(): Promise<LocalLog[]> {
-    return this.getLogsTable()
-      .select(
+  async readLogsNotProofs(): Promise<LocalLog[]> {
+    const columns = [
+      "sessionId",
+      "type",
+      "key",
+      "operation",
+      "timestamp",
+      "data",
+      "sequenceNumber",
+    ] as const;
+    const ranked = this.snapshotRows()
+      .select([
+        ...columns,
         this.database.raw(
-          "sessionID, key, data, type, operation, MAX(timestamp) as timestamp",
+          "ROW_NUMBER() OVER (PARTITION BY sessionId ORDER BY timestamp DESC, sequenceNumber DESC, key DESC) AS row_number_latest",
         ),
-      )
+      ])
       .whereNot({ type: "proof" })
-      .groupBy("sessionID");
+      .as("ranked_logs");
+    return this.database
+      .select(columns)
+      .from(ranked)
+      .where("row_number_latest", "=", 1);
   }
 
   /**

@@ -25,13 +25,18 @@ The repository contains [Gateway 1](https://github.com/hyperledger-cacti/cacti/b
 | `remoteRepository` | No | Disabled. |
 | `auditRepository` | No | In-memory SQLite configuration. |
 | `oracleLogRepository` | No | Per-instance SQLite configuration. |
-| `enableCrashRecovery` | No | `false`. |
+| `enableCrashRecovery` | No | `false`. When `true`, the gateway needs a Temporal service to start. |
+| `temporalAddress` | No | `TEMPORAL_ADDRESS`, then `localhost:7233`. The CLI refuses to start a gateway with `enableCrashRecovery` and no address. |
+| `temporalNamespace` | No | `TEMPORAL_NAMESPACE`, then `"satp"`. |
+| `crashRecoveryTimeoutMs` | No | `60000`. Silence after which a session is rolled back, wait for each recovery or rollback answer, and the window in which a client sends a request again. |
+| `crashRecoveryMaxRetries` | No | `3`. Recovery attempts before a session is rolled back. |
+| `strictControlMessageAuth` | No | `false`: unsigned Reject, Error and Session Abort messages are accepted with a warning. Programmatic only; the CLI does not read it. |
 | `monitorService` | No | An enabled monitor service is created. |
 | `claimFormat` | No | The default claim format. |
 | `ontologyPath`, `extensions`, `adapterConfig`, `supportedLedgers` | No | Feature-specific configuration. |
 | `logLevel` | No | `"INFO"`. |
 
-See [`SATPGatewayConfig`](https://github.com/hyperledger-cacti/cacti/blob/main/packages/cactus-plugin-satp-hermes/src/main/typescript/plugin-satp-hermes-gateway.ts) for field types and validation details.
+See [`SATPGatewayConfig`](https://github.com/hyperledger-cacti/cacti/blob/main/packages/cactus-plugin-satp-hermes/src/main/typescript/plugin-satp-hermes-gateway.ts) for field types and validation details. The [crash recovery operations guide][package-doc-crash-recovery-md] describes the crash recovery fields and how a recovered transfer is continued.
 
 ## CLI configuration
 
@@ -41,3 +46,4 @@ The CLI validates the identity, counterparties, key pair, environment, policies,
 <!-- --8<-- [end:content] -->
 
 [package-doc-api3-adapter-spec-md]: ./api3-adapter-spec.md
+[package-doc-crash-recovery-md]: ../../../docs/docs/satp-hermes/crash-recovery.md

@@ -154,7 +154,9 @@ export class GatewayPersistence {
 
         //TODO: AuditEntry population
         const auditEntry: AuditEntry = {
-          auditEntryId: `audit-${Date.now()}-${logEntry.sessionId}`,
+          // Two entries of one session can be written in the same
+          // millisecond, by one gateway or by two that share an audit store.
+          auditEntryId: `audit-${Date.now()}-${logEntry.sessionId}-${uuidv4()}`,
           session: localLog,
           timestamp: Date.now(),
           proofs: [],
@@ -274,7 +276,9 @@ export class GatewayPersistence {
           this.log.info(`${fnTag} - Local repository created.`);
         }
 
-        await this.localRepository.create(localLog);
+        // A step resumed after a crash writes its rows again under the
+        // same key; the newer row replaces the older.
+        await this.localRepository.upsert(localLog);
         await this.auditRepository.create(auditEntry);
       } catch (err) {
         span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });

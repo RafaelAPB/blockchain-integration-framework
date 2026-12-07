@@ -886,30 +886,13 @@ export class SATPBridgeExecutionLayerImpl implements SATPBridgeExecutionLayer {
     });
   }
 
-  /**
-   * Verifies the existence of an asset.
-   *
-   * @param assetId - The ID of the asset to verify.
-   * @param invocationType - The type of invocation.
-   * @returns A promise that resolves to a boolean indicating whether the asset exists, or undefined if not implemented.
-   * @throws {Error} If the method is not implemented.
-   */
-  public async verifyAssetExistence(
-    assetId: string,
-    invocationType: unknown,
-  ): Promise<boolean | undefined> {
+  public async verifyAssetExistence(asset: Asset): Promise<boolean> {
     const fnTag = `${SATPBridgeExecutionLayerImpl.CLASS_NAME}#verifyAssetExistence()`;
     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    return context.with(ctx, () => {
+    return context.with(ctx, async () => {
       try {
-        this.log.debug(
-          `${fnTag}, Verifying asset existence for assetId: ${assetId}`,
-        );
-        this.log.debug(
-          `${fnTag}, invocationType: ${JSON.stringify(invocationType)}`,
-        );
-        //todo: implement this
-        throw new Error("Not implemented");
+        const leaf = this.bridgeEndPoint as unknown as BridgeLeafFungible;
+        return (await leaf.getAssets()).includes(asset.id);
       } catch (err) {
         span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
         span.recordException(err);
@@ -920,26 +903,52 @@ export class SATPBridgeExecutionLayerImpl implements SATPBridgeExecutionLayer {
     });
   }
 
-  /**
-   * Verifies the lock status of an asset.
-   *
-   * @param assetId - The ID of the asset to verify.
-   * @param invocationType - The type of invocation.
-   * @returns A promise that resolves to a boolean indicating whether the asset is locked, or undefined if not implemented.
-   * @throws {Error} If the method is not implemented.
-   */
-  public async verifyLockAsset(
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    assetId: string,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    invocationType: unknown,
-  ): Promise<boolean | undefined> {
+  public async verifyLockAsset(asset: Asset): Promise<boolean> {
     const fnTag = `${SATPBridgeExecutionLayerImpl.CLASS_NAME}#verifyLockAsset()`;
     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    return context.with(ctx, () => {
+    return context.with(ctx, async () => {
       try {
-        //todo: implement this
-        throw new Error("Not implemented");
+        // Reading an asset that is not wrapped throws on every leaf, which
+        // would be indistinguishable from an unreachable ledger.
+        if (!(await this.verifyAssetExistence(asset))) {
+          return false;
+        }
+        // MultiTokenAsset satisfies instanceOfFungibleAsset too and keeps a
+        // fungible balance in the wrapper.
+        if (
+          instanceOfMultiTokenAsset(asset) ||
+          instanceOfFungibleAsset(asset)
+        ) {
+          const held = await (
+            this.bridgeEndPoint as unknown as BridgeLeafFungible
+          ).getAsset(asset.id);
+          return Number((held as FungibleAsset).amount) >= Number(asset.amount);
+        }
+        if (instanceOfNonFungibleAsset(asset)) {
+          const held = await (
+            this.bridgeEndPoint as unknown as BridgeLeafNonFungible
+          ).getAsset(asset.id, asset.uniqueDescriptor);
+          return (
+            BigInt((held as NonFungibleAsset).uniqueDescriptor) !== BigInt(0)
+          );
+        }
+        throw new Error(`${fnTag}, not implemented for current asset type`);
+      } catch (err) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
+        span.recordException(err);
+        throw err;
+      } finally {
+        span.end();
+      }
+    });
+  }
+
+  public async getProof(asset: Asset): Promise<string> {
+    const fnTag = `${SATPBridgeExecutionLayerImpl.CLASS_NAME}#getProof()`;
+    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+    return context.with(ctx, async () => {
+      try {
+        return await this.bridgeEndPoint.getProof(asset, this.claimType);
       } catch (err) {
         span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
         span.recordException(err);

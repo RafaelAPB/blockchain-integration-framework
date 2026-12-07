@@ -1,75 +1,151 @@
 syntax = "proto3";
 package cacti.satp.v13.service;
 
-// v13 states: "Session recovery and resumption is not supported in the
-// current version of the SATP protocol" (Section 10.8).
+import "cacti/satp/v13/common/crash_recovery_log.proto";
 
+// Crash Recovery — non-standard extension service.
+// draft-ietf-satp-core-16 §10.8 leaves session recovery and resumption to a
+// separate specification; this service implements
+// draft-belchior-satp-gateway-recovery-06 §5.3.
+//
+// Every RPC returns a signed receipt. Results travel in their own message:
+//   1. RECOVER            crashed gateway -> counterparty          (§5.3.1)
+//   2. RECOVER-UPDATE     counterparty -> crashed, carries LogDiff (§5.3.2)
+//   3. RECOVER-UPDATE-ACK crashed -> counterparty, diff applied    (§5.1)
+//   4. RECOVER-SUCCESS    counterparty -> crashed, state in sync   (§5.3.3)
+//   5. ROLLBACK           initiator -> responder, rollback done    (§5.3.4)
+//   6. ROLLBACK-ACK       responder -> initiator, own rollback done (§5.3.5)
 service CrashRecoveryService {
   rpc Recover(RecoverRequest) returns (RecoverResponse);
+  rpc RecoverUpdate(RecoverUpdateRequest) returns (RecoverUpdateResponse);
+  rpc RecoverUpdateAck(RecoverUpdateAckRequest) returns (RecoverUpdateAckResponse);
   rpc RecoverSuccess(RecoverSuccessRequest) returns (RecoverSuccessResponse);
   rpc Rollback(RollbackRequest) returns (RollbackResponse);
+  rpc RollbackAck(RollbackAckRequest) returns (RollbackAckResponse);
 }
 
+// RECOVER (draft §5.3.1) — sent by the crashed gateway.
 message RecoverRequest {
-  string session_id = 1;
-  string message_type = 2;
-  string satp_phase = 3;
-  int32 sequence_number = 4;
-  bool is_backup = 5;
-  string new_identity_public_key = 6;
-  int64 last_entry_timestamp = 7;
-  string client_signature = 8;
+  string session_id               = 1;
+  string message_type             = 2;
+  string satp_phase               = 3;  // last phase reached before the crash
+  int64  sequence_number          = 4;  // last sequence number logged locally
+  bool   is_backup                = 5;  // primary-backup mode (§6.1); rejected
+  string new_identity_public_key  = 6;
+  int64  last_entry_timestamp     = 7;  // epoch ms of the last local log entry
+  string client_signature         = 8;
+  string context_id               = 9;
 }
 
+// Receipt for RECOVER. The log diff travels in RECOVER-UPDATE.
 message RecoverResponse {
-  string session_id = 1;
-  string message_type = 2;
-  string hash_recover_message = 3;
-  repeated PersistLogEntry recovered_logs = 4;
+  reserved 2, 3, 4;
+  reserved "message_type", "hash_recover_message", "recovered_logs";
+  string session_id       = 1;
   string server_signature = 5;
+  bool   received         = 6;
 }
 
-message RecoverSuccessRequest {
-  string session_id = 1;
-  string message_type = 2;
-  string hash_recover_update_message = 3;
-  bool success = 4;
-  repeated string entries_changed = 5;
-  string client_signature = 6;
+// RECOVER-UPDATE (draft §5.3.2) — sent by the counterparty with its log diff.
+message RecoverUpdateRequest {
+  string  session_id            = 1;
+  string  context_id            = 2;
+  string  message_type          = 3;
+  string  hash_recover_message  = 4; // hash of the RECOVER being answered
+  cacti.satp.v13.common.LogDiff recovered_logs = 5;
+  string  sender_signature      = 6;
 }
 
-message RecoverSuccessResponse {
-  string session_id = 1;
-  bool received = 2;
+message RecoverUpdateResponse {
+  string session_id       = 1;
+  bool   received         = 2;
   string server_signature = 3;
 }
 
+// RECOVER-UPDATE-ACK (draft §5.1 step 3) — sent by the crashed gateway after
+// it stored the diff.
+message RecoverUpdateAckRequest {
+  string          session_id                  = 1;
+  string          context_id                  = 2;
+  string          message_type                = 3;
+  string          hash_recover_update_message = 4; // hash of the RECOVER-UPDATE
+  bool            success                     = 5;
+  string          sender_signature            = 6;
+  repeated string entries_changed             = 7; // payload hashes of stored entries
+}
+
+message RecoverUpdateAckResponse {
+  string session_id       = 1;
+  bool   received         = 2;
+  string server_signature = 3;
+}
+
+// RECOVER-SUCCESS (draft §5.3.3) — sent by the counterparty as the last step.
+message RecoverSuccessRequest {
+  string          session_id                  = 1;
+  string          message_type                = 2;
+  string          hash_recover_update_message = 3; // hash of the RECOVER-UPDATE
+  bool            success                     = 4;
+  repeated string entries_changed             = 5; // echoed from the ack
+  string          client_signature            = 6;
+  string          context_id                  = 7;
+}
+
+message RecoverSuccessResponse {
+  string session_id       = 1;
+  bool   received         = 2;
+  string server_signature = 3;
+}
+
+// ROLLBACK (draft §5.3.4) — the initiator reports its own rollback.
 message RollbackRequest {
-  string session_id = 1;
-  string message_type = 2;
-  bool success = 3;
+  string          session_id        = 1;
+  string          message_type      = 2;
+  bool            success           = 3;
   repeated string actions_performed = 4;
-  repeated string proofs = 5;
-  string client_signature = 6;
+  repeated string proofs            = 5;
+  string          client_signature  = 6;
+  string          context_id        = 7;
 }
 
+// Receipt for ROLLBACK. The responder's result travels in ROLLBACK-ACK.
 message RollbackResponse {
-  string session_id = 1;
-  string message_type = 2;
-  bool success = 3;
-  repeated string actions_performed = 4;
-  repeated string proofs = 5;
+  reserved 2, 3, 4, 5, 8;
+  reserved "message_type", "success", "actions_performed", "proofs", "failed_actions";
+  string session_id       = 1;
   string server_signature = 6;
+  bool   received         = 7;
 }
 
-message PersistLogEntry {
-  string session_id = 1;
-  string type = 2;
-  string key = 3;
-  string operation = 4;
-  string timestamp = 5;
-  string data = 6;
-  int32 sequence_number = 7;
+message RollbackProof {
+  string action     = 1;
+  string stage      = 2;
+  string proof_hash = 3;
+  string tx_id      = 4;
+  int64  timestamp  = 5; // epoch ms
+}
+
+// ROLLBACK-ACK (draft §5.3.5) — the responder reports its own rollback.
+// hash_rollback_message and failed_actions are extensions to the draft: the
+// first binds the ack to the ROLLBACK it answers (empty when the responder
+// learned of the rollback from the log, draft §5.4.3), the second names the
+// compensations that did not complete.
+message RollbackAckRequest {
+  string                 session_id            = 1;
+  string                 context_id            = 2;
+  string                 message_type          = 3;
+  bool                   success               = 4;
+  repeated string        actions_performed     = 5;
+  repeated RollbackProof proofs                = 6;
+  string                 sender_signature      = 7;
+  string                 hash_rollback_message = 8;
+  repeated string        failed_actions        = 9;
+}
+
+message RollbackAckResponse {
+  string session_id       = 1;
+  bool   received         = 2;
+  string server_signature = 3;
 }
 
 message RollbackLogEntry {

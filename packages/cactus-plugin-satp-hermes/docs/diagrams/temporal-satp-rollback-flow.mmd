@@ -1,0 +1,28 @@
+%%{init: {'theme':'base', 'themeVariables': { 'fontSize':'14px', 'fontFamily':'Segoe UI, system-ui, sans-serif', 'actorBkg':'#22c55e','actorTextColor':'#ffffff','actorBorder':'#16a34a','activationBkgColor':'#d1fae5','activationBorderColor':'#22c55e','signalColor':'#065f46','labelBoxBkgColor':'#f0fdf4','labelBoxBorderColor':'#22c55e','noteBkgColor':'#d1fae5','noteTextColor':'#065f46'}}}%%
+sequenceDiagram
+  participant CM as G1 CrashManager
+  participant W1 as G1 rollbackWorkflow (initiator)
+  participant L1 as Source ledger
+  participant H1 as G1 crash handler
+  participant H2 as G2 crash handler
+  participant W2 as G2 rollbackWorkflow (responder)
+  participant L2 as Destination ledger
+
+  Note over CM: Counterparty silent past the timeout, or recovery exhausted
+  CM ->> W1: start (session set to RECOVERING)
+
+  W1 ->> L1: executeRollbackActivity reads the ledger, unlocks, unwraps
+  Note over W1: Own compensations done, session REJECTED
+
+  W1 ->> H2: ROLLBACK (sendRollbackActivity)
+  H2 ->> W2: signalWithStart peerRollback, with the hash of ROLLBACK
+  H2 -->> W1: signed receipt
+
+  W2 ->> L2: executeRollbackActivity reads the ledger, burns the minted asset, unwraps
+  Note over W2: Own compensations done, session REJECTED
+
+  W2 ->> H1: ROLLBACK-ACK (sendRollbackAckActivity)
+  H1 ->> W1: signal rollbackAck
+  H1 -->> W2: signed receipt
+
+  Note over W1: Without a ROLLBACK-ACK after three sends the session is held

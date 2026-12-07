@@ -308,7 +308,12 @@ Establishes commitment between gateways with signed receipts.
 Unlocks assets on destination ledger and finalizes transfer.
 
 ### Crash Recovery
-Handles failure scenarios with rollback strategies for each stage.
+Recovers a session after a gateway crash, with the recovery messages of the
+crash recovery draft, and rolls it back with a per-stage strategy when
+recovery fails or the counterparty stays silent. Temporal runs the recovery
+and rollback workflows. A recovered transfer continues when the application
+calls `SATPManager.resume`. See the
+[crash recovery operations guide][package-doc-crash-recovery-md].
 
 ## 🚀 Getting Started
 
@@ -388,3 +393,4 @@ Package and protocol versions are maintained in `package.json` and
 [package-doc-configuration-md]: ../configuration.md
 [package-doc-programmatic-test]: ../../src/test/typescript/integration/gateway/dev-mode-tls.test.ts
 [package-doc-openapi-json]: ../../src/main/json/oapi-api1-bundled.json
+[package-doc-crash-recovery-md]: ../../../../docs/docs/satp-hermes/crash-recovery.md

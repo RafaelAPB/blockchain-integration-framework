@@ -43,6 +43,12 @@
  * @license Apache-2.0
  */
 
+import {
+  isMessage,
+  type DescMessage,
+  type MessageShape,
+} from "@bufbuild/protobuf";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { SessionIdNotFoundError } from "../errors/satp-handler-errors";
 import { isReceivedProtocolTerminationError } from "../errors/satp-errors";
 import type { ExecutionPointAdapterPayload } from "../../adapters/adapter-manager";
@@ -55,8 +61,14 @@ import {
   RejectMessage,
   SessionAbortMessage,
 } from "../../generated/proto/cacti/satp/v13/common/message_pb";
-import { SessionData } from "../../generated/proto/cacti/satp/v13/session/session_pb";
+import {
+  SessionData,
+  State,
+} from "../../generated/proto/cacti/satp/v13/session/session_pb";
+import { getHash } from "../../utils/gateway-utils";
 import { SATPSession } from "../satp-session";
+import { getMessageTypeName } from "../satp-utils";
+import { getMessageHash, getMessageInSessionData } from "../session-utils";
 import {
   handleIncomingProtocolRejectMessage,
   type IIncomingProtocolMessageResult,
@@ -295,6 +307,153 @@ export function abortOnReceivedProtocolTermination(
   span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
   span.recordException(error);
   throw error;
+}
+
+/**
+ * What a server does with a request for a step of the session that it has
+ * received before. Core has no rule for this (draft-ietf-satp-core-16
+ * §5.4.1 only says that messages are not idempotent), so a request that
+ * arrives twice must never run a step, and its ledger action, twice.
+ *
+ * - The same request, already answered: the stored response is returned
+ *   and nothing else happens. A client that lost a response, or was rebuilt
+ *   from its log, sends its request again and gets the same answer.
+ * - Never received: `undefined`; the caller processes the request.
+ * - The same request, received and not answered, while the session is
+ *   ONGOING and no delivery of it is being processed: `undefined`. The
+ *   process that received it stopped during the step, and the session was
+ *   rebuilt from its log. The step runs again; its ledger action checks the
+ *   ledger before it acts (see `checkEarlierRun` in `ledger-actions.ts`).
+ * - Anything else is refused with a ConnectRPC error and the session is not
+ *   touched. `Unavailable` means "send again later": the session is being
+ *   recovered, or was recovered and waits to be resumed, or the first
+ *   delivery is still being processed. `FailedPrecondition` means "this
+ *   will not be answered": a different message of the same type was
+ *   received before, or the session has stopped since it received or
+ *   answered the request.
+ *
+ * It is called before the handler's own processing, whose error path would
+ * mark the session as failed.
+ *
+ * @param firstDeliveryRunning - whether this gateway is processing an
+ * earlier delivery of the request now (see {@link StepsInFlight}).
+ */
+export function replayAnsweredRequest<ResponseDesc extends DescMessage>(
+  session: SATPSession | undefined,
+  request: unknown,
+  requestType: MessageType,
+  responseType: MessageType,
+  responseSchema: ResponseDesc,
+  firstDeliveryRunning: boolean,
+): MessageShape<ResponseDesc> | undefined {
+  if (!session?.hasServerSessionData()) {
+    return undefined;
+  }
+  const sessionData = session.getServerSessionData();
+  const refuse = (code: Code, why: string): ConnectError =>
+    new ConnectError(
+      `${getMessageTypeName(requestType)} for session ${sessionData.id}: ${why}`,
+      code,
+    );
+
+  if (sessionData.state === State.RECOVERING) {
+    throw refuse(Code.Unavailable, "the session is being recovered");
+  }
+  if (sessionData.state === State.RECOVERED) {
+    throw refuse(
+      Code.Unavailable,
+      "the session was recovered and has not been resumed",
+    );
+  }
+  const receivedHash = getMessageHash(sessionData, requestType);
+  if (receivedHash === "") {
+    return undefined;
+  }
+  if (getHash(request) !== receivedHash) {
+    throw refuse(
+      Code.FailedPrecondition,
+      "a different message of this type was received before",
+    );
+  }
+  const response = getMessageInSessionData(sessionData, responseType);
+  if (!isMessage(response, responseSchema)) {
+    if (firstDeliveryRunning) {
+      throw refuse(Code.Unavailable, "received before and not answered yet");
+    }
+    if (sessionData.state === State.ONGOING) {
+      return undefined;
+    }
+    throw refuse(
+      Code.FailedPrecondition,
+      `received before and not answered; the session is ${State[sessionData.state]}`,
+    );
+  }
+  if (
+    sessionData.state !== State.ONGOING &&
+    sessionData.state !== State.COMPLETED
+  ) {
+    throw refuse(
+      Code.FailedPrecondition,
+      `answered before the session became ${State[sessionData.state]}`,
+    );
+  }
+  return response;
+}
+
+/**
+ * The steps a handler is processing now, keyed by session and request type.
+ *
+ * The set belongs to the handler, not to the session: a NewSession request
+ * arrives before its session exists, and a gateway rebuilt after a crash
+ * gets new handlers and so starts with an empty set. An unanswered request
+ * that is not in the set was therefore received by a process that stopped.
+ */
+export class StepsInFlight {
+  private readonly running = new Set<string>();
+
+  /**
+   * Answers a request: replays a stored response, refuses a repeated
+   * request (see {@link replayAnsweredRequest}), or runs `step` while the
+   * step is marked as running.
+   */
+  public async serve<ResponseDesc extends DescMessage>(
+    sessionId: string,
+    session: SATPSession | undefined,
+    request: unknown,
+    requestType: MessageType,
+    responseType: MessageType,
+    responseSchema: ResponseDesc,
+    step: () => Promise<MessageShape<ResponseDesc>>,
+  ): Promise<MessageShape<ResponseDesc>> {
+    const key = `${sessionId}/${requestType}`;
+    const running = this.running.has(key);
+    const replayed = replayAnsweredRequest(
+      session,
+      request,
+      requestType,
+      responseType,
+      responseSchema,
+      running,
+    );
+    if (replayed !== undefined) {
+      return replayed;
+    }
+    if (running) {
+      throw new ConnectError(
+        `${getMessageTypeName(requestType)} for session ${sessionId}: received before and not answered yet`,
+        Code.Unavailable,
+      );
+    }
+    if (sessionId === "") {
+      return step();
+    }
+    this.running.add(key);
+    try {
+      return await step();
+    } finally {
+      this.running.delete(key);
+    }
+  }
 }
 
 /**

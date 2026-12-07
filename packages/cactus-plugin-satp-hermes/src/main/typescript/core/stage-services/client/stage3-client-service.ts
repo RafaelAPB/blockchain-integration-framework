@@ -31,6 +31,7 @@ import {
   saveTimestamp,
   SessionType,
   TimestampType,
+  saveMessageInSessionData,
 } from "../../session-utils";
 import { stringify as safeStableStringify } from "safe-stable-stringify";
 import { getStepByTag } from "../../satp-protocol-map";
@@ -42,7 +43,11 @@ import {
   SATPServiceType,
 } from "../satp-service";
 import { SATPSession } from "../../satp-session";
-import { State } from "../../../generated/proto/cacti/satp/v13/session/session_pb";
+import {
+  State,
+  Type,
+} from "../../../generated/proto/cacti/satp/v13/session/session_pb";
+import { receiptOfEarlierRun } from "../../crash-management/ledger-actions";
 import { LockAssertionResponse } from "../../../generated/proto/cacti/satp/v13/service/stage_2_pb";
 import {
   verifyCommitFinalAssertionResponseMessage,
@@ -57,6 +62,7 @@ import {
 } from "../../errors/satp-service-errors";
 import { FailedToProcessError } from "../../errors/satp-handler-errors";
 import { create } from "@bufbuild/protobuf";
+import { TERMINAL_STATE_LOG_TYPE } from "../../crash-management/recovery-messages";
 import { BridgeManagerClientInterface } from "../../../cross-chain-mechanisms/bridge/interfaces/bridge-manager-client-interface";
 import { context, SpanStatusCode } from "@opentelemetry/api";
 import { buildAndCheckAsset, SessionSide } from "../../satp-utils";
@@ -80,6 +86,7 @@ export class Stage3ClientService extends SATPService {
       bridgeManager: ops.bridgeManager,
       dbLogger: ops.dbLogger,
       monitorService: ops.monitorService,
+      sessions: ops.sessions,
     };
     super(commonOptions);
 
@@ -175,6 +182,13 @@ export class Stage3ClientService extends SATPService {
             sessionData,
             MessageType.COMMIT_PREPARE,
             TimestampType.PROCESSED,
+          );
+
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(
+            sessionData,
+            commitPreparationRequestMessage,
           );
 
           await this.dbLogger.persistLogEntry({
@@ -304,6 +318,13 @@ export class Stage3ClientService extends SATPService {
             TimestampType.PROCESSED,
           );
 
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(
+            sessionData,
+            commitFinalAssertionRequestMessage,
+          );
+
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,
             type: messageType,
@@ -423,6 +444,10 @@ export class Stage3ClientService extends SATPService {
             MessageType.COMMIT_TRANSFER_COMPLETE,
             TimestampType.PROCESSED,
           );
+
+          // In the `done` snapshot, so a gateway rebuilt from its log can send
+          // this message again unchanged.
+          saveMessageInSessionData(sessionData, transferCompleteRequestMessage);
 
           await this.dbLogger.persistLogEntry({
             sessionId: sessionData.id,
@@ -616,7 +641,7 @@ export class Stage3ClientService extends SATPService {
     const stepTag = `checkTransferCompleteResponse()`;
     const fnTag = `${this.getServiceIdentifier()}#${stepTag}`;
     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
-    await context.with(ctx, () => {
+    await context.with(ctx, async () => {
       try {
         this.Log.debug(`${fnTag}, TransferComplete...`);
 
@@ -639,6 +664,29 @@ export class Stage3ClientService extends SATPService {
           MessageType.COMMIT_TRANSFER_COMPLETE_RESPONSE,
           TimestampType.RECEIVED,
         );
+
+        // This check is the last step of the flow on the client, so the
+        // COMPLETED state must be persisted here: without it the latest
+        // snapshot after a restart is pre-COMPLETED and crash detection
+        // would roll back a finished transfer. The row uses the same type
+        // and key as the terminal snapshots of the crash sub-protocols.
+        //
+        // A failed write is logged, not thrown: the transfer is concluded,
+        // and failing the check now would invite the rollback this write
+        // exists to prevent.
+        try {
+          await this.dbLogger.persistLogEntry({
+            sessionId: sessionData.id,
+            type: TERMINAL_STATE_LOG_TYPE,
+            operation: "done",
+            data: safeStableStringify(sessionData),
+            sequenceNumber: Number(sessionData.lastSequenceNumber),
+          });
+        } catch (persistError) {
+          this.Log.error(
+            `${fnTag}, FAILED to persist COMPLETED terminal snapshot for session ${sessionData.id}: ${persistError}. The session is terminal in memory only; after a restart it may be re-detected.`,
+          );
+        }
 
         this.Log.info(`${fnTag}, TransferCompleteResponse passed all checks.`);
       } catch (err) {
@@ -664,6 +712,25 @@ export class Stage3ClientService extends SATPService {
         session.verify(fnTag, SessionType.CLIENT);
 
         const sessionData = session.getClientSessionData();
+        const { token, networkId } = buildAndCheckAsset(
+          fnTag,
+          stepTag,
+          this.Log,
+          sessionData,
+          SessionSide.CLIENT,
+        );
+        const bridge = this.bridgeManager.getSATPExecutionLayer(
+          networkId,
+          this.claimFormat,
+        );
+        const earlier = await this.checkEarlierRun(
+          sessionData,
+          Type.CLIENT,
+          "burn",
+          bridge,
+          token,
+        );
+
         this.Log.info(`init-${stepTag}`);
         await this.dbLogger.persistLogEntry({
           sessionId: sessionData.id,
@@ -683,22 +750,11 @@ export class Stage3ClientService extends SATPService {
             sequenceNumber: Number(sessionData.lastSequenceNumber),
           });
 
-          const tokenBuildData = buildAndCheckAsset(
-            fnTag,
-            stepTag,
-            this.Log,
-            sessionData,
-            SessionSide.CLIENT,
-          );
-
-          const bridge = this.bridgeManager.getSATPExecutionLayer(
-            tokenBuildData.networkId,
-            this.claimFormat,
-          );
-
           sessionData.burnAssertionClaim = create(BurnAssertionClaimSchema, {});
 
-          const res = await bridge.burnAsset(tokenBuildData.token);
+          const res = earlier.tookEffect
+            ? await receiptOfEarlierRun(bridge, token, "burn", earlier.evidence)
+            : await bridge.burnAsset(token);
 
           sessionData.burnAssertionClaim.receipt = res.receipt;
 
