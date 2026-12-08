@@ -236,6 +236,8 @@ nav:
       - Connectors, Plugins, and Infrastructure:
         - cactus-plugin-satp-hermes:
           - TypeDoc: satp-hermes/typedoc/index.html
+        - cactus-plugin-ares-migration:
+          - Documentation: cactus/packages/cactus-plugin-ares-migration.md
         - cactus-plugin-bungee-hermes:
           - README: cactus/packages/cactus-plugin-bungee-hermes.md
           - OAPI spec: cactus/packages/cactus-plugin-bungee-hermes/oapi.md
