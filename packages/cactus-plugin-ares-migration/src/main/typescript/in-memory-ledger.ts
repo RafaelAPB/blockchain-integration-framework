@@ -78,11 +78,13 @@ interface ReaderOptions {
   readonly keyPair: MemberKeyPair;
   readonly visibility: ReaderVisibility;
   /**
-   * The key pair of the notary the reader notarizes with: a reader that
-   * holds it signs every entry of the views it extracts under the proof
-   * format "notarization". The notary is a party of its own, distinct from
-   * the members: the process that reads the source on behalf of the
-   * migration and signs what it reads.
+   * The key pair the reader notarizes with: a reader that holds it signs
+   * every entry of the views it extracts under the proof format
+   * "notarization". The one who notarizes is no party apart from the
+   * members: it is the reader of the node of the member that holds the
+   * migrator role, with a key pair of its own, and that member is trusted
+   * for what its reader read. The harness of the tests gives the same key
+   * pair to every reader, as one process reading for the whole committee.
    */
   readonly notary?: MemberKeyPair;
 }

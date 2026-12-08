@@ -2,13 +2,18 @@
  * Migration plan and checkpoints (Protocol Migration; Invariant 5).
  *
  * The plan groups the consolidated view into DAG layers of independent
- * transactions. Under the `agg` fidelity level the final state of each key
- * is written once and keys are mutually independent, so each layer carries
- * one write and layers execute in key order. A transaction writes the value
- * of a source key under the key the identity map id of the configuration
- * maps it to. Under `hist` the causal
+ * transactions. Under the migration granularity "packed" (the default) the
+ * final state of each key is written once and keys are mutually
+ * independent, so each layer carries one write and layers execute in key
+ * order. A transaction writes the value of a source key under the key the
+ * identity map id of the configuration maps it to. Under "digest" and
+ * "packed-digest" the same transactions are staged by blocks with one
+ * proof per block. At digest a transaction holds the digest of the value
+ * in place of the value: the value does not reach the target, and the
+ * escrow computes each leaf from what it stores, so that the identifier of
+ * a key is bound to the leaf stored under it. Under "full" the causal
  * history of each key would be replayed; the mock source keeps only final
- * state, so `hist` is not implemented yet (documented limitation/roadmap).
+ * state, so "full" is not implemented (documented limitation/roadmap).
  *
  * The plan digest d* (plan-digest.ts) is the Merkle root over the leaves of
  * the plan's transactions, sorted as bytes: it commits to the set of the
@@ -16,17 +21,75 @@
  * and its tree together, so the driver and the judge compose them the same
  * way.
  *
- * After each confirmed layer a checkpoint is recorded:
- *   checkpoint_i = digest(processed prefix of layer digests  ||  c*)
- * (Invariant 5: checkpoint integrity). Checkpoints allow a member that
- * crashes inside Migrating to resume rather than abort.
+ * The plan is staged in batches, one write to the escrow each: a layer at
+ * packed (one transaction per entry), and at digest and packed digest a
+ * block of the plan tree (several entries with one proof), the largest
+ * aligned one at each step up to the batch size of the configuration.
+ * After each confirmed batch a checkpoint is recorded, each from the one
+ * before it and from the batch it closes:
+ *   checkpoint_i = digest({ previous: P, batch: B_i })
+ * where B_i is the digest of the batch and P is c* for the first batch and
+ * checkpoint_(i-1) after (Invariant 5: checkpoint integrity). A checkpoint
+ * commits to c*, to the order of the batches up to its own and to each of
+ * their digests: a batch that is reordered, dropped or replaced changes
+ * every checkpoint from it on. Checkpoints allow a member that crashes
+ * inside Migrating to resume rather than abort.
  */
 
-import { AresConfig } from "./ares-cfg";
+import {
+  AresConfig,
+  MigrationGranularity,
+  configuredGranularityOf,
+  stageBatchSizeOf,
+} from "./ares-cfg";
 import { ConsolidatedView } from "./merge";
 import { keccak256Hex } from "./canonical";
-import { PlanTransaction, PlanTree, buildPlanTree } from "./plan-digest";
+import {
+  Hashing,
+  PlanTransaction,
+  PlanTree,
+  buildPlanTree,
+  planBlock,
+  planBlockSize,
+  planBodyHex,
+  planLeafHash,
+} from "./plan-digest";
 import { keccak256Hashing } from "./hashing";
+import { StagedPlanBatch } from "./escrow-rules";
+
+/**
+ * The digest of a value, as text: `0x` and 64 hex digits, the keccak-256 of
+ * the UTF-8 bytes of the value. It is what a plan transaction holds as its
+ * value at digest.
+ */
+export function digestOfValue(hashing: Hashing, value: string): string {
+  const digest = hashing.keccak256([
+    new Uint8Array(Buffer.from(value, "utf8")),
+  ]);
+  return `0x${Buffer.from(digest).toString("hex")}`;
+}
+
+/**
+ * The body of the transaction that writes `value` under `key` at `layer`
+ * under a granularity: the key and the value at packed and packed digest,
+ * where the escrow verifies and stores the value; the key and the digest of
+ * the value at digest, where the escrow stores a digest and never sees the
+ * value. A plan, its tree and the leaves the escrow computes all read the
+ * body through this one function.
+ */
+export function planTransactionOf(
+  hashing: Hashing,
+  layer: number,
+  key: string,
+  value: string,
+  granularity: MigrationGranularity,
+): PlanTransaction {
+  return {
+    layer,
+    key,
+    value: granularity === "digest" ? digestOfValue(hashing, value) : value,
+  };
+}
 
 /** One DAG layer of the migration plan. */
 export interface PlanLayer {
@@ -54,14 +117,19 @@ export interface MigrationPlan {
   readonly tree: PlanTree;
 }
 
-/** digest of the processed prefix concatenated with c* (Invariant 5). */
+/**
+ * The checkpoint of a batch (Invariant 5): the digest of the checkpoint
+ * before it and of the digest of the batch. The first batch of a plan
+ * follows c* alone. One hash a batch, whatever the batch's place in the
+ * plan.
+ */
 export function checkpointDigest(
-  processedLayerDigests: readonly string[],
-  cStarDigest: string,
+  previousCheckpoint: string,
+  batchDigest: string,
 ): string {
   return keccak256Hex({
-    processedPrefix: processedLayerDigests,
-    cStar: cStarDigest,
+    previous: previousCheckpoint,
+    batch: batchDigest,
   });
 }
 
@@ -101,15 +169,22 @@ export function buildMigrationPlan(
   view: ConsolidatedView,
   cfg: AresConfig,
 ): readonly PlanLayer[] {
-  if (cfg.fidelityLevel === "hist") {
+  const granularity = configuredGranularityOf(cfg);
+  if (granularity === "full") {
     throw new AresPlanError(
-      "hist fidelity level is not implemented by the mock plan (roadmap: replay per-key causal history)",
+      "migrationGranularity full is not implemented by the plan: no history is replayed",
     );
   }
   const layers: PlanLayer[] = [];
   view.entries.forEach((entry, index) => {
     const transactions: PlanTransaction[] = [
-      { layer: index, key: targetKeyOf(cfg, entry.key), value: entry.value },
+      planTransactionOf(
+        keccak256Hashing,
+        index,
+        targetKeyOf(cfg, entry.key),
+        entry.value,
+        granularity,
+      ),
     ];
     layers.push({
       index,
@@ -136,4 +211,101 @@ export function buildPlanWithDigest(
     transactions,
     tree: buildPlanTree(keccak256Hashing, transactions),
   };
+}
+
+/**
+ * One batch of the plan: what the writers submit in one write to the escrow,
+ * and what a checkpoint follows. At packed a batch is a layer, one
+ * transaction per entry; at digest and packed digest it is a block of the
+ * plan tree, several entries with one proof. `digest` is what the checkpoint
+ * of the batch names, and `index` numbers the batches from the first.
+ */
+export type StagingUnit =
+  | {
+      readonly kind: "layer";
+      readonly index: number;
+      readonly digest: string;
+      readonly layer: PlanLayer;
+    }
+  | {
+      readonly kind: "block";
+      readonly index: number;
+      readonly digest: string;
+      readonly batch: StagedPlanBatch;
+    };
+
+/**
+ * The batches of a plan in staging order: its layers in plan order at
+ * packed; at digest and packed digest, from the first leaf, the largest
+ * block that is aligned and complete and holds at most the batch size of
+ * the configuration. A block carries the body of each of its transactions
+ * at digest, and its root and its proof only at packed digest.
+ */
+export function stagingUnitsOf(
+  plan: MigrationPlan,
+  cfg: Pick<AresConfig, "migrationGranularity" | "stageBatchSize">,
+): readonly StagingUnit[] {
+  const granularity = configuredGranularityOf(cfg);
+  if (granularity === "packed") {
+    return plan.layers.map((layer) => ({
+      kind: "layer",
+      index: layer.index,
+      digest: layer.layerDigest,
+      layer,
+    }));
+  }
+  const maxSize = stageBatchSizeOf(cfg);
+  const atDigest = granularity === "digest";
+  const units: StagingUnit[] = [];
+  for (let firstIndex = 0; firstIndex < plan.tree.leafCount; ) {
+    const blockSize = planBlockSize(plan.tree.leafCount, firstIndex, maxSize);
+    const block = planBlock(plan.tree, firstIndex, blockSize);
+    const transactions = plan.tree.transactions.slice(
+      firstIndex,
+      firstIndex + blockSize,
+    );
+    units.push({
+      kind: "block",
+      index: units.length,
+      digest: block.blockRoot,
+      batch: {
+        ...block,
+        entries: atDigest
+          ? transactions.map((transaction) => planBodyHex(transaction))
+          : [],
+      },
+    });
+    firstIndex += blockSize;
+  }
+  return units;
+}
+
+/**
+ * What the escrow holds for a transaction of the plan: its value at packed,
+ * the digest of its leaf at digest, and nothing at packed digest, where the
+ * claim of its user writes the value after the run.
+ *
+ * `tx` carries the value the source holds; at digest the leaf is the one of
+ * the body the plan holds for it, with the digest of the value in place of
+ * the value.
+ */
+export function deliveredValueOf(
+  tx: PlanTransaction,
+  granularity: MigrationGranularity,
+): string | undefined {
+  if (granularity === "packed") {
+    return tx.value;
+  }
+  return granularity === "digest"
+    ? planLeafHash(
+        keccak256Hashing,
+        planTransactionOf(
+          keccak256Hashing,
+          tx.layer,
+          tx.key,
+          tx.value,
+          granularity,
+        ),
+      )
+    : undefined;
 }

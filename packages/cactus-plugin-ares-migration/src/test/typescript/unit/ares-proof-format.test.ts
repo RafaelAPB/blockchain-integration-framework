@@ -407,7 +407,7 @@ describe("The proof format of a view", () => {
     expect(outcome.phase).toBe("consolidation");
     expect(outcome.reason).toBe("merge-abort:incomplete-coverage");
     expect(outcome.keys).toEqual(["k3"]);
-    expect(await fixture.target.isArmed()).toBe(false);
+    expect(await fixture.target.isPrepared()).toBe(false);
     // The signer of the view answers for it, as for a failing Merkle proof:
     // M3, and nobody else.
     expect([
@@ -754,7 +754,7 @@ describe("The proof format of a view", () => {
       /public key of the notary/,
     );
     expect(events).toEqual([]);
-    expect(await fixture.target.isArmed()).toBe(false);
+    expect(await fixture.target.isPrepared()).toBe(false);
 
     // The verifier refuses the same way, rather than blame: without the
     // key no notarization can be checked, and rejecting every view would
@@ -802,7 +802,7 @@ describe("The proof format of a view", () => {
     await expect(
       new AresMigrationRun(runOptions(committee, config("zk"))).execute(),
     ).rejects.toThrow(AresConfigError);
-    expect(await committee.fixture.target.isArmed()).toBe(false);
+    expect(await committee.fixture.target.isPrepared()).toBe(false);
     // A value outside the format, as a hand-written configuration carries.
     expect(() =>
       validateAresConfig(configNaming("proof-of-authority")),

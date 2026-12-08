@@ -25,6 +25,7 @@ import {
   SignedView,
   acceptSignedView,
   checkInvariants,
+  inMemoryOperationLog,
   judgeBlame,
   judgeReport,
   judgeVerifies,
@@ -37,6 +38,7 @@ import {
   CommitteeFixture,
   makeCommittee,
   makeConfig,
+  makeTarget,
   seedPublicState,
   seedWithPrivateCollection,
 } from "../utils/ares-test-harness";
@@ -186,7 +188,7 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
       await expect(run.execute()).rejects.toThrow(AresRunError);
       // Fail closed BEFORE any target state was created.
       expect(await fixture.target.activationCount()).toBe(0);
-      expect(await fixture.target.isArmed()).toBe(false);
+      expect(await fixture.target.isPrepared()).toBe(false);
     }
   });
 
@@ -324,7 +326,8 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
       members: fixture.members,
       pubKeyring: fixture.pubKeyring,
       sourceAnchor: fixture.ledger,
-      targetLedger: fixture.target,
+      // The escrow is deployed for the record the run will have, M1 and M2.
+      targetLedger: makeTarget(["M1", "M2"], 2),
       // All three answer the agreement round; M3 signs another digest.
       configEndorsementDigests: { M3: "ab".repeat(32) },
       invariantObserver: invariantGuard(),
@@ -335,15 +338,22 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     expect(
       outcome.evidence.configEndorsements.map((offer) => offer.memberId),
     ).toEqual(["M1", "M2", "M3"]);
+    // Changed on 2026-12-05. Before, M3 stayed in the run until the
+    // extraction: its reader was called, and the view it signed was refused
+    // by the log (`reader-outside-agreement`), kept as a rejected view. A
+    // member excluded at the agreement round is idle for the whole run now:
+    // it is never called, so there is no view of it, refused or not.
     expect(
       outcome.evidence.acceptedViews.map((view) => view.header.readerId),
     ).toEqual(["M1", "M2"]);
+    expect(outcome.evidence.rejectedViews).toEqual([]);
     expect(
-      outcome.evidence.rejectedViews.map((record) => [
-        record.view.header.readerId,
-        record.reason,
-      ]),
-    ).toEqual([["M3", "reader-outside-agreement"]]);
+      outcome.stateMachines.map((machine) => [machine.memberId, machine.phase]),
+    ).toEqual([
+      ["M1", MemberPhase.Committed],
+      ["M2", MemberPhase.Committed],
+      ["M3", MemberPhase.Idle],
+    ]);
     // Nobody is blamed: the evidence shows M3 agreed to nothing it signed for.
     expect(judgeBlame(outcome.evidence, fixture.pubKeyring).size).toBe(0);
     expect(judgeVerifies(outcome.evidence, fixture.pubKeyring)).toBe(true);
@@ -413,7 +423,7 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
       expect(
         judgeReport(outcome.evidence, fixture.pubKeyring).blame[0]?.violations,
       ).toEqual(["submitted-invalid-view:malformed-view"]);
-      expect(await fixture.target.isArmed()).toBe(false);
+      expect(await fixture.target.isPrepared()).toBe(false);
     },
   );
 
@@ -517,7 +527,7 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     expect(outcome.phase).toBe("consolidation");
     expect(outcome.reason).toBe("extraction-failed");
     expect(outcome.members).toEqual(["M1"]);
-    expect(await fixture.target.isArmed()).toBe(false);
+    expect(await fixture.target.isPrepared()).toBe(false);
     // Two more blocks: the buffer is full, and the view is the cut-off's.
     fixture.ledger.appendBlock({ later: "write" });
     fixture.ledger.appendBlock({ later: "again" });
@@ -562,7 +572,7 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     expect(outcome.phase).toBe("consolidation");
     expect(outcome.reason).toBe("extraction-failed");
     expect(await fixture.target.activationCount()).toBe(0);
-    expect(await fixture.target.isArmed()).toBe(false);
+    expect(await fixture.target.isPrepared()).toBe(false);
     expect(
       outcome.stateMachines.every(
         (machine) => machine.phase === MemberPhase.Idle,
@@ -571,7 +581,7 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     expect(judgeVerifies(outcome.evidence, fixture.pubKeyring)).toBe(true);
   });
 
-  test("a reader that never answers ends the run within its budget: a typed abort naming the phase and the reader", async () => {
+  test("a reader that never answers costs its budget and no more: the member is absent, and the run commits without its view", async () => {
     const fixture = baseFixture();
     const config = makeConfig({
       memberIds: ["M1", "M2", "M3"],
@@ -590,6 +600,7 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
       { ...fixture.members[2], reader: silent },
     ];
     const events: AresRunEvent[] = [];
+    const { operations, log } = inMemoryOperationLog("silent-reader");
     const run = new AresMigrationRun({
       config,
       members,
@@ -599,47 +610,80 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
       // One call may take 50 ms; the round, much longer.
       budgets: { portCallMs: 50, roundMs: 10_000 },
       invariantObserver: invariantGuard(),
+      operationLog: log,
       observer: (event) => {
         events.push(event);
       },
     });
     const started = Date.now();
-    const outcome = await run.execute();
+    const outcome = committedOutcome(await run.execute());
     // The run did not wait for the default ten minutes.
     expect(Date.now() - started).toBeLessThan(5_000);
-    expect(outcome.status).toBe("aborted");
-    if (outcome.status !== "aborted") {
-      throw new Error("expected the run to abort");
-    }
-    expect(outcome.phase).toBe("consolidation");
-    expect(outcome.reason).toBe("budget-exhausted");
-    expect(outcome.members).toEqual(["M3"]);
-    expect(outcome.detail).toBe(
-      "the reader M3 of mock-source did not answer extractView within 50 ms (budget portCallMs)",
-    );
-    // The abort is the last event, and everything stays coherent.
-    expect(events[events.length - 1]).toMatchObject({
-      type: "aborted",
-      phase: "consolidation",
-      reason: "budget-exhausted",
-      members: ["M3"],
-    });
-    expect(await fixture.target.isArmed()).toBe(false);
-    expect(await fixture.target.activationCount()).toBe(0);
-    expect(fixture.ledger.isFrozen).toBe(false);
+    // Changed on 2026-12-05. Before, the silent reader ended the run with
+    // the abort `budget-exhausted`, naming M3 and the phase. A call that
+    // stays silent costs its budget now and no more: the member is recorded
+    // as absent, the round goes on, and the merge decides with the views the
+    // log holds. The views of M1 and M2 cover the scope.
     expect(
-      outcome.stateMachines.every(
-        (machine) => machine.phase === MemberPhase.Idle,
-      ),
-    ).toBe(true);
-    // The views of M1 and M2 reached the run's log; the round ended before
-    // they were verified, so the evidence holds none as accepted or
-    // rejected. The silent reader signed nothing, and nobody is blamed.
-    expect(outcome.evidence.acceptedViews).toEqual([]);
+      outcome.evidence.acceptedViews.map((view) => view.header.readerId),
+    ).toEqual(["M1", "M2"]);
     expect(outcome.evidence.rejectedViews).toEqual([]);
     expect(outcome.evidence.configEndorsements).toHaveLength(3);
+    // The round says who was absent, and so does the log: by the line of the
+    // call, and by the event.
+    expect(events.filter((event) => event.type === "member-absent")).toEqual([
+      {
+        type: "member-absent",
+        round: "extraction",
+        memberId: "M3",
+        budgetMs: 50,
+      },
+    ]);
+    expect(operations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "reader-call",
+          method: "extractView",
+          member: "M3",
+          outcome: "expired",
+        }),
+      ]),
+    );
+    // The member stays in the run; its prepare and its approval were not
+    // needed for the quorum, so they were not asked.
+    expect(outcome.evidence.attendance).toEqual([
+      { round: "extraction", ended: "members", absent: ["M3"], pending: [] },
+      { round: "prepare", ended: "quorum", absent: [], pending: ["M3"] },
+      { round: "approval", ended: "quorum", absent: [], pending: ["M3"] },
+    ]);
+    expect(outcome.stateMachines.map((machine) => machine.phase)).toEqual([
+      MemberPhase.Committed,
+      MemberPhase.Committed,
+      MemberPhase.Committed,
+    ]);
+    expect(await fixture.target.activationCount()).toBe(1);
+    // Nobody is blamed: the silent reader signed nothing. The verifier
+    // reports the member as absent and as pending, against nobody.
+    const report = judgeReport(outcome.evidence, fixture.pubKeyring);
+    expect(report.blame).toEqual([]);
+    expect(report.unattributedFindings).toEqual([
+      {
+        violation: "member-absent",
+        detail:
+          "M3 was absent when the extraction round ended: its call stayed silent",
+      },
+      {
+        violation: "member-pending",
+        detail:
+          "M3 was still pending when the prepare round ended at its quorum: it was not called",
+      },
+      {
+        violation: "member-pending",
+        detail:
+          "M3 was still pending when the approval round ended at its quorum: it was not called",
+      },
+    ]);
     expect(judgeVerifies(outcome.evidence, fixture.pubKeyring)).toBe(true);
-    expect(judgeBlame(outcome.evidence, fixture.pubKeyring).size).toBe(0);
   });
 
   test("a reader that answers within its budget is waited for, and the run commits", async () => {
@@ -686,26 +730,31 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
       adversaryModel: "crash",
       maxFaults: 1,
     });
-    // Every reader answers after 30 ms: within a call's budget of 50 ms, and
-    // the second one lands after the round's 50 ms.
-    const slow = (reader: ILedgerReader): ILedgerReader =>
-      new TimedReader(
-        reader,
-        (honest) =>
-          new Promise<SignedView>((resolve) =>
-            setTimeout(() => resolve(honest), 30),
-          ),
-      );
+    // Every staging call of the escrow answers after 30 ms: within a call's
+    // budget of 50 ms, and the second one lands after the staging's 50 ms.
+    class TimedStageTarget extends InMemoryTargetLedger {
+      public stage(
+        cStar: string,
+        dStar: string,
+        transaction: Parameters<ITargetLedger["stage"]>[2],
+      ): Promise<void> {
+        return new Promise<void>((resolve) =>
+          setTimeout(() => resolve(), 30),
+        ).then(() => super.stage(cStar, dStar, transaction));
+      }
+    }
+    const target = new TimedStageTarget({
+      ledgerId: "mock-target",
+      committee: ["M1", "M2", "M3"],
+      quorum: 2,
+    });
     const run = new AresMigrationRun({
       config,
-      members: fixture.members.map((member) => ({
-        ...member,
-        reader: slow(member.reader),
-      })),
+      members: fixture.members,
       pubKeyring: fixture.pubKeyring,
       sourceAnchor: fixture.ledger,
-      targetLedger: fixture.target,
-      budgets: { portCallMs: 50, roundMs: 50 },
+      targetLedger: target,
+      budgets: { portCallMs: 50, roundMs: 50, stagingMs: 50 },
       invariantObserver: invariantGuard(),
     });
     const outcome = await run.execute();
@@ -714,12 +763,24 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
       throw new Error("expected the run to abort");
     }
     expect(outcome.reason).toBe("budget-exhausted");
-    // The round's budget ran out under the second reader: some 20 ms were
-    // left of it, under a call's 50 ms.
-    expect(outcome.members).toEqual(["M2"]);
+    expect(outcome.phase).toBe("migration");
+    // The leader writes: it answers for the escrow.
+    expect(outcome.members).toEqual(["M1"]);
+    // Changed on 2026-12-05, twice over. The round is the staging now, not
+    // the extraction: the extraction no longer ends the run on its budget,
+    // it does without the views it could not reach. And the reading is
+    // independent of the load of the machine: the staging's budget ran out
+    // under the second call, which either got what was left of it - at most
+    // 29 ms, and at least 1 - or got nothing, when the first call answered
+    // so late under load that nothing was left: then the call is not made.
+    // No abort ever carries a negative duration.
     expect(outcome.detail).toMatch(
-      /^the reader M2 of mock-source did not answer extractView within ([1-9]|[1-2][0-9]) ms \(what was left of the extraction round's budget roundMs = 50 ms\)$/,
+      /^(the escrow mock-target did not answer stage within ([1-9]|[1-2][0-9]) ms \(what was left of the staging budget stagingMs = 50 ms\)|the escrow mock-target was not called for stage: the staging budget stagingMs = 50 ms was spent before the call)$/,
     );
+    expect(outcome.detail).not.toMatch(/-\d/);
+    // Nothing was committed.
+    expect(await target.activationCount()).toBe(0);
+    expect(fixture.ledger.isFrozen).toBe(false);
   });
 
   test("an escrow that never answers a stage ends the run within the staging budget, naming the writer", async () => {
@@ -755,8 +816,8 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     expect(outcome.detail).toBe(
       "the escrow mock-target did not answer stage within 50 ms (what was left of the staging budget stagingMs = 50 ms)",
     );
-    // The escrow answered the arms and nothing was committed.
-    expect(await target.isArmed()).toBe(true);
+    // The escrow answered the prepares and nothing was committed.
+    expect(await target.isPrepared()).toBe(true);
     expect(await target.activationCount()).toBe(0);
     expect(fixture.ledger.isFrozen).toBe(false);
     expect(outcome.evidence.checkpoints).toEqual([]);
@@ -818,10 +879,10 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     });
   });
 
-  test("an unsupported fidelity level aborts with evidence (typed plan failure)", async () => {
+  test("an unsupported migration granularity aborts with evidence (typed plan failure)", async () => {
     const fixture = baseFixture();
     const run = new AresMigrationRun({
-      config: { ...baseConfig, fidelityLevel: "hist" },
+      config: { ...baseConfig, migrationGranularity: "full" },
       members: fixture.members,
       pubKeyring: fixture.pubKeyring,
       sourceAnchor: fixture.ledger,
@@ -831,11 +892,11 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     const outcome = await run.execute();
     expectAborted(outcome);
     // No plan means no d* to endorse: the run stops before Migration, so the
-    // escrow is never armed, staged, or committed.
+    // escrow is never prepared, staged, or committed.
     expect(outcome.phase).toBe("consolidation");
     expect(outcome.reason).toBe("plan-failed");
     expect(outcome.evidence.dStarDigest).toBeNull();
-    expect(await fixture.target.isArmed()).toBe(false);
+    expect(await fixture.target.isPrepared()).toBe(false);
     expect(await fixture.target.isCommitted()).toBe(false);
     expect(await fixture.target.activationCount()).toBe(0);
     expect(await fixture.target.stagedEntries()).toEqual([]);
@@ -1022,5 +1083,288 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
       outcome.reason,
     );
     expect(await fixture.target.activationCount()).toBe(0);
+  });
+});
+
+/**
+ * The clock of a run under test: the budgets of the rounds read `Date.now`,
+ * and nothing else of the run does. The test moves it where the machine
+ * would be slow - between two calls - without a sleep, so the reading is
+ * the same on a machine under load.
+ */
+describe("A round whose budget is spent before a call", () => {
+  const BUSY_FOR_MS = 60;
+  const ROUND_MS = 50;
+  let clock: { now: number };
+
+  beforeEach(() => {
+    clock = { now: 1_000_000 };
+    jest.spyOn(Date, "now").mockImplementation(() => clock.now);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  /** A reader that, right after its first call, lets the machine be busy for a while. */
+  function readerBusyAfter(
+    base: ILedgerReader,
+    calls: string[],
+  ): ILedgerReader {
+    return {
+      readerId: base.readerId,
+      sourceLedgerId: base.sourceLedgerId,
+      extractView: async (cfg) => {
+        calls.push(base.readerId);
+        const view = await base.extractView(cfg);
+        if (calls.length === 1) {
+          clock.now += BUSY_FOR_MS;
+        }
+        return view;
+      },
+    };
+  }
+
+  /**
+   * An escrow that, right after its first call to `busyAfter`, lets the
+   * machine be busy for a while. `calls` receives the member each call to
+   * prepare or to approve was in the name of, and `stage` for each staging
+   * call.
+   */
+  function escrowBusyAfter(
+    busyAfter: "prepare" | "approve" | "isStaged",
+    calls: string[],
+  ): ITargetLedger {
+    const base = new InMemoryTargetLedger({
+      ledgerId: "mock-target",
+      committee: ["M1", "M2", "M3"],
+      quorum: 2,
+    });
+    let busyCalls = 0;
+    const watched = new Set<string>([
+      "prepare",
+      "approve",
+      "stage",
+      "isStaged",
+    ]);
+    return new Proxy(base, {
+      get(escrow, property, receiver) {
+        if (typeof property !== "string" || !watched.has(property)) {
+          return Reflect.get(escrow, property, receiver);
+        }
+        return async (...args: unknown[]) => {
+          if (property === "prepare" || property === "approve") {
+            calls.push(String(args[0]));
+          } else if (property === "stage") {
+            calls.push("stage");
+          }
+          const result = await Reflect.apply(
+            Reflect.get(escrow, property, escrow),
+            escrow,
+            args,
+          );
+          if (property === busyAfter) {
+            busyCalls += 1;
+            if (busyCalls === 1) {
+              clock.now += BUSY_FOR_MS;
+            }
+          }
+          return result;
+        };
+      },
+    });
+  }
+
+  /**
+   * Nothing of what a run reports carries a negative duration: no field of
+   * an event and none of a line of the log that names a number of
+   * milliseconds is below zero. The detail of an abort is read by the test
+   * itself, word for word.
+   */
+  function expectNoNegativeDuration(
+    events: readonly AresRunEvent[],
+    operations: readonly unknown[],
+  ): void {
+    const durationsOf = (value: unknown, field = ""): number[] =>
+      typeof value === "number"
+        ? field.endsWith("Ms")
+          ? [value]
+          : []
+        : value !== null && typeof value === "object"
+          ? Object.entries(value).flatMap(([name, inner]) =>
+              durationsOf(inner, name),
+            )
+          : [];
+    for (const duration of [...events, ...operations].flatMap((item) =>
+      durationsOf(item),
+    )) {
+      expect(duration).toBeGreaterThanOrEqual(0);
+    }
+  }
+
+  function configOf(): AresConfig {
+    return makeConfig({
+      memberIds: ["M1", "M2", "M3"],
+      quorumSize: 2,
+      adversaryModel: "crash",
+      maxFaults: 1,
+    });
+  }
+
+  /** The committee of three, its source seeded with the two keys of the scope. */
+  function fixtureOf(): CommitteeFixture {
+    const fixture = makeCommittee({
+      memberIds: ["M1", "M2", "M3"],
+      quorumSize: 2,
+    });
+    seedPublicState(fixture.ledger, { k1: "value-1", k2: "value-2" });
+    return fixture;
+  }
+
+  test.each([
+    [
+      "prepare",
+      "the preparing round ended on its budget (roundMs = 50 ms) with 1 of its quorum 2 prepared; not called: M2, M3",
+    ],
+    [
+      "approve",
+      "the approval round ended on its budget (roundMs = 50 ms) with 1 of its quorum 2 approved; not called: M2, M3",
+    ],
+  ] as const)(
+    "the %s round: the call after the one the machine was slow after is not made, and the run aborts with budget-exhausted",
+    async (method, detail) => {
+      const fixture = fixtureOf();
+      const calls: string[] = [];
+      const events: AresRunEvent[] = [];
+      const { log, operations } = inMemoryOperationLog(`spent-${method}`);
+      const run = new AresMigrationRun({
+        config: configOf(),
+        members: fixture.members,
+        pubKeyring: fixture.pubKeyring,
+        sourceAnchor: fixture.ledger,
+        targetLedger: escrowBusyAfter(method, calls),
+        budgets: { portCallMs: ROUND_MS, roundMs: ROUND_MS },
+        invariantObserver: invariantGuard(),
+        operationLog: log,
+        observer: (event) => {
+          events.push(event);
+        },
+      });
+      const outcome = await run.execute();
+      expect(outcome.status).toBe("aborted");
+      if (outcome.status !== "aborted") {
+        throw new Error("expected the run to abort");
+      }
+      // Only the first member of the round was called: the round had nothing
+      // left for the second, and did not call it. What comes before the
+      // approval round is the preparing of its quorum and the staging.
+      expect(calls).toEqual(
+        method === "prepare" ? ["M1"] : ["M1", "M2", "stage", "stage", "M1"],
+      );
+      expect(outcome.phase).toBe("migration");
+      expect(outcome.reason).toBe("budget-exhausted");
+      // No member stayed silent: none is named.
+      expect(outcome.members).toEqual([]);
+      // The abort names the round and its budget, and no duration at all: there was no call to time.
+      expect(outcome.detail).toBe(detail);
+      expectNoNegativeDuration(events, operations);
+      // No line of the log reports a call that was not made.
+      expect(
+        operations.filter(
+          (operation) =>
+            operation.kind === "escrow-call" && operation.method === method,
+        ),
+      ).toHaveLength(1);
+      expect(await fixture.target.activationCount()).toBe(0);
+    },
+  );
+
+  test("the staging: the call after the one the machine was slow after is not made, and the run aborts with budget-exhausted", async () => {
+    const fixture = fixtureOf();
+    const calls: string[] = [];
+    const events: AresRunEvent[] = [];
+    const { log, operations } = inMemoryOperationLog("spent-stage");
+    const target = escrowBusyAfter("isStaged", calls);
+    const run = new AresMigrationRun({
+      config: configOf(),
+      members: fixture.members,
+      pubKeyring: fixture.pubKeyring,
+      sourceAnchor: fixture.ledger,
+      targetLedger: target,
+      budgets: { portCallMs: ROUND_MS, roundMs: 10_000, stagingMs: ROUND_MS },
+      invariantObserver: invariantGuard(),
+      operationLog: log,
+      observer: (event) => {
+        events.push(event);
+      },
+    });
+    const outcome = await run.execute();
+    expect(outcome.status).toBe("aborted");
+    if (outcome.status !== "aborted") {
+      throw new Error("expected the run to abort");
+    }
+    // The quorum prepared, one transaction was sent and one read answered,
+    // and then the machine was busy past the staging's budget: the staging
+    // call for the next layer was not made.
+    expect(calls).toEqual(["M1", "M2", "stage"]);
+    expect(outcome.phase).toBe("migration");
+    expect(outcome.reason).toBe("budget-exhausted");
+    // The leader writes: it answers for the escrow.
+    expect(outcome.members).toEqual(["M1"]);
+    expect(outcome.detail).toBe(
+      "the escrow mock-target was not called for stage: the staging budget stagingMs = 50 ms was spent before the call",
+    );
+    expectNoNegativeDuration(events, operations);
+    expect(
+      operations.filter(
+        (operation) =>
+          operation.kind === "escrow-call" && operation.method === "stage",
+      ),
+    ).toHaveLength(1);
+    expect(await target.activationCount()).toBe(0);
+    expect(fixture.ledger.isFrozen).toBe(false);
+  });
+
+  test("the extraction: the member after the one the machine was slow after is not called, is recorded as pending, and the run does without its view", async () => {
+    const fixture = fixtureOf();
+    const calls: string[] = [];
+    const events: AresRunEvent[] = [];
+    const { log, operations } = inMemoryOperationLog("spent-extraction");
+    const run = new AresMigrationRun({
+      config: configOf(),
+      members: fixture.members.map((member) => ({
+        ...member,
+        reader: readerBusyAfter(member.reader, calls),
+      })),
+      pubKeyring: fixture.pubKeyring,
+      sourceAnchor: fixture.ledger,
+      targetLedger: fixture.target,
+      budgets: { portCallMs: ROUND_MS, roundMs: ROUND_MS },
+      invariantObserver: invariantGuard(),
+      operationLog: log,
+      observer: (event) => {
+        events.push(event);
+      },
+    });
+    const outcome = committedOutcome(await run.execute());
+    // Only the first member was called; the round ended on its budget with the other two pending.
+    expect(calls).toEqual(["M1"]);
+    expect(outcome.evidence.attendance).toEqual([
+      {
+        round: "extraction",
+        ended: "budget",
+        absent: [],
+        pending: ["M2", "M3"],
+      },
+      { round: "prepare", ended: "quorum", absent: [], pending: ["M3"] },
+      { round: "approval", ended: "quorum", absent: [], pending: ["M3"] },
+    ]);
+    expect(
+      outcome.evidence.acceptedViews.map((view) => view.header.readerId),
+    ).toEqual(["M1"]);
+    expect(events.filter((event) => event.type === "member-absent")).toEqual(
+      [],
+    );
+    expectNoNegativeDuration(events, operations);
   });
 });

@@ -79,8 +79,8 @@ describe("Abort when a quorum does not form", () => {
     expect(outcome.evidence.failedDecisions[0].endorsements).toHaveLength(1);
     expect(outcome.evidence.commitRecord).toBeNull();
 
-    // The target escrow was never armed: staged state stays inert.
-    expect(await fixture.target.isArmed()).toBe(false);
+    // The target escrow was never prepared: staged state stays inert.
+    expect(await fixture.target.isPrepared()).toBe(false);
     expect(await fixture.target.activationCount()).toBe(0);
     expect(await fixture.target.finalState()).toBeNull();
 
@@ -137,7 +137,7 @@ describe("Abort when a quorum does not form", () => {
     // the run never reaches the target.
     expect(outcome.evidence.dStarDigest).toBeNull();
     expect(outcome.evidence.commitRecord).toBeNull();
-    expect(await fixture.target.isArmed()).toBe(false);
+    expect(await fixture.target.isPrepared()).toBe(false);
     expect(judgeBlame(outcome.evidence, fixture.pubKeyring).size).toBe(0);
   });
 });

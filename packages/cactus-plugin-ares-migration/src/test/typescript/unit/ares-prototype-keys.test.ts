@@ -266,7 +266,13 @@ describe("The escrow and the simulated ledgers hold such keys", () => {
       SCOPE.map((key) => ({ layer: 0, key, value: valueOf(key) })),
     );
     for (const memberId of ESCROW_COMMITTEE.slice(0, ESCROW_QUORUM)) {
-      await target.arm(memberId, C_STAR, tree.root, tree.leafCount, tree.depth);
+      await target.prepare(
+        memberId,
+        C_STAR,
+        tree.root,
+        tree.leafCount,
+        tree.depth,
+      );
     }
     for (const transaction of tree.transactions) {
       await target.stage(C_STAR, tree.root, transaction);

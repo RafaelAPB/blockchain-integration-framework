@@ -1,10 +1,10 @@
 /*
  * The migration escrow on an EVM node, through its JSON-RPC interface and
- * without an account library: deploy the Solidity escrow, call its four
- * entry points with legacy transactions, read its views with eth_call, and
- * take every cost from the receipt of the transaction.
+ * without an account library: deploy the Solidity escrow, call its entry
+ * points with legacy transactions, read its views with eth_call, and take
+ * every cost from the receipt of the transaction.
  *
- * The callers hold the keys: a member arms and approves with its own key, a
+ * The callers hold the keys: a member prepares and approves with its own key, a
  * writer stages with a writer's key. This class signs and sends what a
  * caller asks for; it keeps no key.
  *
@@ -26,35 +26,51 @@
  * discipline is EvmTransactionReverted. Anything else - a require(string)
  * of the contract, a Panic, data that decodes to nothing - is EvmRevert, a
  * failure of the transport or of the deployment, never of the discipline.
+ *
+ * The client keeps what it sent: the bytes of calldata of every
+ * transaction, by the hash the node took it under (calldataBytesOf), so
+ * that a report counts them without asking the node.
+ *
+ * Views read one by one are a request each. A caller that reads many that
+ * depend on nothing, every one at a block, sends them in batches (views):
+ * `readBatchSize` in one request at most. The node answers the requests of
+ * one batch together, so none of them may depend on the answer of another.
  */
 
-import { ESCROW_VIOLATIONS, EscrowViolationName } from "../../escrow-rules";
+import {
+  ESCROW_VIOLATIONS,
+  EscrowViolationName,
+  StagedPlanBatch,
+} from "../../escrow-rules";
 import { encodeCall } from "./abi";
 import { keccak256Hashing } from "../../hashing";
 import {
-  ArmedTupleOnChain,
+  PreparedTupleOnChain,
   CommitRecordOnChain,
   ESCROW_SIGNATURES,
   EscrowPhaseOnChain,
   StagedEntryOnChain,
   decodeAddressList,
-  decodeArmedTuple,
   decodeBool,
   decodeBytes,
   decodeCommitRecord,
+  decodeGranularity,
   decodePhase,
+  decodePreparedTuple,
   decodeStagedEntry,
   decodeUint,
   encodeApprove,
-  encodeArm,
-  encodeArms,
+  encodeClaim,
+  encodePrepare,
+  encodePreparers,
   encodeCommit,
   encodeDeployment,
   encodeStage,
+  encodeStageBatch,
   encodeStagedGet,
   encodeView,
 } from "./escrow-calls";
-import { bytesToHex, hexToBytes, normalizeAddress } from "./hex";
+import { bytesToHex, hexToBytes, normalizeAddress, toQuantity } from "./hex";
 import {
   JsonRpcClient,
   JsonRpcClientOptions,
@@ -68,7 +84,7 @@ import {
   contractAddress,
   signLegacyTransaction,
 } from "./legacy-transaction";
-import { StagedPlanTransaction } from "../../plan-digest";
+import { StagedCall } from "../../target-ledger";
 
 /** A key holder: its address and the key it signs with. */
 export interface EvmSigner {
@@ -168,6 +184,13 @@ export interface JsonRpcEscrowOptions extends JsonRpcClientOptions {
   readonly receiptPauseMs?: number;
   /** The pause between attempts, as a function (setTimeout by default). */
   readonly pause?: (ms: number) => Promise<void>;
+  /**
+   * How many views one request to the node carries when many are read
+   * together (views), at most; one when omitted, a request per view. A
+   * node that answers a batch as it pleases makes every view of the batch
+   * a read of its own: the caller sees to it that none depends on another.
+   */
+  readonly readBatchSize?: number;
 }
 
 const DEFAULT_RECEIPT_ATTEMPTS = 200;
@@ -304,10 +327,18 @@ export class JsonRpcEscrow {
   private readonly pause: (ms: number) => Promise<void>;
   /** The next free nonce of each signer that sent through this client. */
   private readonly nextNonce = new Map<string, bigint>();
-  /** The block hash of the last receipt taken as final; views read at it. */
+  /**
+   * The highest block a receipt taken as final reached, and its hash; views
+   * read at it. The transactions sent together are awaited together and
+   * settle in any order, so the highest one is kept, not the last to settle.
+   */
   private confirmedBlock: string | null = null;
+  private confirmedBlockNumber: bigint | null = null;
   private chainChecked = false;
   private cachedGasPrice: bigint | undefined;
+  private readonly readBatchSize: number;
+  /** The bytes of calldata of the transactions sent through this client, by the hash the node took them under. */
+  private readonly calldataBytes = new Map<string, number>();
 
   constructor(options: JsonRpcEscrowOptions) {
     this.rpc = new JsonRpcClient(options);
@@ -320,6 +351,23 @@ export class JsonRpcEscrow {
     this.pause =
       options.pause ??
       ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    const readBatchSize = options.readBatchSize ?? 1;
+    if (!Number.isInteger(readBatchSize) || readBatchSize < 1) {
+      throw new Error(
+        "evm: the size of a batch of views is an integer of at least one",
+      );
+    }
+    this.readBatchSize = readBatchSize;
+  }
+
+  /**
+   * The bytes of calldata of a transaction sent through this client, by the
+   * hash the node took it under: what crossed the wire to the contract,
+   * the four bytes of its selector included. Null for a transaction some
+   * other client sent.
+   */
+  calldataBytesOf(hash: string): number | null {
+    return this.calldataBytes.get(hash) ?? null;
   }
 
   /**
@@ -343,20 +391,71 @@ export class JsonRpcEscrow {
     this.chainChecked = true;
   }
 
-  /** The block a view reads: that of the last receipt taken as final, else the latest. */
+  /** The block a view reads: that of the highest receipt taken as final, else the latest. */
   private viewBlock(): string {
     return this.confirmedBlock ?? "latest";
   }
 
-  /** Reads a view of a contract, at the block of the last receipt taken as final. */
+  /** Reads a view of a contract, at the block of the highest receipt taken as final. */
   async call(to: string, data: Uint8Array): Promise<Uint8Array> {
+    return this.callAt(to, data, this.viewBlock());
+  }
+
+  /**
+   * Reads a view of a contract at a block: the state the node holds for
+   * that block, named by its number or by its hash. A block reads the state
+   * as it stood when the block was the latest; without one, the latest is
+   * read.
+   */
+  async callAt(
+    to: string,
+    data: Uint8Array,
+    block?: number | string,
+  ): Promise<Uint8Array> {
+    const tag =
+      block === undefined
+        ? "latest"
+        : typeof block === "number"
+          ? toQuantity(BigInt(block))
+          : block;
     return bytesOf(
       await this.rpc.call("eth_call", [
         { to: normalizeAddress(to), data: bytesToHex(data) },
-        this.viewBlock(),
+        tag,
       ]),
       "the result of the call",
     );
+  }
+
+  /**
+   * Reads views of the contract in the order given, every one at the block
+   * of the highest receipt taken as final, as call() reads one. A request a
+   * view while the batch is one (the default): each is asked for and
+   * answered before the next, as call() does. Else in requests of `size`
+   * views at most, the readBatchSize of the client unless given. The node
+   * answers the views of one request together, so each is read on its own:
+   * none may be a view the answer of another is needed to ask for.
+   */
+  async views(
+    to: string,
+    calls: readonly Uint8Array[],
+    size: number = this.readBatchSize,
+  ): Promise<Uint8Array[]> {
+    const recipient = normalizeAddress(to);
+    const tag = this.viewBlock();
+    const reads = calls.map((data) => ({
+      method: "eth_call",
+      params: [{ to: recipient, data: bytesToHex(data) }, tag],
+    }));
+    const results: unknown[] = [];
+    if (size <= 1) {
+      for (const read of reads) {
+        results.push(await this.rpc.call<unknown>(read.method, read.params));
+      }
+    } else {
+      results.push(...(await this.rpc.callBatch<unknown>(reads, size)));
+    }
+    return results.map((result) => bytesOf(result, "the result of the call"));
   }
 
   /** The code deployed at an address. */
@@ -492,6 +591,7 @@ export class JsonRpcEscrow {
           signer.privateKey,
         );
         await this.broadcast(resigned.raw, resigned.hash);
+        this.calldataBytes.set(resigned.hash, data.length);
         return {
           hash: resigned.hash,
           nonce,
@@ -500,6 +600,7 @@ export class JsonRpcEscrow {
       }
       throw error;
     }
+    this.calldataBytes.set(signed.hash, data.length);
     return {
       hash: signed.hash,
       nonce,
@@ -614,8 +715,15 @@ export class JsonRpcEscrow {
       throw await this.revertOf(hash, to, data, signer, receipt);
     }
     await this.confirm(receipt, hash);
-    // Views read from here on at the block of this receipt.
-    this.confirmedBlock = receipt.blockHash;
+    // Views read from here on at the highest block reached: a receipt that
+    // settles after a later one does not take the reads back.
+    if (
+      this.confirmedBlockNumber === null ||
+      receipt.blockNumber > this.confirmedBlockNumber
+    ) {
+      this.confirmedBlockNumber = receipt.blockNumber;
+      this.confirmedBlock = receipt.blockHash;
+    }
     return receipt;
   }
 
@@ -657,7 +765,11 @@ export class JsonRpcEscrow {
     }
   }
 
-  /** Replays a reverted call and reads its reason off the data it reverts with. */
+  /**
+   * Replays a reverted call and reads its reason off the data it reverts
+   * with. A creation is replayed without a recipient: the call creates, and
+   * reverts as the transaction did.
+   */
   private async revertOf(
     hash: string,
     to: string | null,
@@ -670,17 +782,17 @@ export class JsonRpcEscrow {
       new Uint8Array(),
       receipt,
     );
-    if (to === null) {
-      return unknown;
-    }
     let raw: Uint8Array | null = null;
     try {
+      const request: Record<string, string> = {
+        from: normalizeAddress(signer.address),
+        data: bytesToHex(data),
+      };
+      if (to !== null) {
+        request.to = normalizeAddress(to);
+      }
       const replay: unknown = await this.rpc.call("eth_call", [
-        {
-          from: normalizeAddress(signer.address),
-          to: normalizeAddress(to),
-          data: bytesToHex(data),
-        },
+        request,
         "latest",
       ]);
       if (typeof replay === "string") {
@@ -721,17 +833,21 @@ export class JsonRpcEscrow {
     return { address: expected, receipt };
   }
 
-  /** Deploys the escrow with a committee and a quorum; returns its address and the receipt. */
+  /**
+   * Deploys the escrow with a committee, a quorum and the code of the
+   * granularity it stores; returns its address and the receipt.
+   */
   async deploy(
     deployer: EvmSigner,
     creationCode: Uint8Array,
     members: readonly string[],
     quorum: number,
+    granularityCode: number,
   ): Promise<{ readonly address: string; readonly receipt: EvmReceipt }> {
     const sent = await this.signAndSend(
       deployer,
       null,
-      encodeDeployment(creationCode, members, quorum),
+      encodeDeployment(creationCode, members, quorum, granularityCode),
     );
     const receipt = await sent.receipt;
     const expected = contractAddress(deployer.address, sent.nonce);
@@ -743,10 +859,10 @@ export class JsonRpcEscrow {
     return { address: expected, receipt };
   }
 
-  // ---- the four entry points -----------------------------------------------
+  // ---- the entry points ------------------------------------------------------
 
-  /** arm(c*, d*, leafCount, depth), by a member. */
-  arm(
+  /** prepare(c*, d*, leafCount, depth), by a member. */
+  prepare(
     member: EvmSigner,
     escrow: string,
     cStar: Uint8Array,
@@ -754,7 +870,11 @@ export class JsonRpcEscrow {
     leafCount: number,
     depth: number,
   ): Promise<EvmReceipt> {
-    return this.send(member, escrow, encodeArm(cStar, dStar, leafCount, depth));
+    return this.send(
+      member,
+      escrow,
+      encodePrepare(cStar, dStar, leafCount, depth),
+    );
   }
 
   /** stage(c*, d*, index, layer, key, value, proof), by anyone; the receipt is awaited where it is needed. */
@@ -763,7 +883,7 @@ export class JsonRpcEscrow {
     escrow: string,
     cStar: Uint8Array,
     dStar: Uint8Array,
-    transaction: StagedPlanTransaction,
+    transaction: StagedCall,
     key: Uint8Array,
     value: Uint8Array,
     gasLimit?: bigint,
@@ -784,6 +904,53 @@ export class JsonRpcEscrow {
     );
   }
 
+  /**
+   * stageBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof),
+   * by anyone: a block of entries with one proof, each entry at digest the
+   * body its leaf hashes. Submitted like a stage: the receipt is awaited
+   * where it is needed.
+   */
+  stageBatch(
+    writer: EvmSigner,
+    escrow: string,
+    cStar: Uint8Array,
+    dStar: Uint8Array,
+    batch: StagedPlanBatch,
+    gasLimit?: bigint,
+  ): Promise<EvmSubmission> {
+    return this.submit(
+      writer,
+      escrow,
+      encodeStageBatch(cStar, dStar, batch),
+      gasLimit,
+    );
+  }
+
+  /** claim(c*, d*, index, layer, key, value, proof), by the user of the entry, after the commit. */
+  claim(
+    writer: EvmSigner,
+    escrow: string,
+    cStar: Uint8Array,
+    dStar: Uint8Array,
+    transaction: StagedCall,
+    key: Uint8Array,
+    value: Uint8Array,
+  ): Promise<EvmReceipt> {
+    return this.send(
+      writer,
+      escrow,
+      encodeClaim(
+        cStar,
+        dStar,
+        transaction.index,
+        transaction.layer,
+        key,
+        value,
+        transaction.proof.map(hexToBytes),
+      ),
+    );
+  }
+
   /** approve(c*, d*), by a member with its own key. */
   approve(
     member: EvmSigner,
@@ -801,18 +968,41 @@ export class JsonRpcEscrow {
 
   // ---- the views -------------------------------------------------------------
 
-  /** `phase()`: 0 open, 1 armed, 2 committed. */
+  /** `phase()`: 0 open, 1 prepared, 2 committed. */
   phase(escrow: string): Promise<EscrowPhaseOnChain> {
     return this.view(escrow, ESCROW_SIGNATURES.phase, decodePhase);
   }
 
-  /** `armedTuple()`: the tuple the escrow was armed with; zeros before that. */
-  armedTuple(escrow: string): Promise<ArmedTupleOnChain> {
-    return this.view(escrow, ESCROW_SIGNATURES.armedTuple, decodeArmedTuple);
+  /** `granularity()`: the value of the contract's enum Granularity. */
+  granularity(escrow: string): Promise<number> {
+    return this.view(escrow, ESCROW_SIGNATURES.granularity, decodeGranularity);
   }
 
-  /** `arms(c*, d*, leafCount, depth)`: the members that armed the tuple, in order. */
-  arms(
+  /** `claimedCount()` */
+  claimedCount(escrow: string): Promise<bigint> {
+    return this.view(escrow, ESCROW_SIGNATURES.claimedCount, decodeUint);
+  }
+
+  /** `isClaimed(i)` */
+  isClaimed(escrow: string, leafIndex: number): Promise<boolean> {
+    return this.view(
+      escrow,
+      encodeCall(ESCROW_SIGNATURES.isClaimed, [BigInt(leafIndex)]),
+      decodeBool,
+    );
+  }
+
+  /** `preparedTuple()`: the tuple the escrow was prepared with; zeros before that. */
+  preparedTuple(escrow: string): Promise<PreparedTupleOnChain> {
+    return this.view(
+      escrow,
+      ESCROW_SIGNATURES.preparedTuple,
+      decodePreparedTuple,
+    );
+  }
+
+  /** `preparers(c*, d*, leafCount, depth)`: the members that prepared the tuple, in order. */
+  preparers(
     escrow: string,
     cStar: Uint8Array,
     dStar: Uint8Array,
@@ -821,7 +1011,7 @@ export class JsonRpcEscrow {
   ): Promise<string[]> {
     return this.view(
       escrow,
-      encodeArms(cStar, dStar, leafCount, depth),
+      encodePreparers(cStar, dStar, leafCount, depth),
       decodeAddressList,
     );
   }
@@ -831,14 +1021,14 @@ export class JsonRpcEscrow {
     return this.view(escrow, ESCROW_SIGNATURES.committee, decodeAddressList);
   }
 
-  /** `approvalQuorum()`: the distinct arms that arm the escrow, and approvals a commit needs. */
+  /** `approvalQuorum()`: the distinct prepares that prepare the escrow, and approvals a commit needs. */
   approvalQuorum(escrow: string): Promise<bigint> {
     return this.view(escrow, ESCROW_SIGNATURES.approvalQuorum, decodeUint);
   }
 
-  /** `isArmed()` */
-  isArmed(escrow: string): Promise<boolean> {
-    return this.view(escrow, ESCROW_SIGNATURES.isArmed, decodeBool);
+  /** `isPrepared()` */
+  isPrepared(escrow: string): Promise<boolean> {
+    return this.view(escrow, ESCROW_SIGNATURES.isPrepared, decodeBool);
   }
 
   /** `isCommitted()` */

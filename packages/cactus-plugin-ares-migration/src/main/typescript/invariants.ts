@@ -8,7 +8,7 @@
  *     from cfg and every quorum-endorsed decision in D is bound to it;
  *   - escrow discipline (Section 3.5 TCB): activation is exactly-once,
  *     committed ⟺ commit record present, staged state never readable as
- *     final before the commit, a committed escrow was armed with the
+ *     final before the commit, a committed escrow was prepared with the
  *     endorsed pair and the size of the plan, by the quorum of distinct
  *     members that endorsed both digests, its approvals are distinct
  *     committee members, and it committed on the quorum of them;
@@ -22,8 +22,9 @@
  *     evidence's accepted views and D reproduces the recorded (view*, c*)
  *     exactly - or aborts when the run has no consolidated view;
  *   - the delivered state of a committed run is the consolidated view, each
- *     value under the key the identity map maps its key to, as the escrow
- *     holds it and as the evidence carries it;
+ *     entry under the key the identity map maps its key to, in the form the
+ *     migration granularity prescribes, as the escrow holds it and as the
+ *     evidence carries it;
  *   - coherence of the per-member state machines and of the judge's
  *     violation predicates and escrow findings for the observed run outcome:
  *     on a committed run the judge's verdict is clean.
@@ -37,12 +38,12 @@
  * the live ledger port.
  */
 
-import { AresConfig, digestConfig } from "./ares-cfg";
+import { AresConfig, configuredGranularityOf, digestConfig } from "./ares-cfg";
 import { Endorsement, PublicKeyring, evaluateEndorsements } from "./crypto";
 import { EvidenceBundle, judgeReport } from "./judge";
 import { decisionRecordDigest } from "./conflict";
 import { MergeAbortedError, mergeViews } from "./merge";
-import { targetKeyOf } from "./plan";
+import { deliveredValueOf, targetKeyOf } from "./plan";
 import { EscrowSnapshot, escrowLabelOf } from "./target-ledger";
 import { MemberStateMachine, MemberPhase } from "./state-machine";
 
@@ -195,31 +196,41 @@ export function checkInvariants(runState: AresRunState): void {
         `ESCROW: committed escrow must have activated exactly once (got ${activations})`,
       );
     }
-    if (escrow.isArmed && escrow.isCommitted) {
-      violations.push("ESCROW: the escrow reports itself armed and committed");
-    }
-    // arm records the endorsed pair and the size of the plan; a committed
-    // escrow was armed.
-    const armed = escrow.leafCount > 0;
-    if (escrow.isArmed && !armed) {
+    if (escrow.isPrepared && escrow.isCommitted) {
       violations.push(
-        "ESCROW: an armed escrow holds the number of the plan's transactions",
+        "ESCROW: the escrow reports itself prepared and committed",
       );
     }
-    if (escrow.isCommitted && !armed) {
-      violations.push("ESCROW: committed escrow was never armed");
+    // prepare records the endorsed pair and the size of the plan; a committed
+    // escrow was prepared.
+    const prepared = escrow.leafCount > 0;
+    if (escrow.isPrepared && !prepared) {
+      violations.push(
+        "ESCROW: an prepared escrow holds the number of the plan's transactions",
+      );
+    }
+    if (escrow.isCommitted && !prepared) {
+      violations.push("ESCROW: committed escrow was never prepared");
     }
     if (!escrow.isCommitted && escrow.finalState !== null) {
       violations.push(
         "ESCROW: staged state is readable as final state before the commit",
       );
     }
-    if (escrow.stagedCount !== escrow.stagedEntries.length) {
+    // Every staged leaf holds an entry at packed and digest; at packed digest
+    // it holds a bit, and its entry is the claim of its user.
+    if (escrow.migrationGranularity === "packed-digest") {
+      if (escrow.stagedEntries.length > escrow.stagedCount) {
+        violations.push(
+          `ESCROW: the escrow holds ${escrow.stagedEntries.length} entries for ${escrow.stagedCount} staged leaves`,
+        );
+      }
+    } else if (escrow.stagedCount !== escrow.stagedEntries.length) {
       violations.push(
         `ESCROW: staged count (${escrow.stagedCount}) disagrees with the staged transactions (${escrow.stagedEntries.length})`,
       );
     }
-    if (armed) {
+    if (prepared) {
       if (
         evidence.cStarDigest === null ||
         evidence.dStarDigest === null ||
@@ -227,7 +238,7 @@ export function checkInvariants(runState: AresRunState): void {
         escrow.dStar !== escrowLabelOf(evidence.dStarDigest)
       ) {
         violations.push(
-          "ESCROW: the escrow is armed with a pair that is not the endorsed (c*, d*)",
+          "ESCROW: the escrow is prepared with a pair that is not the endorsed (c*, d*)",
         );
       }
     }
@@ -243,7 +254,7 @@ export function checkInvariants(runState: AresRunState): void {
       } else {
         if (held.cStar !== escrow.cStar || held.dStar !== escrow.dStar) {
           violations.push(
-            "ESCROW: the commit record the escrow holds names a pair other than the one it is armed with",
+            "ESCROW: the commit record the escrow holds names a pair other than the one it is prepared with",
           );
         }
         if (held.transactionCount !== escrow.leafCount) {
@@ -271,31 +282,31 @@ export function checkInvariants(runState: AresRunState): void {
         );
       }
     }
-    // Arming is an act of the quorum: the arms of the armed tuple are
+    // Preparing is an act of the quorum: the prepares of the prepared tuple are
     // distinct members of the committee that validly endorsed both digests,
     // and they reach the quorum.
-    if (new Set(escrow.arms).size !== escrow.arms.length) {
-      violations.push("ESCROW: an arm is recorded twice on the escrow");
+    if (new Set(escrow.preparers).size !== escrow.preparers.length) {
+      violations.push("ESCROW: an prepare is recorded twice on the escrow");
     }
-    for (const arm of escrow.arms) {
-      if (!committee.has(arm)) {
+    for (const prepare of escrow.preparers) {
+      if (!committee.has(prepare)) {
         violations.push(
-          `INV4: the escrow records an arm of ${arm}, who is not in cfg.committee`,
+          `INV4: the escrow records an prepare of ${prepare}, who is not in cfg.committee`,
         );
       } else if (
         cStarEndorsers === null ||
         dStarEndorsers === null ||
-        !cStarEndorsers.has(arm) ||
-        !dStarEndorsers.has(arm)
+        !cStarEndorsers.has(prepare) ||
+        !dStarEndorsers.has(prepare)
       ) {
         violations.push(
-          `INV4: ${arm} armed the escrow with (c*, d*) without a valid endorsement of both digests`,
+          `INV4: ${prepare} prepared the escrow with (c*, d*) without a valid endorsement of both digests`,
         );
       }
     }
-    if (armed && escrow.arms.length < quorum) {
+    if (prepared && escrow.preparers.length < quorum) {
       violations.push(
-        `ESCROW: the escrow is armed on ${escrow.arms.length} arms, quorum Q_e = ${quorum}`,
+        `ESCROW: the escrow is prepared on ${escrow.preparers.length} prepares, quorum Q_e = ${quorum}`,
       );
     }
     // Invariant 4 on the escrow: one approval per member, each from a member
@@ -359,16 +370,24 @@ export function checkInvariants(runState: AresRunState): void {
 
   // ---- The delivered state is the consolidated view ------------------------
   // Soundness, completeness and fairness of what the target holds: a
-  // committed run delivered exactly view*, each value under the key the
-  // identity map maps its key to. Read off the escrow itself, and off the
-  // state the evidence carries.
+  // committed run delivered exactly view*, under the key the identity map
+  // maps its key to, in the form the migration granularity prescribes: the
+  // value at packed, its digest at digest, and at packed digest nothing
+  // until the user claims the entry. Read off the escrow itself, and off
+  // the state the evidence carries.
   if (committed && evidence.consolidatedView !== null) {
-    const expected = new Map(
-      evidence.consolidatedView.entries.map((entry) => [
-        targetKeyOf(cfg, entry.key),
-        entry.value,
-      ]),
-    );
+    const granularity = configuredGranularityOf(cfg);
+    const expected = new Map<string, string>();
+    for (const [layer, entry] of evidence.consolidatedView.entries.entries()) {
+      const key = targetKeyOf(cfg, entry.key);
+      const value = deliveredValueOf(
+        { layer, key, value: entry.value },
+        granularity,
+      );
+      if (value !== undefined) {
+        expected.set(key, value);
+      }
+    }
     if (evidence.finalTargetState === null) {
       violations.push("STATE: a committed run carries no delivered state");
     } else {

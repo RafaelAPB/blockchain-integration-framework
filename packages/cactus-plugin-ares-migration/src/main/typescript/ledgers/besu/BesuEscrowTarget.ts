@@ -1,20 +1,32 @@
 /*
- * BesuEscrowTarget: ITargetLedger over the AresEscrow contract (arm, stage,
- * approve and commit SEND transactions with the contract's arguments; the
- * escrow's views as CALLs). The discipline is the contract's own, the same
- * rules the protocol core applies: a revert reaches the core as an
- * EscrowDisciplineError, so its fail-closed migration path stays exact.
- * Every method awaits the facade it fronts, asynchronous like the port it
- * implements.
+ * BesuEscrowTarget: ITargetLedger over the AresEscrow contract (prepare, stage,
+ * stageBatch, claim, approve and commit SEND transactions with the contract's
+ * arguments; the escrow's views as CALLs). The discipline is the contract's
+ * own, the same rules the protocol core applies: a revert reaches the core
+ * as an EscrowDisciplineError, so its fail-closed migration path stays
+ * exact. Every method awaits the facade it fronts, asynchronous like the
+ * port it implements.
  *
- * Arm and approve are submitted in the name of the member that arms or
- * approves (the request carries its id as the signer); the commit takes no
- * argument, since the contract verifies nothing it cannot read itself.
+ * Prepare and approve are submitted in the name of the member that prepares
+ * or approves (the request carries its id as the signer); the commit takes
+ * no argument, since the contract verifies nothing it cannot read itself;
+ * the claim is the user's, after the commit.
  */
 
-import { ArmedPair, ITargetLedger } from "../../target-ledger";
-import { EscrowCommitRecord, EscrowEntry } from "../../escrow-rules";
-import { StagedPlanTransaction } from "../../plan-digest";
+import {
+  EscrowEntryPoint,
+  EscrowReceipt,
+  ITargetLedger,
+  PreparedPair,
+  StagedCall,
+} from "../../target-ledger";
+import {
+  EscrowCommitRecord,
+  EscrowEntry,
+  EscrowGranularity,
+  StagedPlanBatch,
+  granularityOfCode,
+} from "../../escrow-rules";
 import { KvContractDeployment } from "../adapter-registry";
 import { IBesuLedgerFacade } from "./besu-client";
 
@@ -23,8 +35,8 @@ export interface BesuEscrowTargetOptions {
   readonly deployment: KvContractDeployment;
 }
 
-/** The tuple the contract's `armedTuple()` view reports. */
-interface ArmedTuple {
+/** The tuple the contract's `preparedTuple()` view reports. */
+interface PreparedTuple {
   readonly cStar: string;
   readonly dStar: string;
   readonly leafCount: number;
@@ -36,6 +48,8 @@ export class BesuEscrowTarget implements ITargetLedger {
   private readonly facade: IBesuLedgerFacade;
   private readonly deployment: KvContractDeployment;
   private lastCommitTxHash: string | null = null;
+  /** The listeners of the run's operation log: one report per transaction the facade answers for. */
+  private readonly receiptListeners: ((receipt: EscrowReceipt) => void)[] = [];
 
   constructor(options: BesuEscrowTargetOptions) {
     this.facade = options.facade;
@@ -43,8 +57,8 @@ export class BesuEscrowTarget implements ITargetLedger {
     this.ledgerId = options.facade.ledgerId;
   }
 
-  /** arm(c*, d*, leafCount, depth), in the name of the member that arms. */
-  public async arm(
+  /** prepare(c*, d*, leafCount, depth), in the name of the member that prepares. */
+  public async prepare(
     memberId: string,
     cStar: string,
     dStar: string,
@@ -52,7 +66,7 @@ export class BesuEscrowTarget implements ITargetLedger {
     depth: number,
   ): Promise<void> {
     await this.send(
-      "arm",
+      "prepare",
       [cStar, dStar, String(leafCount), String(depth)],
       memberId,
     );
@@ -62,9 +76,43 @@ export class BesuEscrowTarget implements ITargetLedger {
   public async stage(
     cStar: string,
     dStar: string,
-    transaction: StagedPlanTransaction,
+    transaction: StagedCall,
   ): Promise<void> {
     await this.send("stage", [
+      cStar,
+      dStar,
+      String(transaction.index),
+      String(transaction.layer),
+      transaction.key,
+      transaction.value,
+      JSON.stringify(transaction.proof),
+    ]);
+  }
+
+  /** stageBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof), by anyone: one block of entries with one proof. */
+  public async stageBatch(
+    cStar: string,
+    dStar: string,
+    batch: StagedPlanBatch,
+  ): Promise<void> {
+    await this.send("stageBatch", [
+      cStar,
+      dStar,
+      String(batch.firstIndex),
+      String(batch.blockSize),
+      batch.blockRoot,
+      JSON.stringify(batch.entries),
+      JSON.stringify(batch.proof),
+    ]);
+  }
+
+  /** claim(c*, d*, leafIndex, layer, key, value, proof), by the user of the entry, after the commit. */
+  public async claim(
+    cStar: string,
+    dStar: string,
+    transaction: StagedCall,
+  ): Promise<void> {
+    await this.send("claim", [
       cStar,
       dStar,
       String(transaction.index),
@@ -92,14 +140,14 @@ export class BesuEscrowTarget implements ITargetLedger {
     await this.send("commit", []);
   }
 
-  /** The members that armed the tuple, in order. */
-  public async arms(
+  /** The members that prepared the tuple, in order. */
+  public async preparers(
     cStar: string,
     dStar: string,
     leafCount: number,
     depth: number,
   ): Promise<readonly string[]> {
-    const output = await this.call("arms", [
+    const output = await this.call("preparers", [
       cStar,
       dStar,
       String(leafCount),
@@ -108,17 +156,17 @@ export class BesuEscrowTarget implements ITargetLedger {
     return JSON.parse(output) as readonly string[];
   }
 
-  public async armedPair(): Promise<ArmedPair> {
-    const tuple = await this.armedTuple();
+  public async preparedPair(): Promise<PreparedPair> {
+    const tuple = await this.preparedTuple();
     return { cStar: tuple.cStar, dStar: tuple.dStar };
   }
 
   public async leafCount(): Promise<number> {
-    return (await this.armedTuple()).leafCount;
+    return (await this.preparedTuple()).leafCount;
   }
 
   public async depth(): Promise<number> {
-    return (await this.armedTuple()).depth;
+    return (await this.preparedTuple()).depth;
   }
 
   public async stagedCount(): Promise<number> {
@@ -127,6 +175,21 @@ export class BesuEscrowTarget implements ITargetLedger {
 
   public async isStaged(leafIndex: number): Promise<boolean> {
     return (await this.call("isStaged", [String(leafIndex)])) === "true";
+  }
+
+  /** What the escrow stores for each entry, as its `granularity()` view names it. */
+  public async migrationGranularity(): Promise<EscrowGranularity> {
+    return granularityOfCode(
+      this.readCount(await this.call("granularity"), "granularity"),
+    );
+  }
+
+  public async claimedCount(): Promise<number> {
+    return this.readCount(await this.call("claimedCount"), "claimedCount");
+  }
+
+  public async isClaimed(leafIndex: number): Promise<boolean> {
+    return (await this.call("isClaimed", [String(leafIndex)])) === "true";
   }
 
   public async fullyStaged(): Promise<boolean> {
@@ -161,9 +224,15 @@ export class BesuEscrowTarget implements ITargetLedger {
   /** The staged transactions, by leaf index. */
   public async stagedEntries(): Promise<readonly EscrowEntry[]> {
     const leafCount = await this.leafCount();
+    // A staged leaf of packed digest holds a bit only: its entry is the
+    // user's claim.
+    const claimedOnly = (await this.migrationGranularity()) === "packed-digest";
     const staged: EscrowEntry[] = [];
     for (let index = 0; index < leafCount; index += 1) {
-      if (await this.isStaged(index)) {
+      const held = claimedOnly
+        ? await this.isClaimed(index)
+        : await this.isStaged(index);
+      if (held) {
         const output = await this.call("stagedEntry", [String(index)]);
         staged.push(JSON.parse(output) as EscrowEntry);
       }
@@ -171,8 +240,8 @@ export class BesuEscrowTarget implements ITargetLedger {
     return staged;
   }
 
-  public async isArmed(): Promise<boolean> {
-    return (await this.call("isArmed")) === "true";
+  public async isPrepared(): Promise<boolean> {
+    return (await this.call("isPrepared")) === "true";
   }
 
   public async isCommitted(): Promise<boolean> {
@@ -192,8 +261,17 @@ export class BesuEscrowTarget implements ITargetLedger {
     return this.lastCommitTxHash;
   }
 
-  private async armedTuple(): Promise<ArmedTuple> {
-    return JSON.parse(await this.call("armedTuple")) as ArmedTuple;
+  /**
+   * Hands over every transaction sent to the escrow as the facade answers
+   * for it, with the gas the facade reports: a transaction of a simulated
+   * ledger settles at once, so its receipt is handed over as it is sent.
+   */
+  public onReceipt(listener: (receipt: EscrowReceipt) => void): void {
+    this.receiptListeners.push(listener);
+  }
+
+  private async preparedTuple(): Promise<PreparedTuple> {
+    return JSON.parse(await this.call("preparedTuple")) as PreparedTuple;
   }
 
   /**
@@ -203,7 +281,7 @@ export class BesuEscrowTarget implements ITargetLedger {
    * or of the connector, not of the discipline: it surfaces as it is.
    */
   private async send(
-    method: string,
+    method: EscrowEntryPoint,
     params: readonly string[],
     signer?: string,
   ): Promise<void> {
@@ -217,6 +295,21 @@ export class BesuEscrowTarget implements ITargetLedger {
     });
     if (method === "commit") {
       this.lastCommitTxHash = response.transactionHash ?? null;
+    }
+    // The transaction's receipt reaches the listeners as the facade reports
+    // it; a facade that names no transaction reports none.
+    if (response.transactionHash !== undefined) {
+      const receipt: EscrowReceipt = {
+        entryPoint: method,
+        transactionHash: response.transactionHash,
+        status: "mined",
+        ...(response.gasUsed === undefined
+          ? {}
+          : { gasUsed: response.gasUsed }),
+      };
+      for (const listener of this.receiptListeners) {
+        listener(receipt);
+      }
     }
   }
 

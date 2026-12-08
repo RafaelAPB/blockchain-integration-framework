@@ -13,7 +13,9 @@ import {AresEscrow} from "../../main/typescript/contracts/AresEscrow.sol";
  *
  * Each plan is read from its byte string (see escrow-fixture.ts for the
  * format), not from the JSON fields, because the JSON reader of Foundry
- * turns strings that look like numbers or like hex into numbers.
+ * turns strings that look like numbers or like hex into numbers. Its blocks
+ * come with it: the roots and proofs the core computed for staging at digest
+ * and packed digest, where one block is one node of the plan tree.
  *
  * The suite needs no library: the assertions and the cheat-code interface
  * it uses are declared below.
@@ -25,6 +27,8 @@ interface Vm {
     function stopPrank() external;
     function expectRevert(bytes4 revertData) external;
     function expectRevert() external;
+    function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData) external;
+    function roll(uint256 blockNumber) external;
     function addr(uint256 privateKey) external returns (address);
     function readFile(string memory path) external view returns (string memory);
     function parseJson(string memory json, string memory key) external pure returns (bytes memory);
@@ -85,6 +89,14 @@ contract AresEscrowTest is Test {
         bytes32[] proof;
     }
 
+    /** One block of the plan: an aligned and complete subtree, staged with one proof. */
+    struct Batch {
+        uint256 firstIndex;
+        uint256 blockSize;
+        bytes32 blockRoot;
+        bytes32[] proof;
+    }
+
     struct Case {
         string name;
         bytes32 cStar;
@@ -92,6 +104,7 @@ contract AresEscrowTest is Test {
         uint256 leafCount;
         uint256 depth;
         StagedTx[] txs;
+        Batch[] batches;
     }
 
     string internal fixtureJson;
@@ -138,11 +151,11 @@ contract AresEscrowTest is Test {
 
     // ---- the entry points ----------------------------------------------------
 
-    /** The quorum arms, everything stages in any order, the quorum approves, anyone commits: the plan is delivered. */
+    /** The quorum prepares, everything stages in any order, the quorum approves, anyone commits: the plan is delivered. */
     function test_StageApproveAndCommitDeliversThePlan() public {
         for (uint256 c = 0; c < caseCount; c++) {
             Case memory plan = _case(c);
-            AresEscrow escrow = _armed(plan);
+            AresEscrow escrow = _prepared(plan);
             assertFalse(escrow.fullyStaged());
 
             // Stage in reverse order, through an account that is not a member.
@@ -162,7 +175,7 @@ contract AresEscrowTest is Test {
             vm.prank(WRITER);
             escrow.commit();
             assertTrue(escrow.isCommitted());
-            assertFalse(escrow.isArmed());
+            assertFalse(escrow.isPrepared());
             assertEq(escrow.activationCount(), 1);
             _assertDelivered(escrow, plan);
         }
@@ -190,7 +203,7 @@ contract AresEscrowTest is Test {
     function test_CommitRevertsWhileALeafIsMissing() public {
         for (uint256 c = 0; c < caseCount; c++) {
             Case memory plan = _case(c);
-            AresEscrow escrow = _armed(plan);
+            AresEscrow escrow = _prepared(plan);
             uint256 missing = plan.leafCount / 2;
             vm.startPrank(WRITER);
             for (uint256 i = 0; i < plan.txs.length; i++) {
@@ -215,7 +228,7 @@ contract AresEscrowTest is Test {
     function test_OffPlanTransactionIsRejected() public {
         for (uint256 c = 0; c < caseCount; c++) {
             Case memory plan = _case(c);
-            AresEscrow escrow = _armed(plan);
+            AresEscrow escrow = _prepared(plan);
             StagedTx memory entry = plan.txs[0];
             vm.prank(WRITER);
             vm.expectRevert(AresEscrow.ProofInvalid.selector);
@@ -231,7 +244,7 @@ contract AresEscrowTest is Test {
             if (plan.leafCount < 2) {
                 continue;
             }
-            AresEscrow escrow = _armed(plan);
+            AresEscrow escrow = _prepared(plan);
             StagedTx memory entry = plan.txs[0];
             uint256 otherIndex = entry.index == 0 ? 1 : entry.index - 1;
             vm.prank(WRITER);
@@ -244,17 +257,17 @@ contract AresEscrowTest is Test {
     function testFuzz_TamperedValueIsRejected(uint256 seed) public {
         Case memory plan = _case(seed % caseCount);
         StagedTx memory entry = plan.txs[seed % plan.txs.length];
-        AresEscrow escrow = _armed(plan);
+        AresEscrow escrow = _prepared(plan);
         bytes memory tampered = abi.encodePacked(entry.value, bytes32(seed));
         vm.prank(WRITER);
         vm.expectRevert(AresEscrow.ProofInvalid.selector);
         escrow.stage(plan.cStar, plan.dStar, entry.index, entry.layer, entry.key, tampered, entry.proof);
     }
 
-    /** Staging and approving refuse a pair other than the armed one. */
+    /** Staging and approving refuse a pair other than the prepared one. */
     function test_OtherLabelsAreRejected() public {
         Case memory plan = _case(1);
-        AresEscrow escrow = _armed(plan);
+        AresEscrow escrow = _prepared(plan);
         StagedTx memory entry = plan.txs[0];
         vm.prank(WRITER);
         vm.expectRevert(AresEscrow.LabelsMismatch.selector);
@@ -270,7 +283,7 @@ contract AresEscrowTest is Test {
     /** Staging the same transaction again changes nothing; another one at its index is refused. */
     function test_ResubmissionChangesNothing() public {
         Case memory plan = _case(2);
-        AresEscrow escrow = _armed(plan);
+        AresEscrow escrow = _prepared(plan);
         StagedTx memory entry = plan.txs[0];
         vm.startPrank(WRITER);
         _stage(escrow, plan, entry, entry.key, entry.value);
@@ -284,7 +297,7 @@ contract AresEscrowTest is Test {
     /** An empty key and a leaf index outside the plan are refused before any proof is read. */
     function test_InvalidEntryAndIndexOutOfRangeAreRejected() public {
         Case memory plan = _case(1);
-        AresEscrow escrow = _armed(plan);
+        AresEscrow escrow = _prepared(plan);
         StagedTx memory entry = plan.txs[0];
         vm.startPrank(WRITER);
         vm.expectRevert(AresEscrow.InvalidEntry.selector);
@@ -310,7 +323,7 @@ contract AresEscrowTest is Test {
     /** A member approves once; an account outside the committee does not approve. */
     function test_ApprovalsAreDistinctPerMember() public {
         Case memory plan = _case(0);
-        AresEscrow escrow = _armed(plan);
+        AresEscrow escrow = _prepared(plan);
         vm.prank(members[0]);
         escrow.approve(plan.cStar, plan.dStar);
         vm.prank(members[0]);
@@ -324,27 +337,27 @@ contract AresEscrowTest is Test {
         assertFalse(escrow.isApproved(members[1]));
     }
 
-    /** Nothing is accepted before the escrow is armed, and nothing after it is committed. */
+    /** Nothing is accepted before the escrow is prepared, and nothing after it is committed. */
     function test_LifecycleRefusals() public {
         Case memory plan = _case(3);
         StagedTx memory entry = plan.txs[0];
-        AresEscrow escrow = new AresEscrow(members, quorum);
+        AresEscrow escrow = new AresEscrow(members, quorum, uint8(AresEscrow.Granularity.Packed));
         assertEq(uint8(escrow.phase()), 0);
 
         vm.prank(WRITER);
-        vm.expectRevert(AresEscrow.StagingBeforeArmed.selector);
+        vm.expectRevert(AresEscrow.StagingBeforePrepared.selector);
         escrow.stage(plan.cStar, plan.dStar, entry.index, entry.layer, entry.key, entry.value, entry.proof);
         vm.prank(members[0]);
-        vm.expectRevert(AresEscrow.StagingBeforeArmed.selector);
+        vm.expectRevert(AresEscrow.StagingBeforePrepared.selector);
         escrow.approve(plan.cStar, plan.dStar);
         vm.prank(WRITER);
-        vm.expectRevert(AresEscrow.CommitBeforeArmed.selector);
+        vm.expectRevert(AresEscrow.CommitBeforePrepared.selector);
         escrow.commit();
         vm.prank(WRITER);
         vm.expectRevert(AresEscrow.NotAMember.selector);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
 
-        _armUpTo(escrow, plan, quorum);
+        _prepareUpTo(escrow, plan, quorum);
         assertEq(uint8(escrow.phase()), 1);
         vm.startPrank(WRITER);
         for (uint256 i = 0; i < plan.txs.length; i++) {
@@ -367,7 +380,7 @@ contract AresEscrowTest is Test {
         escrow.approve(plan.cStar, plan.dStar);
         vm.prank(members[2]);
         vm.expectRevert(AresEscrow.StagingAfterCommit.selector);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
         assertEq(escrow.activationCount(), 1);
     }
 
@@ -388,97 +401,97 @@ contract AresEscrowTest is Test {
         }
     }
 
-    /** An arm with no transactions or with a depth that does not match the plan is refused. */
-    function test_InvalidArmIsRefused() public {
+    /** An prepare with no transactions or with a depth that does not match the plan is refused. */
+    function test_InvalidPrepareIsRefused() public {
         Case memory plan = _case(1);
-        AresEscrow escrow = new AresEscrow(members, quorum);
+        AresEscrow escrow = new AresEscrow(members, quorum, uint8(AresEscrow.Granularity.Packed));
         vm.prank(members[0]);
-        vm.expectRevert(AresEscrow.InvalidArm.selector);
-        escrow.arm(plan.cStar, plan.dStar, 0, 0);
+        vm.expectRevert(AresEscrow.InvalidPrepare.selector);
+        escrow.prepare(plan.cStar, plan.dStar, 0, 0);
         vm.prank(members[0]);
-        vm.expectRevert(AresEscrow.InvalidArm.selector);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth + 1);
+        vm.expectRevert(AresEscrow.InvalidPrepare.selector);
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth + 1);
         vm.prank(members[0]);
-        vm.expectRevert(AresEscrow.InvalidArm.selector);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth - 1);
+        vm.expectRevert(AresEscrow.InvalidPrepare.selector);
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth - 1);
         assertEq(uint8(escrow.phase()), 0);
-        assertEq(escrow.arms(plan.cStar, plan.dStar, 0, 0).length, 0);
+        assertEq(escrow.preparers(plan.cStar, plan.dStar, 0, 0).length, 0);
     }
 
     /** A committee needs a quorum of at least one and at most one per member. */
     function test_CommitteeIsValidated() public {
         vm.expectRevert(AresEscrow.InvalidCommittee.selector);
-        new AresEscrow(members, 0);
+        new AresEscrow(members, 0, uint8(AresEscrow.Granularity.Packed));
         vm.expectRevert(AresEscrow.InvalidCommittee.selector);
-        new AresEscrow(members, members.length + 1);
+        new AresEscrow(members, members.length + 1, uint8(AresEscrow.Granularity.Packed));
         address[] memory duplicated = new address[](2);
         duplicated[0] = members[0];
         duplicated[1] = members[0];
         vm.expectRevert(AresEscrow.InvalidCommittee.selector);
-        new AresEscrow(duplicated, 1);
-        AresEscrow escrow = new AresEscrow(members, 1);
+        new AresEscrow(duplicated, 1, uint8(AresEscrow.Granularity.Packed));
+        AresEscrow escrow = new AresEscrow(members, 1, uint8(AresEscrow.Granularity.Packed));
         assertEq(escrow.approvalQuorum(), 1);
         assertEq(escrow.committee().length, members.length);
     }
 
-    // ---- arming by the quorum -----------------------------------------------
+    // ---- preparing by the quorum -----------------------------------------------
 
-    /** One member cannot arm the escrow: the quorum of distinct members arms it. */
-    function test_TheQuorumArms() public {
+    /** One member cannot prepare the escrow: the quorum of distinct members prepares it. */
+    function test_TheQuorumPrepares() public {
         Case memory plan = _case(3);
-        AresEscrow escrow = new AresEscrow(members, quorum);
+        AresEscrow escrow = new AresEscrow(members, quorum, uint8(AresEscrow.Granularity.Packed));
         vm.prank(members[0]);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
-        assertFalse(escrow.isArmed());
-        assertEq(escrow.arms(plan.cStar, plan.dStar, plan.leafCount, plan.depth).length, 1);
-        // The same member cannot arm the same tuple twice.
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        assertFalse(escrow.isPrepared());
+        assertEq(escrow.preparers(plan.cStar, plan.dStar, plan.leafCount, plan.depth).length, 1);
+        // The same member cannot prepare the same tuple twice.
         vm.prank(members[0]);
-        vm.expectRevert(AresEscrow.AlreadyArmed.selector);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
-        // The quorum arms.
+        vm.expectRevert(AresEscrow.AlreadyPrepared.selector);
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        // The quorum prepares.
         vm.prank(members[1]);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
-        assertTrue(escrow.isArmed());
-        (bytes32 c, bytes32 d, uint256 leafCount, uint256 depth) = escrow.armedTuple();
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        assertTrue(escrow.isPrepared());
+        (bytes32 c, bytes32 d, uint256 leafCount, uint256 depth) = escrow.preparedTuple();
         assertEq(c, plan.cStar);
         assertEq(d, plan.dStar);
         assertEq(leafCount, plan.leafCount);
         assertEq(depth, plan.depth);
-        address[] memory armsOfPlan = escrow.arms(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
-        assertEq(armsOfPlan.length, 2);
-        assertTrue(armsOfPlan[0] == members[0]);
-        assertTrue(armsOfPlan[1] == members[1]);
-        // A member that arms since is recorded, and changes nothing.
+        address[] memory preparersOfPlan = escrow.preparers(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        assertEq(preparersOfPlan.length, 2);
+        assertTrue(preparersOfPlan[0] == members[0]);
+        assertTrue(preparersOfPlan[1] == members[1]);
+        // A member that prepares since is recorded, and changes nothing.
         vm.prank(members[2]);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
-        assertEq(escrow.arms(plan.cStar, plan.dStar, plan.leafCount, plan.depth).length, 3);
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        assertEq(escrow.preparers(plan.cStar, plan.dStar, plan.leafCount, plan.depth).length, 3);
         assertEq(uint8(escrow.phase()), 1);
     }
 
-    /** An arm of another tuple by one member counts for nothing, and no second tuple re-arms the escrow. */
+    /** An prepare of another tuple by one member counts for nothing, and no second tuple re-prepares the escrow. */
     function test_AnotherTupleCountsForNothing() public {
         Case memory plan = _case(3);
         StagedTx memory entry = plan.txs[0];
-        AresEscrow escrow = new AresEscrow(members, quorum);
+        AresEscrow escrow = new AresEscrow(members, quorum, uint8(AresEscrow.Granularity.Packed));
         vm.prank(members[0]);
-        escrow.arm(plan.cStar, OTHER, plan.leafCount, plan.depth);
-        assertFalse(escrow.isArmed());
-        // Nothing is armed: nothing stages, under either tuple.
+        escrow.prepare(plan.cStar, OTHER, plan.leafCount, plan.depth);
+        assertFalse(escrow.isPrepared());
+        // Nothing is prepared: nothing stages, under either tuple.
         vm.prank(WRITER);
-        vm.expectRevert(AresEscrow.StagingBeforeArmed.selector);
+        vm.expectRevert(AresEscrow.StagingBeforePrepared.selector);
         escrow.stage(plan.cStar, OTHER, entry.index, entry.layer, entry.key, entry.value, entry.proof);
         vm.prank(members[1]);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
-        assertFalse(escrow.isArmed());
-        // The plan's tuple reaches the quorum and arms the escrow.
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        assertFalse(escrow.isPrepared());
+        // The plan's tuple reaches the quorum and prepares the escrow.
         vm.prank(members[0]);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
-        assertTrue(escrow.isArmed());
-        // The other tuple reaches the quorum afterwards: no re-arm.
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        assertTrue(escrow.isPrepared());
+        // The other tuple reaches the quorum afterwards: no re-prepare.
         vm.prank(members[2]);
-        escrow.arm(plan.cStar, OTHER, plan.leafCount, plan.depth);
-        assertEq(escrow.arms(plan.cStar, OTHER, plan.leafCount, plan.depth).length, 2);
-        (, bytes32 d,,) = escrow.armedTuple();
+        escrow.prepare(plan.cStar, OTHER, plan.leafCount, plan.depth);
+        assertEq(escrow.preparers(plan.cStar, OTHER, plan.leafCount, plan.depth).length, 2);
+        (, bytes32 d,,) = escrow.preparedTuple();
         assertEq(d, plan.dStar);
     }
 
@@ -493,7 +506,7 @@ contract AresEscrowTest is Test {
         assertEq(first.key, second.key);
         // Both leaves are the plan's: the root recomputed here is the plan's digest.
         assertEq(_rootRecomputed(plan), plan.dStar);
-        AresEscrow escrow = _armed(plan);
+        AresEscrow escrow = _prepared(plan);
         vm.startPrank(WRITER);
         _stage(escrow, plan, first, first.key, first.value);
         vm.expectRevert(AresEscrow.DuplicateKey.selector);
@@ -504,23 +517,23 @@ contract AresEscrowTest is Test {
         assertEq(escrow.stagedGet(first.key), first.value);
     }
 
-    /** Anyone may commit, and only an armed escrow holding the whole plan with the quorum of approvals lets it. */
-    function test_OutsiderCommitSucceedsOnlyWhenArmedStagedAndApproved() public {
+    /** Anyone may commit, and only an prepared escrow holding the whole plan with the quorum of approvals lets it. */
+    function test_OutsiderCommitSucceedsOnlyWhenPreparedStagedAndApproved() public {
         Case memory plan = _case(4);
-        AresEscrow escrow = new AresEscrow(members, quorum);
+        AresEscrow escrow = new AresEscrow(members, quorum, uint8(AresEscrow.Granularity.Packed));
         vm.prank(WRITER);
-        vm.expectRevert(AresEscrow.CommitBeforeArmed.selector);
+        vm.expectRevert(AresEscrow.CommitBeforePrepared.selector);
         escrow.commit();
-        // One member armed: the escrow is not armed.
+        // One member prepared: the escrow is not prepared.
         vm.prank(members[0]);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
         vm.prank(WRITER);
-        vm.expectRevert(AresEscrow.CommitBeforeArmed.selector);
+        vm.expectRevert(AresEscrow.CommitBeforePrepared.selector);
         escrow.commit();
-        // The second member arms: the quorum arms the escrow.
+        // The second member prepares: the quorum prepares the escrow.
         vm.prank(members[1]);
-        escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
-        assertTrue(escrow.isArmed());
+        escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        assertTrue(escrow.isPrepared());
         vm.prank(WRITER);
         vm.expectRevert(AresEscrow.CommitWithoutQuorum.selector);
         escrow.commit();
@@ -542,7 +555,7 @@ contract AresEscrowTest is Test {
     function test_StagedEntriesAreCheckableAndNothingIsFinalBeforeTheCommit() public {
         Case memory plan = _case(5);
         StagedTx memory entry = plan.txs[0];
-        AresEscrow escrow = _armed(plan);
+        AresEscrow escrow = _prepared(plan);
         vm.prank(WRITER);
         _stage(escrow, plan, entry, entry.key, entry.value);
         assertTrue(escrow.isStaged(entry.index));
@@ -565,7 +578,7 @@ contract AresEscrowTest is Test {
         uint256 count = 1000;
         Case memory plan = _builtCase(count);
         assertEq(_rootRecomputed(plan), plan.dStar);
-        AresEscrow escrow = _armed(plan);
+        AresEscrow escrow = _prepared(plan);
 
         uint256 stageGasTotal = 0;
         uint256 stageGasMax = 0;
@@ -591,6 +604,377 @@ contract AresEscrowTest is Test {
         emit Measured("stage gas per entry, max", stageGasMax);
         assertLt(commitGas, COMMIT_GAS_LIMIT);
         assertEq(escrow.finalCount(), count);
+        assertTrue(escrow.isCommitted());
+    }
+
+    // ---- the migration granularity ------------------------------------------
+
+    /** The deployment fixes what the escrow stores for each entry; no other level deploys. */
+    function test_DeploymentFixesTheGranularity() public {
+        AresEscrow packed = new AresEscrow(members, quorum, uint8(AresEscrow.Granularity.Packed));
+        AresEscrow digest = new AresEscrow(members, quorum, uint8(AresEscrow.Granularity.Digest));
+        AresEscrow packedDigest = new AresEscrow(members, quorum, uint8(AresEscrow.Granularity.PackedDigest));
+        assertEq(uint8(packed.granularity()), 0);
+        assertEq(uint8(digest.granularity()), 1);
+        assertEq(uint8(packedDigest.granularity()), 2);
+        // No other level deploys.
+        uint8 outside = 3;
+        vm.expectRevert(AresEscrow.InvalidGranularity.selector);
+        new AresEscrow(members, quorum, outside);
+        vm.expectRevert(AresEscrow.InvalidGranularity.selector);
+        new AresEscrow(members, quorum, 255);
+    }
+
+    /** For every block of every fixture plan, the root recomputed here from its leaves is the block root of the core. */
+    function test_BlockRootRecomputedHereEqualsBlockRootOfCore() public view {
+        for (uint256 c = 0; c < caseCount; c++) {
+            Case memory plan = _case(c);
+            // The blocks partition the leaves of the plan, in staging order.
+            uint256 covered = 0;
+            for (uint256 b = 0; b < plan.batches.length; b++) {
+                Batch memory piece = plan.batches[b];
+                assertEq(piece.firstIndex, covered);
+                assertTrue(piece.firstIndex % piece.blockSize == 0);
+                assertEq(piece.proof.length, plan.depth - _blockLevels(piece.blockSize));
+                assertEq(_rootOfLeaves(_leavesOf(plan, piece)), piece.blockRoot);
+                covered += piece.blockSize;
+            }
+            assertEq(covered, plan.leafCount);
+        }
+    }
+
+    /** At Digest, a block stages its entries with one proof: the target holds each key and the digest of its value, under the layer of its transaction. */
+    function test_StageBatchAtDigestDeliversADigestPerKey() public {
+        for (uint256 c = 0; c < caseCount; c++) {
+            Case memory plan = _case(c);
+            AresEscrow escrow = _preparedAt(plan, AresEscrow.Granularity.Digest);
+            // One transaction per entry is the form of the Packed level.
+            StagedTx memory entry = plan.txs[0];
+            vm.prank(WRITER);
+            vm.expectRevert(AresEscrow.StageFormNotAllowed.selector);
+            _stage(escrow, plan, entry, entry.key, entry.value);
+            _stageAllBatches(escrow, plan);
+            assertEq(escrow.stagedCount(), plan.leafCount);
+            _approveUpTo(escrow, plan, quorum);
+            vm.prank(WRITER);
+            escrow.commit();
+            assertEq(escrow.finalCount(), plan.leafCount);
+            for (uint256 i = 0; i < plan.txs.length; i++) {
+                StagedTx memory planTx = plan.txs[i];
+                assertEq(escrow.finalKeyAt(i), planTx.key);
+                assertEq(escrow.finalGet(planTx.key), abi.encodePacked(planTx.leaf));
+                (uint32 layer,, bytes memory value) = escrow.stagedEntry(i);
+                // The layer is bound by the proof and is not recorded at Digest: a value other than zero would write a slot an entry.
+                assertEq(layer, 0);
+                assertEq(value, abi.encodePacked(planTx.leaf));
+            }
+            assertEq(escrow.claimedCount(), 0);
+            assertFalse(escrow.isClaimed(0));
+            // The claim is the form of the PackedDigest level only.
+            vm.prank(WRITER);
+            vm.expectRevert(AresEscrow.StageFormNotAllowed.selector);
+            escrow.claim(plan.cStar, plan.dStar, entry.index, entry.layer, entry.key, entry.value, entry.proof);
+        }
+    }
+
+    /** At PackedDigest, a block stages one bit per entry, and nothing is final until the users claim their entries. */
+    function test_StageBatchAtPackedDigestStagesBitsUntilTheUsersClaim() public {
+        for (uint256 c = 0; c < caseCount; c++) {
+            Case memory plan = _case(c);
+            AresEscrow escrow = _preparedAt(plan, AresEscrow.Granularity.PackedDigest);
+            _stageAllBatches(escrow, plan);
+            assertEq(escrow.stagedCount(), plan.leafCount);
+            // The blocks carry their root only.
+            vm.prank(WRITER);
+            vm.expectRevert(AresEscrow.InvalidBatch.selector);
+            _stageBatch(escrow, plan, plan.batches[0], _bodiesOf(plan, plan.batches[0]));
+            _approveUpTo(escrow, plan, quorum);
+            StagedTx memory entry = plan.txs[0];
+            // No claim before the commit.
+            vm.prank(WRITER);
+            vm.expectRevert(AresEscrow.ClaimBeforeCommit.selector);
+            escrow.claim(plan.cStar, plan.dStar, entry.index, entry.layer, entry.key, entry.value, entry.proof);
+            vm.prank(WRITER);
+            escrow.commit();
+            assertEq(escrow.finalCount(), 0);
+            assertEq(escrow.finalGet(entry.key), "");
+            // The users claim their entries, in any order.
+            vm.startPrank(WRITER);
+            for (uint256 i = plan.txs.length; i > 0; i--) {
+                StagedTx memory planTx = plan.txs[i - 1];
+                escrow.claim(plan.cStar, plan.dStar, planTx.index, planTx.layer, planTx.key, planTx.value, planTx.proof);
+                assertTrue(escrow.isClaimed(planTx.index));
+                assertEq(escrow.claimedCount(), plan.txs.length - i + 1);
+                assertEq(escrow.finalGet(planTx.key), planTx.value);
+                // The final entries are the claimed leaves in the order of their
+                // indices, whatever the order of the claims: the last `count` leaves here.
+                for (uint256 p = 0; p < plan.txs.length - i + 1; p += 1) {
+                    assertEq(escrow.finalKeyAt(p), plan.txs[i - 1 + p].key);
+                }
+            }
+            vm.stopPrank();
+            assertEq(escrow.finalCount(), plan.leafCount);
+            // The same claim again changes nothing; another one at the leaf is refused.
+            vm.prank(WRITER);
+            escrow.claim(plan.cStar, plan.dStar, entry.index, entry.layer, entry.key, entry.value, entry.proof);
+            vm.prank(WRITER);
+            vm.expectRevert(AresEscrow.AlreadyClaimed.selector);
+            escrow.claim(plan.cStar, plan.dStar, entry.index, entry.layer, entry.key, "another value", entry.proof);
+            assertEq(escrow.claimedCount(), plan.leafCount);
+        }
+    }
+
+    /** A claim verifies like a stage: its proof, its index, its key and the labels. */
+    function test_ClaimRefusals() public {
+        Case memory plan = _case(3);
+        AresEscrow escrow = _preparedAt(plan, AresEscrow.Granularity.PackedDigest);
+        _stageAllBatches(escrow, plan);
+        _approveUpTo(escrow, plan, quorum);
+        vm.prank(WRITER);
+        escrow.commit();
+        StagedTx memory planTx = plan.txs[1];
+        vm.startPrank(WRITER);
+        vm.expectRevert(AresEscrow.ProofInvalid.selector);
+        escrow.claim(plan.cStar, plan.dStar, planTx.index, planTx.layer, planTx.key, "off-plan", planTx.proof);
+        vm.expectRevert(AresEscrow.ProofInvalid.selector);
+        escrow.claim(plan.cStar, plan.dStar, planTx.index, planTx.layer, "k-not-in-plan", planTx.value, planTx.proof);
+        vm.expectRevert(AresEscrow.ProofInvalid.selector);
+        escrow.claim(plan.cStar, plan.dStar, planTx.index == 0 ? 1 : planTx.index - 1, planTx.layer, planTx.key, planTx.value, planTx.proof);
+        vm.expectRevert(AresEscrow.InvalidEntry.selector);
+        escrow.claim(plan.cStar, plan.dStar, planTx.index, planTx.layer, "", planTx.value, planTx.proof);
+        vm.expectRevert(AresEscrow.IndexOutOfRange.selector);
+        escrow.claim(plan.cStar, plan.dStar, plan.leafCount, planTx.layer, planTx.key, planTx.value, planTx.proof);
+        vm.expectRevert(AresEscrow.LabelsMismatch.selector);
+        escrow.claim(OTHER, plan.dStar, planTx.index, planTx.layer, planTx.key, planTx.value, planTx.proof);
+        vm.expectRevert(AresEscrow.LabelsMismatch.selector);
+        escrow.claim(plan.cStar, OTHER, planTx.index, planTx.layer, planTx.key, planTx.value, planTx.proof);
+        vm.stopPrank();
+        assertEq(escrow.claimedCount(), 0);
+    }
+
+    /** A block is aligned and complete, with the bodies its level prescribes. */
+    function test_BatchShapeRefusals() public {
+        // Five transactions: one block of four and one of one.
+        Case memory plan = _case(3);
+        assertEq(plan.batches.length, 2);
+        Batch memory first = plan.batches[0];
+        AresEscrow escrow = _preparedAt(plan, AresEscrow.Granularity.Digest);
+        bytes[] memory bodies = _bodiesOf(plan, first);
+        vm.startPrank(WRITER);
+        // Misaligned: a block of four cannot start at index two.
+        vm.expectRevert(AresEscrow.InvalidBatch.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 2, 4, first.blockRoot, bodies, first.proof);
+        // Not a power of two, and no size at all.
+        vm.expectRevert(AresEscrow.InvalidBatch.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 3, first.blockRoot, bodies, first.proof);
+        vm.expectRevert(AresEscrow.InvalidBatch.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 0, first.blockRoot, new bytes[](0), first.proof);
+        // Beyond the plan: four entries from index four of a plan of five.
+        vm.expectRevert(AresEscrow.InvalidBatch.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 4, 4, first.blockRoot, bodies, first.proof);
+        // At Digest the block carries the body of each of its entries: no
+        // body at all, one fewer, or one more than it holds entries.
+        vm.expectRevert(AresEscrow.InvalidBatch.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, new bytes[](0), first.proof);
+        vm.expectRevert(AresEscrow.InvalidBatch.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, _firstOf(bodies, 3), first.proof);
+        vm.expectRevert(AresEscrow.InvalidBatch.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, _paddedTo(bodies, 5), first.proof);
+        vm.stopPrank();
+        assertEq(escrow.stagedCount(), 0);
+    }
+
+    /** A body that names no key, or that is not the body of a transaction, is no entry. */
+    function test_BatchBodyRefusals() public {
+        Case memory plan = _case(3);
+        Batch memory first = plan.batches[0];
+        AresEscrow escrow = _preparedAt(plan, AresEscrow.Granularity.Digest);
+        vm.startPrank(WRITER);
+        // A body that names no key.
+        bytes[] memory unnamed = _bodiesOf(plan, first);
+        unnamed[0] = _bodyOf(plan.txs[0].layer, "", plan.txs[0].value);
+        vm.expectRevert(AresEscrow.InvalidEntry.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, unnamed, first.proof);
+        // Shorter than its header.
+        bytes[] memory short = _bodiesOf(plan, first);
+        short[1] = hex"00000000";
+        vm.expectRevert(AresEscrow.InvalidEntry.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, short, first.proof);
+        // A key five bytes long, where the body holds one.
+        short[1] = hex"00000000000000056b";
+        vm.expectRevert(AresEscrow.InvalidEntry.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, short, first.proof);
+        vm.stopPrank();
+        assertEq(escrow.stagedCount(), 0);
+    }
+
+    /** The proof of a block verifies only where the block lies, and its bodies must build the root it names: the identifiers of a block cannot be exchanged among its entries. */
+    function test_BatchProofRefusals() public {
+        Case memory plan = _case(3);
+        Batch memory first = plan.batches[0];
+        AresEscrow escrow = _preparedAt(plan, AresEscrow.Granularity.Digest);
+        vm.startPrank(WRITER);
+        // Another root, the proof of another block, a short proof.
+        vm.expectRevert(AresEscrow.ProofInvalid.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, OTHER, _bodiesOf(plan, first), first.proof);
+        vm.expectRevert(AresEscrow.ProofInvalid.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, _bodiesOf(plan, first), plan.batches[1].proof);
+        vm.expectRevert(AresEscrow.ProofInvalid.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, _bodiesOf(plan, first), new bytes32[](first.proof.length - 1));
+        // Bodies whose leaves build another root.
+        vm.expectRevert(AresEscrow.ProofInvalid.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, _reversed(_bodiesOf(plan, first)), first.proof);
+        // The identifiers exchanged among the entries: each body keeps its
+        // layer and its value, and takes the key of the next one. The escrow
+        // hashes the body it is about to store under, so under another key a
+        // body is another leaf: the block no longer builds the root that its
+        // proof names.
+        vm.expectRevert(AresEscrow.ProofInvalid.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, first.blockRoot, _exchanged(plan, first), first.proof);
+        // Under the root of the exchanged bodies: the plan carries no such
+        // block, and the proof names a root its digest does not hold.
+        vm.expectRevert(AresEscrow.ProofInvalid.selector);
+        escrow.stageBatch(plan.cStar, plan.dStar, 0, 4, _rootOfLeaves(_leavesOfBodies(_exchanged(plan, first))), _exchanged(plan, first), first.proof);
+        // The prepared labels.
+        vm.expectRevert(AresEscrow.LabelsMismatch.selector);
+        escrow.stageBatch(OTHER, plan.dStar, 0, 4, first.blockRoot, _bodiesOf(plan, first), first.proof);
+        vm.expectRevert(AresEscrow.LabelsMismatch.selector);
+        escrow.stageBatch(plan.cStar, OTHER, 0, 4, first.blockRoot, _bodiesOf(plan, first), first.proof);
+        vm.stopPrank();
+        assertEq(escrow.stagedCount(), 0);
+    }
+
+    /** Nothing is staged by a block before the escrow is prepared, nor after the commit; a block is refused under Packed. */
+    function test_BatchLifecycleRefusals() public {
+        Case memory plan = _case(3);
+        Batch memory piece = plan.batches[0];
+        bytes[] memory bodies = _bodiesOf(plan, piece);
+        AresEscrow escrow = _freshAt(AresEscrow.Granularity.Digest);
+        vm.prank(WRITER);
+        vm.expectRevert(AresEscrow.StagingBeforePrepared.selector);
+        _stageBatch(escrow, plan, piece, bodies);
+        _prepareUpTo(escrow, plan, quorum);
+        // A block is the form of the Digest and PackedDigest levels only.
+        AresEscrow packed = _prepared(plan);
+        vm.prank(WRITER);
+        vm.expectRevert(AresEscrow.StageFormNotAllowed.selector);
+        _stageBatch(packed, plan, piece, bodies);
+        _stageAllBatches(escrow, plan);
+        _approveUpTo(escrow, plan, quorum);
+        vm.prank(WRITER);
+        escrow.commit();
+        vm.prank(WRITER);
+        vm.expectRevert(AresEscrow.StagingAfterCommit.selector);
+        _stageBatch(escrow, plan, piece, bodies);
+    }
+
+    /** A resubmitted block changes nothing; a staged block whose one body differs is refused, as is a block over staged leaves. */
+    function test_ResubmittedBatchChangesNothing() public {
+        // Eight transactions: two blocks of four.
+        Case memory plan = _case(6);
+        assertEq(plan.batches.length, 2);
+        Batch memory first = plan.batches[0];
+        for (uint256 g = 1; g <= 2; g++) {
+            AresEscrow.Granularity level = g == 1
+                ? AresEscrow.Granularity.Digest
+                : AresEscrow.Granularity.PackedDigest;
+            AresEscrow escrow = _preparedAt(plan, level);
+            bool atDigest = g == 1;
+            bytes[] memory bodies = atDigest ? _bodiesOf(plan, first) : new bytes[](0);
+            vm.startPrank(WRITER);
+            _stageBatch(escrow, plan, first, bodies);
+            _stageBatch(escrow, plan, first, bodies);
+            vm.stopPrank();
+            assertEq(escrow.stagedCount(), 4);
+            if (atDigest) {
+                // A body under another key is another leaf: the block no
+                // longer builds its root, and nothing of it is staged twice.
+                bodies[0] = _bodyOf(plan.txs[0].layer, "another key", plan.txs[0].value);
+                vm.prank(WRITER);
+                vm.expectRevert(AresEscrow.ProofInvalid.selector);
+                _stageBatch(escrow, plan, first, bodies);
+                // A block of eight covers the staged four, valid as it is.
+                Batch memory wide = Batch({firstIndex: 0, blockSize: 8, blockRoot: plan.dStar, proof: new bytes32[](0)});
+                vm.prank(WRITER);
+                vm.expectRevert(AresEscrow.AlreadyStaged.selector);
+                _stageBatch(escrow, plan, wide, _bodiesOf(plan, wide));
+            }
+        }
+    }
+
+    /** A key is written by one leaf only: at Digest the block of such a plan is refused, at PackedDigest the second claim is. */
+    function test_AKeyIsWrittenByOneLeafOnlyInABlockAndInAClaim() public {
+        Case memory plan = _decode(_blobAt(".duplicateKeyCase.blob"));
+        assertEq(plan.batches.length, 1);
+        assertEq(plan.batches[0].blockSize, 2);
+        AresEscrow digest = _preparedAt(plan, AresEscrow.Granularity.Digest);
+        vm.prank(WRITER);
+        vm.expectRevert(AresEscrow.DuplicateKey.selector);
+        _stageBatch(digest, plan, plan.batches[0], _bodiesOf(plan, plan.batches[0]));
+        assertEq(digest.stagedCount(), 0);
+
+        // No key is known at PackedDigest until the claims.
+        AresEscrow packedDigest = _preparedAt(plan, AresEscrow.Granularity.PackedDigest);
+        _stageAllBatches(packedDigest, plan);
+        _approveUpTo(packedDigest, plan, quorum);
+        vm.prank(WRITER);
+        packedDigest.commit();
+        vm.startPrank(WRITER);
+        packedDigest.claim(
+            plan.cStar,
+            plan.dStar,
+            plan.txs[0].index,
+            plan.txs[0].layer,
+            plan.txs[0].key,
+            plan.txs[0].value,
+            plan.txs[0].proof
+        );
+        vm.expectRevert(AresEscrow.DuplicateKey.selector);
+        packedDigest.claim(
+            plan.cStar,
+            plan.dStar,
+            plan.txs[1].index,
+            plan.txs[1].layer,
+            plan.txs[1].key,
+            plan.txs[1].value,
+            plan.txs[1].proof
+        );
+        vm.stopPrank();
+        assertEq(packedDigest.claimedCount(), 1);
+    }
+
+    /** The commit costs the same whatever the level: at PackedDigest, for a plan of 1,000 entries in 63 blocks, its gas stays below 150,000. */
+    function test_CommitGasDoesNotGrowWithThePlanAtPackedDigest() public {
+        uint256 count = 1000;
+        Case memory plan = _builtCase(count);
+        assertEq(plan.batches.length, 63);
+        AresEscrow escrow = _preparedAt(plan, AresEscrow.Granularity.PackedDigest);
+        uint256 stageGasTotal = 0;
+        vm.startPrank(WRITER);
+        for (uint256 b = 0; b < plan.batches.length; b++) {
+            uint256 beforeStage = gasleft();
+            escrow.stageBatch(
+                plan.cStar,
+                plan.dStar,
+                plan.batches[b].firstIndex,
+                plan.batches[b].blockSize,
+                plan.batches[b].blockRoot,
+                new bytes[](0),
+                plan.batches[b].proof
+            );
+            stageGasTotal += beforeStage - gasleft();
+        }
+        vm.stopPrank();
+        assertTrue(escrow.fullyStaged());
+        _approveUpTo(escrow, plan, quorum);
+        vm.prank(WRITER);
+        uint256 before = gasleft();
+        escrow.commit();
+        uint256 commitGas = before - gasleft();
+        emit Measured("commit gas, 1000 entries at packed digest", commitGas);
+        emit Measured("stageBatch gas per entry, blocks of sixteen at packed digest", stageGasTotal / count);
+        assertLt(commitGas, COMMIT_GAS_LIMIT);
+        assertEq(escrow.finalCount(), 0);
         assertTrue(escrow.isCommitted());
     }
 
@@ -635,6 +1019,25 @@ contract AresEscrowTest is Test {
             }
             plan.txs[i] = StagedTx({layer: layer, key: key, value: value, index: i, leaf: leaf, proof: proof});
         }
+        uint32 batchCount;
+        uint32 proofLength;
+        (batchCount, cursor) = _u32(blob, cursor);
+        plan.batches = new Batch[](batchCount);
+        for (uint256 b = 0; b < batchCount; b++) {
+            uint32 firstIndex;
+            uint32 blockSize;
+            (firstIndex, cursor) = _u32(blob, cursor);
+            (blockSize, cursor) = _u32(blob, cursor);
+            bytes32 blockRoot = _word(blob, cursor);
+            cursor += 32;
+            (proofLength, cursor) = _u32(blob, cursor);
+            bytes32[] memory proof = new bytes32[](proofLength);
+            for (uint256 j = 0; j < proofLength; j++) {
+                proof[j] = _word(blob, cursor);
+                cursor += 32;
+            }
+            plan.batches[b] = Batch({firstIndex: firstIndex, blockSize: blockSize, blockRoot: blockRoot, proof: proof});
+        }
         require(cursor == blob.length, "fixture: byte string of the plan has an unexpected length");
     }
 
@@ -664,7 +1067,7 @@ contract AresEscrowTest is Test {
     }
 
     /** A plan of `count` transactions, with the tree built here as the core builds it. */
-    function _builtCase(uint256 count) private view returns (Case memory plan) {
+    function _builtCase(uint256 count) private pure returns (Case memory plan) {
         StagedTx[] memory txs = new StagedTx[](count);
         uint32 layer = 0;
         for (uint256 i = 0; i < count; i++) {
@@ -721,13 +1124,45 @@ contract AresEscrowTest is Test {
             }
             txs[i].proof = proof;
         }
+        // The blocks of the plan, from its first leaf: at each step the
+        // largest that is aligned, complete and holds at most sixteen
+        // entries, as the core cuts them.
+        uint256 batchCount_ = 0;
+        for (uint256 firstIndex = 0; firstIndex < count;) {
+            batchCount_ += 1;
+            firstIndex += _blockSizeAt(count, firstIndex, 16);
+        }
+        Batch[] memory batches = new Batch[](batchCount_);
+        for (uint256 firstIndex = 0; firstIndex < count;) {
+            uint256 blockSize = _blockSizeAt(count, firstIndex, 16);
+            uint256 blockLevels_ = _blockLevels(blockSize);
+            bytes32[] memory proof = new bytes32[](depth - blockLevels_);
+            uint256 atLevel = firstIndex / blockSize;
+            for (uint256 level = blockLevels_; level < depth; level++) {
+                bytes32[] memory current = levels[level];
+                uint256 sibling = atLevel % 2 == 0
+                    ? (atLevel + 1 < current.length ? atLevel + 1 : current.length - 1)
+                    : atLevel - 1;
+                proof[level - blockLevels_] = current[sibling];
+                atLevel /= 2;
+            }
+            batches[batches.length - batchCount_] = Batch({
+                firstIndex: firstIndex,
+                blockSize: blockSize,
+                blockRoot: levels[blockLevels_][firstIndex / blockSize],
+                proof: proof
+            });
+            batchCount_ -= 1;
+            firstIndex += blockSize;
+        }
         plan = Case({
             name: "built",
             cStar: keccak256("c* of a built plan"),
             dStar: levels[depth][0],
             leafCount: count,
             depth: depth,
-            txs: txs
+            txs: txs,
+            batches: batches
         });
     }
 
@@ -738,9 +1173,14 @@ contract AresEscrowTest is Test {
         }
     }
 
-    /** The leaf of a transaction: keccak256(layer || key length || key || value), the numbers uint32. */
+    /** The body of a transaction, the bytes its leaf hashes: layer || key length || key || value, the numbers uint32. A block of the Digest level carries it for each of its entries. */
+    function _bodyOf(uint32 layer, bytes memory key, bytes memory value) private pure returns (bytes memory) {
+        return abi.encodePacked(layer, uint32(key.length), key, value);
+    }
+
+    /** The leaf of a transaction: keccak256 of its body. */
     function _leafHash(uint32 layer, bytes memory key, bytes memory value) private pure returns (bytes32) {
-        return keccak256(abi.encodePacked(layer, uint32(key.length), key, value));
+        return keccak256(_bodyOf(layer, key, value));
     }
 
     /** keccak256(left || right) over the two operands of 32 bytes. */
@@ -776,28 +1216,67 @@ contract AresEscrowTest is Test {
         return level[0];
     }
 
-    /** A new escrow for the fixture's committee and quorum. */
-    function _fresh() private returns (AresEscrow escrow) {
-        escrow = new AresEscrow(members, quorum);
+    /** The root of the tree over the leaves of a complete block, a power of two of them. */
+    function _rootOfLeaves(bytes32[] memory leaves) private pure returns (bytes32) {
+        while (leaves.length > 1) {
+            bytes32[] memory next = new bytes32[](leaves.length / 2);
+            for (uint256 i = 0; i < next.length; i++) {
+                next[i] = _hashPair(leaves[2 * i], leaves[2 * i + 1]);
+            }
+            leaves = next;
+        }
+        return leaves[0];
     }
 
-    /** The first `count` members arm the escrow with the plan's tuple. */
-    function _armUpTo(AresEscrow escrow, Case memory plan, uint256 count) internal {
-        for (uint256 i = 0; i < count; i++) {
-            vm.prank(members[i]);
-            escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+    /** The number of levels of a complete block of `blockSize` leaves. */
+    function _blockLevels(uint256 blockSize) private pure returns (uint256 levels) {
+        for (uint256 size = blockSize; size > 1; size /= 2) {
+            levels += 1;
         }
     }
 
-    /** An escrow armed with the plan's tuple by the quorum. */
-    function _armed(Case memory plan) internal returns (AresEscrow escrow) {
+    /** The size of the block that stages from `firstIndex` of a plan of `leafCount` leaves: the largest aligned and complete one of at most `maxSize`. */
+    function _blockSizeAt(uint256 leafCount, uint256 firstIndex, uint256 maxSize) private pure returns (uint256 size) {
+        size = 1;
+        while (size * 2 <= maxSize && firstIndex % (size * 2) == 0 && firstIndex + size * 2 <= leafCount) {
+            size *= 2;
+        }
+    }
+
+    /** A new escrow for the fixture's committee and quorum. */
+    function _fresh() private returns (AresEscrow escrow) {
+        escrow = new AresEscrow(members, quorum, uint8(AresEscrow.Granularity.Packed));
+    }
+
+    /** A new escrow for the fixture's committee and quorum, storing `level`. */
+    function _freshAt(AresEscrow.Granularity level) private returns (AresEscrow escrow) {
+        escrow = new AresEscrow(members, quorum, uint8(level));
+    }
+
+    /** An escrow storing `level`, prepared with the plan's tuple by the quorum. */
+    function _preparedAt(Case memory plan, AresEscrow.Granularity level) internal returns (AresEscrow escrow) {
+        escrow = _freshAt(level);
+        _prepareUpTo(escrow, plan, quorum);
+        assertTrue(escrow.isPrepared());
+    }
+
+    /** The first `count` members prepare the escrow with the plan's tuple. */
+    function _prepareUpTo(AresEscrow escrow, Case memory plan, uint256 count) internal {
+        for (uint256 i = 0; i < count; i++) {
+            vm.prank(members[i]);
+            escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+        }
+    }
+
+    /** An escrow prepared with the plan's tuple by the quorum. */
+    function _prepared(Case memory plan) internal returns (AresEscrow escrow) {
         escrow = _fresh();
-        _armUpTo(escrow, plan, quorum);
-        assertTrue(escrow.isArmed());
+        _prepareUpTo(escrow, plan, quorum);
+        assertTrue(escrow.isPrepared());
     }
 
     function _fullyStaged(Case memory plan) internal returns (AresEscrow escrow) {
-        escrow = _armed(plan);
+        escrow = _prepared(plan);
         vm.startPrank(WRITER);
         for (uint256 i = 0; i < plan.txs.length; i++) {
             _stage(escrow, plan, plan.txs[i], plan.txs[i].key, plan.txs[i].value);
@@ -815,6 +1294,86 @@ contract AresEscrowTest is Test {
 
     function _stage(AresEscrow escrow, Case memory plan, StagedTx memory entry, bytes memory key, bytes memory value) internal {
         escrow.stage(plan.cStar, plan.dStar, entry.index, entry.layer, key, value, entry.proof);
+    }
+
+    /** The leaves of a block of the plan: those of its transactions, by leaf index. */
+    function _leavesOf(Case memory plan, Batch memory piece) private pure returns (bytes32[] memory leaves) {
+        leaves = new bytes32[](piece.blockSize);
+        for (uint256 i = 0; i < piece.blockSize; i++) {
+            leaves[i] = plan.txs[piece.firstIndex + i].leaf;
+        }
+    }
+
+    /** The bodies of a block of the plan: those of its transactions, by leaf index, as a block of the Digest level carries them. */
+    function _bodiesOf(Case memory plan, Batch memory piece) private pure returns (bytes[] memory bodies) {
+        bodies = new bytes[](piece.blockSize);
+        for (uint256 i = 0; i < piece.blockSize; i++) {
+            StagedTx memory entry = plan.txs[piece.firstIndex + i];
+            bodies[i] = _bodyOf(entry.layer, entry.key, entry.value);
+        }
+    }
+
+    /** The first `count` bodies of `bodies`. */
+    function _firstOf(bytes[] memory bodies, uint256 count) private pure returns (bytes[] memory head) {
+        head = new bytes[](count);
+        for (uint256 i = 0; i < count; i++) {
+            head[i] = bodies[i];
+        }
+    }
+
+    /** `bodies` followed by its first body, up to `count`. */
+    function _paddedTo(bytes[] memory bodies, uint256 count) private pure returns (bytes[] memory padded) {
+        padded = new bytes[](count);
+        for (uint256 i = 0; i < count; i++) {
+            padded[i] = bodies[i % bodies.length];
+        }
+    }
+
+    /** The bodies in the opposite order. */
+    function _reversed(bytes[] memory bodies) private pure returns (bytes[] memory reversed) {
+        reversed = new bytes[](bodies.length);
+        for (uint256 i = 0; i < bodies.length; i++) {
+            reversed[i] = bodies[bodies.length - 1 - i];
+        }
+    }
+
+    /** The leaves of bodies: the hash of the bytes of each. */
+    function _leavesOfBodies(bytes[] memory bodies) private pure returns (bytes32[] memory leaves) {
+        leaves = new bytes32[](bodies.length);
+        for (uint256 i = 0; i < bodies.length; i++) {
+            leaves[i] = keccak256(bodies[i]);
+        }
+    }
+
+    /** The bodies of a block with its identifiers exchanged: each keeps its layer and its value, and takes the key of the next one. */
+    function _exchanged(Case memory plan, Batch memory piece) private pure returns (bytes[] memory bodies) {
+        bodies = _bodiesOf(plan, piece);
+        for (uint256 i = 0; i < piece.blockSize; i++) {
+            StagedTx memory entry = plan.txs[piece.firstIndex + i];
+            bodies[i] = _bodyOf(entry.layer, plan.txs[piece.firstIndex + (i + 1) % piece.blockSize].key, entry.value);
+        }
+    }
+
+    /** Stages a block: `bodies` at Digest, none at PackedDigest. */
+    function _stageBatch(
+        AresEscrow escrow,
+        Case memory plan,
+        Batch memory piece,
+        bytes[] memory bodies
+    ) internal {
+        escrow.stageBatch(plan.cStar, plan.dStar, piece.firstIndex, piece.blockSize, piece.blockRoot, bodies, piece.proof);
+    }
+
+    /** Stages every block of the plan, in staging order, in the form the escrow's level takes. */
+    function _stageAllBatches(AresEscrow escrow, Case memory plan) internal {
+        bool atDigest = escrow.granularity() == uint8(AresEscrow.Granularity.Digest);
+        vm.startPrank(WRITER);
+        for (uint256 b = 0; b < plan.batches.length; b++) {
+            bytes[] memory bodies = atDigest ? _bodiesOf(plan, plan.batches[b]) : new bytes[](0);
+            _stageBatch(escrow, plan, plan.batches[b], bodies);
+        }
+        vm.stopPrank();
+        assertTrue(escrow.fullyStaged());
     }
 
     /** Every entry of the plan is final under its key, and final entry `i` is the transaction of leaf `i`. */

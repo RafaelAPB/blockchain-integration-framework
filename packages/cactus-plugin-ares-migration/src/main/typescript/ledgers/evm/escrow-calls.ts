@@ -6,23 +6,31 @@
  */
 
 import { decodeOutput, encodeArguments, encodeCall } from "./abi";
+import { hexToBytes } from "./hex";
+import { StagedPlanBatch } from "../../escrow-rules";
 
 /** The signatures of the escrow, as the contract declares them. */
 export const ESCROW_SIGNATURES = {
-  constructor: "constructor(address[],uint256)",
-  arm: "arm(bytes32,bytes32,uint256,uint256)",
+  constructor: "constructor(address[],uint256,uint8)",
+  prepare: "prepare(bytes32,bytes32,uint256,uint256)",
   stage: "stage(bytes32,bytes32,uint256,uint32,bytes,bytes,bytes32[])",
+  stageBatch:
+    "stageBatch(bytes32,bytes32,uint256,uint256,bytes32,bytes[],bytes32[])",
+  claim: "claim(bytes32,bytes32,uint256,uint32,bytes,bytes,bytes32[])",
   approve: "approve(bytes32,bytes32)",
   commit: "commit()",
   phase: "phase()",
-  armedTuple: "armedTuple()",
-  arms: "arms(bytes32,bytes32,uint256,uint256)",
+  granularity: "granularity()",
+  preparedTuple: "preparedTuple()",
+  preparers: "preparers(bytes32,bytes32,uint256,uint256)",
   approvalQuorum: "approvalQuorum()",
   committee: "committee()",
-  isArmed: "isArmed()",
+  isPrepared: "isPrepared()",
   isCommitted: "isCommitted()",
   isStaged: "isStaged(uint256)",
   isApproved: "isApproved(address)",
+  isClaimed: "isClaimed(uint256)",
+  claimedCount: "claimedCount()",
   stagedEntry: "stagedEntry(uint256)",
   stagedGet: "stagedGet(bytes)",
   stagedCount: "stagedCount()",
@@ -37,10 +45,10 @@ export const ESCROW_SIGNATURES = {
 } as const;
 
 /** The lifecycle of the escrow, as `phase()` reports it. */
-export type EscrowPhaseOnChain = "OPEN" | "ARMED" | "COMMITTED";
+export type EscrowPhaseOnChain = "OPEN" | "PREPARED" | "COMMITTED";
 
-/** What `armedTuple()` reports: the tuple the escrow was armed with. */
-export interface ArmedTupleOnChain {
+/** What `preparedTuple()` reports: the tuple the escrow was prepared with. */
+export interface PreparedTupleOnChain {
   readonly cStar: Uint8Array;
   readonly dStar: Uint8Array;
   readonly leafCount: bigint;
@@ -61,15 +69,21 @@ export interface CommitRecordOnChain {
   readonly transactionCount: bigint;
 }
 
-/** The creation code of the escrow followed by the arguments of its constructor. */
+/**
+ * The creation code of the escrow followed by the arguments of its
+ * constructor: the committee, the quorum, and the code of the granularity
+ * the escrow stores (the value of its enum Granularity).
+ */
 export function encodeDeployment(
   bytecode: Uint8Array,
   members: readonly string[],
   quorum: number,
+  granularityCode: number,
 ): Uint8Array {
   const data = encodeArguments(ESCROW_SIGNATURES.constructor, [
     members,
     BigInt(quorum),
+    BigInt(granularityCode),
   ]);
   const out = new Uint8Array(bytecode.length + data.length);
   out.set(bytecode);
@@ -77,14 +91,14 @@ export function encodeDeployment(
   return out;
 }
 
-/** arm(c*, d*, leafCount, depth) */
-export function encodeArm(
+/** prepare(c*, d*, leafCount, depth) */
+export function encodePrepare(
   cStar: Uint8Array,
   dStar: Uint8Array,
   leafCount: number,
   depth: number,
 ): Uint8Array {
-  return encodeCall(ESCROW_SIGNATURES.arm, [
+  return encodeCall(ESCROW_SIGNATURES.prepare, [
     cStar,
     dStar,
     BigInt(leafCount),
@@ -113,6 +127,44 @@ export function encodeStage(
   ]);
 }
 
+/** stageBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof) */
+export function encodeStageBatch(
+  cStar: Uint8Array,
+  dStar: Uint8Array,
+  batch: StagedPlanBatch,
+): Uint8Array {
+  return encodeCall(ESCROW_SIGNATURES.stageBatch, [
+    cStar,
+    dStar,
+    BigInt(batch.firstIndex),
+    BigInt(batch.blockSize),
+    hexToBytes(batch.blockRoot),
+    batch.entries.map(hexToBytes),
+    batch.proof.map(hexToBytes),
+  ]);
+}
+
+/** claim(c*, d*, leafIndex, layer, key, value, proof) */
+export function encodeClaim(
+  cStar: Uint8Array,
+  dStar: Uint8Array,
+  leafIndex: number,
+  layer: number,
+  key: Uint8Array,
+  value: Uint8Array,
+  proof: readonly Uint8Array[],
+): Uint8Array {
+  return encodeCall(ESCROW_SIGNATURES.claim, [
+    cStar,
+    dStar,
+    BigInt(leafIndex),
+    BigInt(layer),
+    key,
+    value,
+    proof,
+  ]);
+}
+
 /** approve(c*, d*) */
 export function encodeApprove(
   cStar: Uint8Array,
@@ -121,14 +173,14 @@ export function encodeApprove(
   return encodeCall(ESCROW_SIGNATURES.approve, [cStar, dStar]);
 }
 
-/** The calldata of `arms(c*, d*, leafCount, depth)`. */
-export function encodeArms(
+/** The calldata of `preparers(c*, d*, leafCount, depth)`. */
+export function encodePreparers(
   cStar: Uint8Array,
   dStar: Uint8Array,
   leafCount: number,
   depth: number,
 ): Uint8Array {
-  return encodeCall(ESCROW_SIGNATURES.arms, [
+  return encodeCall(ESCROW_SIGNATURES.preparers, [
     cStar,
     dStar,
     BigInt(leafCount),
@@ -173,14 +225,14 @@ function bigIntOf(value: unknown, what: string): bigint {
   return value;
 }
 
-/** `phase()`: 0 open, 1 armed, 2 committed. */
+/** `phase()`: 0 open, 1 prepared, 2 committed. */
 export function decodePhase(data: Uint8Array): EscrowPhaseOnChain {
   const phase = bigIntOf(firstOf("uint8", data), "the phase");
   if (phase === 0n) {
     return "OPEN";
   }
   if (phase === 1n) {
-    return "ARMED";
+    return "PREPARED";
   }
   if (phase === 2n) {
     return "COMMITTED";
@@ -188,8 +240,8 @@ export function decodePhase(data: Uint8Array): EscrowPhaseOnChain {
   throw new Error(`escrow: unknown phase ${phase}`);
 }
 
-/** `armedTuple()` */
-export function decodeArmedTuple(data: Uint8Array): ArmedTupleOnChain {
+/** `preparedTuple()` */
+export function decodePreparedTuple(data: Uint8Array): PreparedTupleOnChain {
   const values = decodeOutput("bytes32,bytes32,uint256,uint256", data);
   return {
     cStar: bytes32Of(values[0], "c*"),
@@ -211,6 +263,15 @@ export function decodeBool(data: Uint8Array): boolean {
     throw new Error("escrow: expected a boolean");
   }
   return value;
+}
+
+/** `granularity()`: the value of the contract's enum Granularity, 0 to 2. */
+export function decodeGranularity(data: Uint8Array): number {
+  const code = bigIntOf(firstOf("uint8", data), "the granularity");
+  if (code > 2n) {
+    throw new Error(`escrow: unknown granularity ${code}`);
+  }
+  return Number(code);
 }
 
 /** `committee()` and `approvers()` */

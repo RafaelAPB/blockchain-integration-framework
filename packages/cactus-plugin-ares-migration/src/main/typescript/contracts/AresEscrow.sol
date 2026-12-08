@@ -8,27 +8,53 @@ pragma solidity ^0.8.20;
  * ledger in which the writers stage the endorsed plan and through which the
  * plan is delivered by one commit transaction.
  *
- * The members are the members of the migration committee, and the quorum is
- * fixed at deployment. The escrow has four entry points and no other:
+ * The members are the members of the migration committee; the quorum and the
+ * migration granularity are fixed at deployment. The granularity is what the
+ * escrow stores for each entry of the plan: the latest value of each key
+ * (Packed), the key and a digest of the value (Digest), or one bit per entry
+ * that the user of the entry redeems (PackedDigest). The escrow has these
+ * entry points and no other:
  *
- *  arm()     a member's arm of the endorsed tuple (c*, d*, leafCount,
+ *  prepare()     a member's prepare of the endorsed tuple (c*, d*, leafCount,
  *            depth), once per member and tuple. The first tuple that the
- *            quorum of distinct members arms arms the escrow; an arm of any
+ *            quorum of distinct members prepares the escrow; an prepare of any
  *            other tuple counts for nothing.
- *  stage()   stores one plan transaction if the escrow is armed, the
- *            transaction carries the armed labels, its leaf is free, its key
+ *  stage()   stores one plan transaction if the escrow is prepared, the
+ *            transaction carries the prepared labels, its leaf is free, its key
  *            is not written by another leaf, and a Merkle proof shows that
  *            its leaf is the one at `leafIndex` of the tree with root d*.
- *            Callable by anyone. A resubmission of the same transaction
- *            changes nothing.
+ *            The form of the Packed level, where a transaction holds one
+ *            entry. Callable by anyone. A resubmission of the same
+ *            transaction changes nothing.
+ *  stageBatch()  stores a block of the plan with one proof, the form of the
+ *            Digest and PackedDigest levels, where a transaction holds
+ *            several entries. A block is aligned and complete: it starts at a
+ *            multiple of its size, its size is a power of two, and it holds
+ *            no leaf beyond the plan; with an odd last node paired with
+ *            itself, it is one node of the tree, and its proof is the sibling
+ *            path from the level of its size up to the root. At Digest the
+ *            block carries the body of each of its entries, the bytes its
+ *            leaf hashes, with the digest of the value in place of the value;
+ *            the escrow hashes each body as it is, the leaves must build the
+ *            root that the proof names, and the escrow keeps with each leaf
+ *            the key that its body names: a key exchanged among the entries
+ *            of a block breaks its proof. At PackedDigest it names its root
+ *            only, and the escrow keeps one bit per entry. Callable by
+ *            anyone.
  *  approve() records one approval of (c*, d*) per member.
  *  commit()  once the quorum is reached and every leaf of the plan is
  *            staged, makes the staged entries the final state. It does no
  *            work per entry, so its cost does not grow with the plan.
  *            Callable by anyone; it reverts otherwise.
+ *  claim()   at PackedDigest only, after the commit: the user of an entry
+ *            submits it with the proof of its leaf, and the escrow writes it
+ *            as final. Callable by anyone; a resubmission of the same claim
+ *            changes nothing.
  *
  * A leaf is keccak256(layer || key length || key || value), the two numbers
- * being uint32 in big-endian order. A parent is keccak256(left || right)
+ * being uint32 in big-endian order. At Digest the value of a transaction is
+ * the digest of the value it writes, as text, and the protocol core builds
+ * the plan so. A parent is keccak256(left || right)
  * over 32-byte operands, and an odd last node of a level is paired with
  * itself. This is the construction of the protocol core (plan-digest.ts)
  * and of the chaincode; the differential fixtures check the three against
@@ -41,8 +67,21 @@ pragma solidity ^0.8.20;
 contract AresEscrow {
     enum Phase {
         Open,
-        Armed,
+        Prepared,
         Committed
+    }
+
+    /**
+     * What the escrow stores for each entry of the plan: the latest value of
+     * each key (Packed), the key and a digest of the value (Digest), or one
+     * bit per entry (PackedDigest). The constructor takes the code of the
+     * level, an integer, so that one no level names reaches the escrow's own
+     * refusal; the `granularity()` view returns it.
+     */
+    enum Granularity {
+        Packed,
+        Digest,
+        PackedDigest
     }
 
     struct Entry {
@@ -51,7 +90,7 @@ contract AresEscrow {
         bytes value;
     }
 
-    struct ArmRecord {
+    struct PrepareRecord {
         bytes32 cStar;
         bytes32 dStar;
         uint256 leafCount;
@@ -62,6 +101,7 @@ contract AresEscrow {
     address[] private _members;
     mapping(address => bool) private _isMember;
     uint256 private _quorum;
+    uint8 private immutable _GRANULARITY;
 
     Phase private _phase = Phase.Open;
     bytes32 private _cStar;
@@ -69,38 +109,47 @@ contract AresEscrow {
     uint256 private _leafCount;
     uint256 private _depth;
 
-    // The arms, by the id of the tuple, and which member armed which tuple.
-    mapping(bytes32 => ArmRecord) private _arms;
-    mapping(bytes32 => mapping(address => bool)) private _armed;
+    // The prepares, by the id of the tuple, and which member prepared which tuple.
+    mapping(bytes32 => PrepareRecord) private _preparers;
+    mapping(bytes32 => mapping(address => bool)) private _prepared;
 
-    // The staged entries: written when staged, final once committed.
+    // The staged leaves: with an entry at Packed and Digest, with a bit only
+    // at PackedDigest, where the claim of the user writes the entry.
     mapping(uint256 => Entry) private _entries;
     mapping(uint256 => bool) private _staged;
     uint256 private _stagedCount;
-    // For each staged key, by the hash of its bytes, the leaf that staged it (1-based; 0 = none).
+    // For each written key, by the hash of its bytes, the leaf that wrote it (1-based; 0 = none).
     mapping(bytes32 => uint256) private _keyLeaf;
+    // At PackedDigest, the leaves whose entry the user claimed, and how many.
+    // The claimed entries are delivered in the order of the leaf indices, as
+    // the protocol core orders them: no order of the claims is kept.
+    mapping(uint256 => bool) private _claimed;
+    uint256 private _claimedTotal;
 
     mapping(address => bool) private _approved;
     address[] private _approvers;
 
     // What the escrow records when it commits is what it already holds:
-    // the armed tuple, the approvers and the size of the plan, readable
+    // the prepared tuple, the approvers and the size of the plan, readable
     // once the phase is Committed. The commit writes two slots and no
     // more, whatever the size of the plan.
     uint256 private _activations = 0;
 
-    event MemberArmed(address indexed member, bytes32 indexed tupleId, bytes32 cStar, bytes32 dStar, uint256 leafCount, uint256 depth);
-    event Armed(bytes32 indexed cStar, bytes32 indexed dStar, uint256 leafCount, uint256 depth);
+    event MemberPrepared(address indexed member, bytes32 indexed tupleId, bytes32 cStar, bytes32 dStar, uint256 leafCount, uint256 depth);
+    event Prepared(bytes32 indexed cStar, bytes32 indexed dStar, uint256 leafCount, uint256 depth);
     event Staged(uint256 indexed leafIndex, uint32 indexed layer, bytes key, bytes32 leaf);
+    event BatchStaged(uint256 indexed firstIndex, uint256 blockSize, uint256 entries);
+    event Claimed(uint256 indexed index, bytes key);
     event Approved(address indexed member, uint256 approvalCount);
     event Committed(bytes32 indexed cStar, bytes32 indexed dStar, address[] approvers, uint256 transactionCount);
 
     error InvalidCommittee();
-    error AlreadyArmed();
-    error InvalidArm();
+    error InvalidGranularity();
+    error AlreadyPrepared();
+    error InvalidPrepare();
     error StagingAfterCommit();
-    error StagingBeforeArmed();
-    error CommitBeforeArmed();
+    error StagingBeforePrepared();
+    error CommitBeforePrepared();
     error AlreadyCommitted();
     error LabelsMismatch();
     error InvalidEntry();
@@ -112,14 +161,22 @@ contract AresEscrow {
     error AlreadyApproved();
     error CommitWithoutQuorum();
     error PlanNotFullyStaged();
+    error InvalidBatch();
+    error StageFormNotAllowed();
+    error ClaimBeforeCommit();
+    error AlreadyClaimed();
 
     /**
-     * @param members  The keys of the migration committee; each arms and approves once.
-     * @param quorum   The number of distinct arms that arms the escrow, and of distinct approvals a commit needs.
+     * @param members  The keys of the migration committee; each prepares and approves once.
+     * @param quorum   The number of distinct members that prepare the escrow, and of distinct approvals a commit needs.
+     * @param granularityCode  What the escrow stores for each entry of the plan: the code of the level, 0, 1 or 2.
      */
-    constructor(address[] memory members, uint256 quorum) {
+    constructor(address[] memory members, uint256 quorum, uint8 granularityCode) {
         if (quorum < 1 || quorum > members.length) {
             revert InvalidCommittee();
+        }
+        if (granularityCode > uint8(Granularity.PackedDigest)) {
+            revert InvalidGranularity();
         }
         for (uint256 i = 0; i < members.length; i++) {
             address member = members[i];
@@ -130,15 +187,16 @@ contract AresEscrow {
             _members.push(member);
         }
         _quorum = quorum;
+        _GRANULARITY = granularityCode;
     }
 
     /**
-     * @notice Records that the caller arms the tuple. The first tuple that
-     *         the quorum of distinct members arms arms the escrow; an arm
+     * @notice Records that the caller prepares the tuple. The first tuple that
+     *         the quorum of distinct members prepares the escrow; an prepare
      *         of another tuple counts for nothing. Callable by a member,
      *         once per tuple.
      */
-    function arm(bytes32 cStar, bytes32 dStar, uint256 leafCount, uint256 depth) external {
+    function prepare(bytes32 cStar, bytes32 dStar, uint256 leafCount, uint256 depth) external {
         if (_phase == Phase.Committed) {
             revert StagingAfterCommit();
         }
@@ -146,14 +204,14 @@ contract AresEscrow {
             revert NotAMember();
         }
         if (leafCount < 1 || depth != _depthOf(leafCount)) {
-            revert InvalidArm();
+            revert InvalidPrepare();
         }
         bytes32 id = _tupleId(cStar, dStar, leafCount, depth);
-        if (_armed[id][msg.sender]) {
-            revert AlreadyArmed();
+        if (_prepared[id][msg.sender]) {
+            revert AlreadyPrepared();
         }
-        _armed[id][msg.sender] = true;
-        ArmRecord storage record = _arms[id];
+        _prepared[id][msg.sender] = true;
+        PrepareRecord storage record = _preparers[id];
         if (record.members.length == 0) {
             record.cStar = cStar;
             record.dStar = dStar;
@@ -161,23 +219,23 @@ contract AresEscrow {
             record.depth = depth;
         }
         record.members.push(msg.sender);
-        emit MemberArmed(msg.sender, id, cStar, dStar, leafCount, depth);
-        // Only while nothing armed the escrow: a second tuple cannot re-arm it.
+        emit MemberPrepared(msg.sender, id, cStar, dStar, leafCount, depth);
+        // Only while nothing prepared the escrow: a second tuple cannot re-prepare it.
         if (_phase == Phase.Open && record.members.length >= _quorum) {
-            _phase = Phase.Armed;
+            _phase = Phase.Prepared;
             _cStar = cStar;
             _dStar = dStar;
             _leafCount = leafCount;
             _depth = depth;
-            emit Armed(cStar, dStar, leafCount, depth);
+            emit Prepared(cStar, dStar, leafCount, depth);
         }
     }
 
     /**
      * @notice Stores one transaction of the plan after verifying that its
      *         leaf is the one at `leafIndex` of the tree with root d*.
-     *         Callable by anyone. A resubmission of the same transaction
-     *         changes nothing.
+     *         Callable by anyone, at Packed only. A resubmission of the same
+     *         transaction changes nothing.
      */
     function stage(
         bytes32 cStar,
@@ -191,11 +249,15 @@ contract AresEscrow {
         if (_phase == Phase.Committed) {
             revert StagingAfterCommit();
         }
-        if (_phase != Phase.Armed) {
-            revert StagingBeforeArmed();
+        if (_phase != Phase.Prepared) {
+            revert StagingBeforePrepared();
         }
         if (cStar != _cStar || dStar != _dStar) {
             revert LabelsMismatch();
+        }
+        // One transaction with its own proof is the form of the Packed level.
+        if (_GRANULARITY != uint8(Granularity.Packed)) {
+            revert StageFormNotAllowed();
         }
         if (key.length == 0) {
             revert InvalidEntry();
@@ -227,13 +289,222 @@ contract AresEscrow {
         emit Staged(leafIndex, layer, key, leaf);
     }
 
-    /** @notice Records the approval of the armed pair by the caller, once per member. */
+    /**
+     * @notice Stores a block of the plan after verifying that its root is
+     *         the node at the block's place in the tree with root d*. The
+     *         form of the Digest and PackedDigest levels. Callable by anyone.
+     *         A resubmission of a staged block changes nothing.
+     * @param firstIndex  The index of the block's first leaf: a multiple of `blockSize`.
+     * @param blockSize   The number of entries of the block: a power of two, none beyond the plan.
+     * @param blockRoot   The root of the block.
+     * @param entries     At Digest, the body of each of the block's transactions: the layer and the length of its key as uint32, then the key and its value, the bytes its leaf hashes; empty at PackedDigest.
+     * @param proof       The sibling hashes, from the level of the block up to the root.
+     */
+    function stageBatch(
+        bytes32 cStar,
+        bytes32 dStar,
+        uint256 firstIndex,
+        uint256 blockSize,
+        bytes32 blockRoot,
+        bytes[] calldata entries,
+        bytes32[] calldata proof
+    ) external {
+        if (_phase == Phase.Committed) {
+            revert StagingAfterCommit();
+        }
+        if (_phase != Phase.Prepared) {
+            revert StagingBeforePrepared();
+        }
+        if (cStar != _cStar || dStar != _dStar) {
+            revert LabelsMismatch();
+        }
+        // A block with one proof is the form of the Digest and PackedDigest levels.
+        if (_GRANULARITY == uint8(Granularity.Packed)) {
+            revert StageFormNotAllowed();
+        }
+        if (_GRANULARITY == uint8(Granularity.Digest)) {
+            _stageBatchOfDigest(firstIndex, blockSize, blockRoot, entries, proof);
+        } else {
+            // At PackedDigest the block names its root only.
+            if (entries.length != 0) {
+                revert InvalidBatch();
+            }
+            _stageBatchOfBits(firstIndex, blockSize, blockRoot, proof);
+        }
+    }
+
+    /**
+     * At PackedDigest the block names its root only: its proof shows that it
+     * is a node of the plan, and the escrow keeps one bit per entry.
+     */
+    function _stageBatchOfBits(uint256 firstIndex, uint256 blockSize, bytes32 blockRoot, bytes32[] calldata proof) private {
+        if (!_isAlignedBlock(firstIndex, blockSize)) {
+            revert InvalidBatch();
+        }
+        if (!_verifyBlockProof(blockRoot, firstIndex, blockSize, proof)) {
+            revert ProofInvalid();
+        }
+        uint256 stagedInBlock = _stagedInBlock(firstIndex, blockSize);
+        if (stagedInBlock == blockSize) {
+            // The block is staged: the proof ensured that the submission
+            // repeats it, so the resubmission changes nothing.
+            return;
+        }
+        if (stagedInBlock > 0) {
+            // Part of the block is staged by another submission.
+            revert AlreadyStaged();
+        }
+        for (uint256 i = 0; i < blockSize; i++) {
+            _staged[firstIndex + i] = true;
+        }
+        _stagedCount += blockSize;
+        emit BatchStaged(firstIndex, blockSize, blockSize);
+    }
+
+    /**
+     * At Digest the block carries the body of each of its entries, the bytes
+     * its leaf hashes. Its proof shows that its root is a node of the plan,
+     * the leaves that the hashes of the bodies make must build that root,
+     * and the escrow keeps, with the leaf of each body, the key that the body
+     * names. A key exchanged for another among the entries changes the leaf
+     * of its body, so the root of the block refuses it. The layer is bound by
+     * the proof and is not recorded: a layer other than zero would write a
+     * storage slot an entry.
+     */
+    function _stageBatchOfDigest(
+        uint256 firstIndex,
+        uint256 blockSize,
+        bytes32 blockRoot,
+        bytes[] calldata entries,
+        bytes32[] calldata proof
+    ) private {
+        if (!_isAlignedBlock(firstIndex, blockSize) || entries.length != blockSize) {
+            revert InvalidBatch();
+        }
+        // What the escrow is about to store: with each leaf of the block, the
+        // key of the body that made it.
+        bytes32[] memory leaves = new bytes32[](blockSize);
+        bytes[] memory keys = new bytes[](blockSize);
+        _readBodies(entries, leaves, keys);
+        // The proof names the block among the nodes of its level.
+        if (!_verifyBlockProof(blockRoot, firstIndex, blockSize, proof)) {
+            revert ProofInvalid();
+        }
+        // The leaves must build the root the proof names.
+        if (_blockRoot(leaves) != blockRoot) {
+            revert ProofInvalid();
+        }
+        uint256 stagedInBlock = _stagedInBlock(firstIndex, blockSize);
+        if (stagedInBlock == blockSize) {
+            // The block is staged: a resubmission changes nothing when it
+            // repeats what the escrow holds.
+            if (!_entriesRepeat(firstIndex, leaves, keys)) {
+                revert AlreadyStaged();
+            }
+            return;
+        }
+        if (stagedInBlock > 0) {
+            // Part of the block is staged by another submission.
+            revert AlreadyStaged();
+        }
+        _writeBlockOfDigest(firstIndex, leaves, keys);
+        _stagedCount += blockSize;
+        emit BatchStaged(firstIndex, blockSize, blockSize);
+    }
+
+    /**
+     * Reads the bodies of a block: the leaf of each is the hash of its bytes
+     * as they are, and a body names the length of its key in its bytes four
+     * to eight, the key coming next; its layer is in its first four bytes.
+     */
+    function _readBodies(
+        bytes[] calldata entries,
+        bytes32[] memory leaves,
+        bytes[] memory keys
+    ) private pure {
+        for (uint256 i = 0; i < entries.length; i++) {
+            bytes calldata body = entries[i];
+            // Eight bytes of header, and at least one of key.
+            if (body.length < 9) {
+                revert InvalidEntry();
+            }
+            uint256 keyLength = uint32(bytes4(body[4:8]));
+            if (keyLength == 0 || keyLength > body.length - 8) {
+                revert InvalidEntry();
+            }
+            // The leaf of the protocol core over the same bytes (readPlanBody of plan-digest.ts).
+            // forge-lint: disable-next-line(asm-keccak256)
+            leaves[i] = keccak256(body);
+            keys[i] = body[8:8 + keyLength];
+        }
+    }
+
+    /**
+     * Writes a block at Digest: the leaf of each key is claimed for its own
+     * leaf index, then the entries are stored. One key, one leaf, where the
+     * keys are known. A refusal below undoes the writes above it: the call
+     * reverts as a whole. The layer stored is zero: the proof of the body
+     * binds the layer, and a value other than zero in that slot costs the
+     * write of a slot an entry.
+     */
+    function _writeBlockOfDigest(
+        uint256 firstIndex,
+        bytes32[] memory leaves,
+        bytes[] memory keys
+    ) private {
+        for (uint256 i = 0; i < keys.length; i++) {
+            bytes32 keyId = _keyId(keys[i]);
+            uint256 owner = _keyLeaf[keyId];
+            if (owner != 0 && owner != firstIndex + i + 1) {
+                revert DuplicateKey();
+            }
+            _keyLeaf[keyId] = firstIndex + i + 1;
+        }
+        for (uint256 i = 0; i < keys.length; i++) {
+            _entries[firstIndex + i] = Entry({layer: 0, key: keys[i], value: abi.encodePacked(leaves[i])});
+            _staged[firstIndex + i] = true;
+        }
+    }
+
+    /** Whether a block starts at a multiple of its size, is a power of two of leaves, and holds no leaf beyond the plan. */
+    function _isAlignedBlock(uint256 firstIndex, uint256 blockSize) private view returns (bool) {
+        return blockSize >= 1 &&
+            (blockSize & (blockSize - 1)) == 0 &&
+            firstIndex % blockSize == 0 &&
+            firstIndex + blockSize <= _leafCount;
+    }
+
+    /** The number of leaves of a block that are staged already. */
+    function _stagedInBlock(uint256 firstIndex, uint256 blockSize) private view returns (uint256 stagedInBlock) {
+        for (uint256 i = 0; i < blockSize; i++) {
+            if (_staged[firstIndex + i]) {
+                stagedInBlock += 1;
+            }
+        }
+    }
+
+    /** Whether the entries a staged block holds are those of the leaves it computed and of the keys submitted. */
+    function _entriesRepeat(
+        uint256 firstIndex,
+        bytes32[] memory leaves,
+        bytes[] memory keys
+    ) private view returns (bool) {
+        for (uint256 i = 0; i < leaves.length; i++) {
+            Entry storage held = _entries[firstIndex + i];
+            if (!(_sameBytes(held.key, keys[i]) && _sameBytes(held.value, abi.encodePacked(leaves[i])))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** @notice Records the approval of the prepared pair by the caller, once per member. */
     function approve(bytes32 cStar, bytes32 dStar) external {
         if (_phase == Phase.Committed) {
             revert StagingAfterCommit();
         }
-        if (_phase != Phase.Armed) {
-            revert StagingBeforeArmed();
+        if (_phase != Phase.Prepared) {
+            revert StagingBeforePrepared();
         }
         if (cStar != _cStar || dStar != _dStar) {
             revert LabelsMismatch();
@@ -259,11 +530,11 @@ contract AresEscrow {
      *         and a plan of a thousand.
      */
     function commit() external {
-        if (_phase != Phase.Armed) {
+        if (_phase != Phase.Prepared) {
             if (_phase == Phase.Committed) {
                 revert AlreadyCommitted();
             }
-            revert CommitBeforeArmed();
+            revert CommitBeforePrepared();
         }
         if (_approvers.length < _quorum) {
             revert CommitWithoutQuorum();
@@ -276,25 +547,86 @@ contract AresEscrow {
         emit Committed(_cStar, _dStar, _approvers, _leafCount);
     }
 
+    /**
+     * @notice At PackedDigest, after the commit, writes one entry of the plan
+     *         as final after verifying that its leaf is the one at `leafIndex`
+     *         of the tree with root d*. The call of the entry's user.
+     *         Callable by anyone. A resubmission of the same claim changes
+     *         nothing.
+     */
+    function claim(
+        bytes32 cStar,
+        bytes32 dStar,
+        uint256 leafIndex,
+        uint32 layer,
+        bytes calldata key,
+        bytes calldata value,
+        bytes32[] calldata proof
+    ) external {
+        // The claim is the form of the PackedDigest level only.
+        if (_GRANULARITY != uint8(Granularity.PackedDigest)) {
+            revert StageFormNotAllowed();
+        }
+        if (_phase != Phase.Committed) {
+            revert ClaimBeforeCommit();
+        }
+        if (cStar != _cStar || dStar != _dStar) {
+            revert LabelsMismatch();
+        }
+        if (key.length == 0) {
+            revert InvalidEntry();
+        }
+        if (leafIndex >= _leafCount) {
+            revert IndexOutOfRange();
+        }
+        bytes32 keyId = _keyId(key);
+        if (_claimed[leafIndex]) {
+            Entry storage claimed = _entries[leafIndex];
+            if (claimed.layer == layer && _sameBytes(claimed.key, key) && _sameBytes(claimed.value, value)) {
+                return;
+            }
+            revert AlreadyClaimed();
+        }
+        // One key, one leaf: the claimed entries are delivered entries.
+        uint256 owner = _keyLeaf[keyId];
+        if (owner != 0 && owner != leafIndex + 1) {
+            revert DuplicateKey();
+        }
+        bytes32 leaf = _leafHash(layer, key, value);
+        if (!_verifyProof(leaf, leafIndex, proof)) {
+            revert ProofInvalid();
+        }
+        _claimed[leafIndex] = true;
+        _claimedTotal += 1;
+        _entries[leafIndex] = Entry({layer: layer, key: key, value: value});
+        _keyLeaf[keyId] = leafIndex + 1;
+        emit Claimed(leafIndex, key);
+    }
+
     // ---- views ---------------------------------------------------------------
 
-    /** The lifecycle phase: 0 open, 1 armed, 2 committed. */
+    /** The lifecycle phase: 0 open, 1 prepared, 2 committed. */
     function phase() external view returns (Phase) {
         return _phase;
     }
 
-    /** The tuple the escrow was armed with; zeros before that. */
-    function armedTuple() external view returns (bytes32 cStar_, bytes32 dStar_, uint256 leafCount_, uint256 depth_) {
+    /** What the escrow stores for each entry of the plan: 0 packed, 1 digest, 2 packed digest. */
+    function granularity() external view returns (uint8) {
+        return _GRANULARITY;
+    }
+
+    /** The tuple the escrow was prepared with; zeros before that. */
+    function preparedTuple() external view returns (bytes32 cStar_, bytes32 dStar_, uint256 leafCount_, uint256 depth_) {
         return (_cStar, _dStar, _leafCount, _depth);
     }
 
-    /** The members that armed the tuple, in order; none when no member did. */
-    function arms(bytes32 cStar, bytes32 dStar, uint256 leafCount, uint256 depth)
+    /** The members that prepared the tuple, in order; none when no member did. */
+    function preparers(bytes32 cStar, bytes32 dStar, uint256 leafCount, uint256 depth)
         external
         view
         returns (address[] memory)
     {
-        return _arms[_tupleId(cStar, dStar, leafCount, depth)].members;
+        return _preparers[_tupleId(cStar, dStar, leafCount, depth)].members;
     }
 
     function approvalQuorum() external view returns (uint256) {
@@ -305,25 +637,37 @@ contract AresEscrow {
         return _members;
     }
 
-    function isArmed() external view returns (bool) {
-        return _phase == Phase.Armed;
+    function isPrepared() external view returns (bool) {
+        return _phase == Phase.Prepared;
     }
 
     function isCommitted() external view returns (bool) {
         return _phase == Phase.Committed;
     }
 
+    /** Whether the leaf is staged: with an entry, or with a bit at packed digest. */
     function isStaged(uint256 leafIndex) external view returns (bool) {
         return _staged[leafIndex];
     }
 
+    /** The number of staged leaves, with an entry or with a bit. */
     function stagedCount() external view returns (uint256) {
         return _stagedCount;
     }
 
     /** Whether every leaf of the plan is staged, i.e., the staged set is the plan. */
     function fullyStaged() external view returns (bool) {
-        return _phase == Phase.Armed && _stagedCount == _leafCount;
+        return _phase == Phase.Prepared && _stagedCount == _leafCount;
+    }
+
+    /** Whether the entry of a leaf was claimed; false under another granularity. */
+    function isClaimed(uint256 leafIndex) external view returns (bool) {
+        return _claimed[leafIndex];
+    }
+
+    /** The number of entries the users claimed; 0 under another granularity. */
+    function claimedCount() external view returns (uint256) {
+        return _claimedTotal;
     }
 
     function isApproved(address member) external view returns (bool) {
@@ -338,14 +682,19 @@ contract AresEscrow {
         return _approvers;
     }
 
-    /** The staged transaction at a leaf: its layer, key and value. */
+    /**
+     * The entry a leaf holds: its layer, key and value. At Digest the value
+     * is the 32 bytes of the leaf, which commits to the value. At
+     * PackedDigest a staged leaf holds a bit only: the entry is empty until
+     * the user claims it.
+     */
     function stagedEntry(uint256 leafIndex) external view returns (uint32 layer, bytes memory key, bytes memory value) {
         require(_staged[leafIndex], "escrow: leaf not staged");
         Entry storage entry = _entries[leafIndex];
         return (entry.layer, entry.key, entry.value);
     }
 
-    /** The value staged for a key (empty when no leaf staged it). */
+    /** The value held for a key (empty when no leaf holds it). */
     function stagedGet(bytes calldata key) external view returns (bytes memory) {
         uint256 owner = _keyLeaf[_keyId(key)];
         if (owner == 0) {
@@ -366,15 +715,40 @@ contract AresEscrow {
         return _entries[owner - 1].value;
     }
 
-    /** The number of final entries: the number of the plan's transactions once committed, 0 until then. */
+    /**
+     * The number of final entries: the number of the plan's transactions once
+     * committed, 0 until then; at PackedDigest the number of claimed entries.
+     */
     function finalCount() external view returns (uint256) {
-        return _phase == Phase.Committed ? _leafCount : 0;
+        if (_phase != Phase.Committed) {
+            return 0;
+        }
+        return _GRANULARITY == uint8(Granularity.PackedDigest) ? _claimedTotal : _leafCount;
     }
 
-    /** The key of the final entry at a leaf index; nothing is final before the commit. */
-    function finalKeyAt(uint256 leafIndex) external view returns (bytes memory) {
-        require(_phase == Phase.Committed && leafIndex < _leafCount, "escrow: no final entry at that index");
-        return _entries[leafIndex].key;
+    /**
+     * The key of the final entry at a position: of leaf `position` at Packed
+     * and Digest; at PackedDigest, of the `position`-th claimed leaf, the
+     * claimed leaves taken in the order of their indices. Nothing is final
+     * before the commit.
+     */
+    function finalKeyAt(uint256 position) external view returns (bytes memory) {
+        if (_GRANULARITY == uint8(Granularity.PackedDigest)) {
+            require(_phase == Phase.Committed && position < _claimedTotal, "escrow: no final entry at that position");
+            // The bits of the claimed leaves, one word for 256 leaves.
+            uint256 seen = 0;
+            for (uint256 leaf = 0; leaf < _leafCount; leaf += 1) {
+                if (_claimed[leaf]) {
+                    if (seen == position) {
+                        return _entries[leaf].key;
+                    }
+                    seen += 1;
+                }
+            }
+            revert("escrow: no final entry at that position");
+        }
+        require(_phase == Phase.Committed && position < _leafCount, "escrow: no final entry at that index");
+        return _entries[position].key;
     }
 
     /** What the escrow recorded when it committed: the labels, the approvers and the count; nothing else. */
@@ -397,6 +771,13 @@ contract AresEscrow {
     function _depthOf(uint256 leafCount) private pure returns (uint256 depth) {
         for (uint256 size = leafCount; size > 1; size = (size + 1) / 2) {
             depth += 1;
+        }
+    }
+
+    /** The number of levels of a complete block of `blockSize` leaves. */
+    function _blockLevels(uint256 blockSize) private pure returns (uint256 levels) {
+        for (uint256 size = blockSize; size > 1; size /= 2) {
+            levels += 1;
         }
     }
 
@@ -445,6 +826,22 @@ contract AresEscrow {
         }
     }
 
+    /** The root of the tree over the leaves of a complete block, a power of two of them; the leaves are left as they are. */
+    function _blockRoot(bytes32[] memory leaves) private pure returns (bytes32 root) {
+        bytes32[] memory level = new bytes32[](leaves.length);
+        for (uint256 i = 0; i < leaves.length; i++) {
+            level[i] = leaves[i];
+        }
+        while (level.length > 1) {
+            bytes32[] memory next = new bytes32[](level.length / 2);
+            for (uint256 i = 0; i < next.length; i++) {
+                next[i] = _hashPair(level[2 * i], level[2 * i + 1]);
+            }
+            level = next;
+        }
+        root = level[0];
+    }
+
     function _sameBytes(bytes memory left, bytes memory right) private pure returns (bool) {
         if (left.length != right.length) {
             return false;
@@ -470,6 +867,39 @@ contract AresEscrow {
         uint256 cursor = index;
         uint256 size = _leafCount;
         for (uint256 level = 0; level < _depth; level++) {
+            if (cursor % 2 == 0) {
+                bytes32 sibling = cursor + 1 < size ? proof[level] : current;
+                current = _hashPair(current, sibling);
+            } else {
+                current = _hashPair(proof[level], current);
+            }
+            cursor /= 2;
+            size = (size + 1) / 2;
+        }
+        return current == _dStar;
+    }
+
+    /**
+     * Whether `blockRoot` is the node at the place of the block among the
+     * nodes of its level in the tree with root d*. An odd last node of a
+     * level is paired with itself.
+     */
+    function _verifyBlockProof(bytes32 blockRoot, uint256 firstIndex, uint256 blockSize, bytes32[] calldata proof)
+        private
+        view
+        returns (bool)
+    {
+        uint256 levels = _blockLevels(blockSize);
+        if (proof.length != _depth - levels) {
+            return false;
+        }
+        bytes32 current = blockRoot;
+        uint256 cursor = firstIndex / blockSize;
+        uint256 size = _leafCount;
+        for (uint256 level = 0; level < levels; level++) {
+            size = (size + 1) / 2;
+        }
+        for (uint256 level = 0; level < proof.length; level++) {
             if (cursor % 2 == 0) {
                 bytes32 sibling = cursor + 1 < size ? proof[level] : current;
                 current = _hashPair(current, sibling);

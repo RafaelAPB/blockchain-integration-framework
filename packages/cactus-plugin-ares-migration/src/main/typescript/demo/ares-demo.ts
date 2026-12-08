@@ -6,24 +6,56 @@
  * digest d*, the staging and the member approvals on the escrow, the commit
  * transaction and the escrow's record, activation count, burn-on-source
  * proof, sampled oracle reads + nonce liveness, ORACLE_ROLE re-grant at
- * redeploy - plus a compact phase/cost summary.
+ * redeploy - plus the operations of the run, counted by kind, and the
+ * cost of the transactions of its escrow by entry point, both read off the
+ * run's operation log.
  *
  * Committee: the paper's worked example (n=3, f=1, Q_e=2) so the transcript
  * shows real endorsement rounds. Ledgers: simulated facades (TODO-MVP).
+ *
+ * Two assets (ASSET): the SATP oracle, the default; or migration tokens,
+ * ERC-20 contracts that implement IMigrationCapable, each read through its
+ * snapshot and closed by its decommission.
  */
 
 import { AresMigrationRun } from "../run";
+import {
+  AresOperation,
+  countOperationsByKind,
+  formatEscrowGas,
+  inMemoryOperationLog,
+} from "../operation-log";
 import { checkInvariants } from "../invariants";
 import { judgeBlame, judgeVerifies } from "../judge";
-import { EvalDirection, buildEvalScenario } from "../ledgers/eval-scenario";
+import {
+  EvalAsset,
+  EvalDirection,
+  buildEvalScenario,
+} from "../ledgers/eval-scenario";
+import { checkTokenLiveness } from "../ledgers/token-scenario";
 import {
   checkOracleLiveness,
   reestablishOracleRoles,
   satpOracleInterfacePinned,
 } from "../ledgers/oracle-scenario";
 
+/** The operations of the run on a line of the transcript: their number, then their kinds by count. */
+function operationsLine(operations: readonly AresOperation[]): string {
+  const counts = Object.entries(countOperationsByKind(operations)).sort(
+    (first, second) =>
+      second[1] - first[1] || first[0].localeCompare(second[0]),
+  );
+  return `${operations.length} (${counts
+    .map(([kind, count]) => `${kind} ${count}`)
+    .join(", ")})`;
+}
+
 export interface DemoOptions {
   readonly direction: EvalDirection;
+  /** What the source holds: the SATP oracle, or migration tokens (besu to fabric only). */
+  readonly asset?: EvalAsset;
+  /** Holders per token, for the token asset (10 when omitted). */
+  readonly holdersPerContract?: number;
   readonly keys?: number;
   readonly committeeSize?: number;
   readonly quorumSize?: number;
@@ -37,28 +69,47 @@ export async function runDemoTranscript(options: DemoOptions): Promise<number> {
   const keys = options.keys ?? 10;
   const committeeSize = options.committeeSize ?? 3;
   const quorumSize = options.quorumSize ?? 2;
+  const asset: EvalAsset = options.asset ?? "oracle";
   const scenario = await buildEvalScenario({
     direction: options.direction,
+    asset,
     keys,
     contracts: 1,
+    ...(asset === "token" && {
+      holdersPerContract: options.holdersPerContract ?? 10,
+    }),
     committeeSize,
     quorumSize,
     conflicts: 0,
     abortAt: undefined,
   });
 
+  const what = asset === "token" ? "migration tokens" : "the SATP oracle";
   console.log(
-    `=== Ares demo: migrating the SATP oracle (${options.direction.replace("-to-", "→")}; simulated ledgers) ===`,
+    `=== Ares demo: migrating ${what} (${options.direction.replace("-to-", "→")}; simulated ledgers) ===`,
   );
-  console.log(
-    `committee n=${committeeSize} Q_e=${quorumSize}; scope ${scenario.oracle.records} oracle records + ${scenario.oracle.nonceKeys.length} nonce scalar(s) across ${scenario.sourceDescriptor.contracts.kv.length} contract namespace(s)`,
-  );
-  console.log(
-    satpOracleInterfacePinned()
-      ? `oracle interface: pinned to the satp-hermes OracleTestContract artifact (setData/getData/getNonce/ORACLE_ROLE selectors verified)`
-      : `oracle interface: UNPINNED (satp-hermes artifact not resolvable at runtime)`,
-  );
+  if (asset === "token" && scenario.token !== null) {
+    console.log(
+      `committee n=${committeeSize} Q_e=${quorumSize}; scope ${scenario.token.entries} balances across ${scenario.token.tokens.length} token(s), ${scenario.token.holdersPerContract} holders each; granularity ${scenario.config.migrationGranularity ?? "packed"}`,
+    );
+    for (const token of scenario.token.tokens) {
+      console.log(
+        `token           : ${token.namespace} at ${token.address}, ${token.holders.length} holder(s), snapshot at height ${scenario.config.cutoffHeight}`,
+      );
+    }
+  } else {
+    console.log(
+      `committee n=${committeeSize} Q_e=${quorumSize}; scope ${scenario.oracle.records} oracle records + ${scenario.oracle.nonceKeys.length} nonce scalar(s) across ${scenario.sourceDescriptor.contracts.kv.length} contract namespace(s)`,
+    );
+    console.log(
+      satpOracleInterfacePinned()
+        ? `oracle interface: pinned to the satp-hermes OracleTestContract artifact (setData/getData/getNonce/ORACLE_ROLE selectors verified)`
+        : `oracle interface: UNPINNED (satp-hermes artifact not resolvable at runtime)`,
+    );
+  }
 
+  // The run logs its operations in memory: the transcript counts them.
+  const { log, operations } = inMemoryOperationLog("demo");
   const run = new AresMigrationRun({
     config: scenario.config,
     members: scenario.members,
@@ -66,6 +117,7 @@ export async function runDemoTranscript(options: DemoOptions): Promise<number> {
     sourceAnchor: scenario.source.anchor,
     targetLedger: scenario.target.target,
     invariantObserver: (state) => checkInvariants(state),
+    operationLog: log,
   });
 
   const started = Date.now();
@@ -150,29 +202,44 @@ export async function runDemoTranscript(options: DemoOptions): Promise<number> {
     }
   }
 
-  // Oracle liveness: the oracle keeps serving reads after migration -
-  // sampled record ids must return the exact source payload, and the
-  // migrated nonce must equal the source nonce.
-  const liveness = await checkOracleLiveness(scenario);
-  for (const probe of liveness.sampledRecords) {
-    console.log(
-      `oracle read     : ${probe.key.slice(0, 26)}... -> ${probe.expected} ${
-        probe.ok ? "OK (exact source payload)" : "MISMATCH"
-      }`,
-    );
-  }
-  for (const probe of liveness.nonceProbes) {
-    console.log(
-      `oracle nonce    : ${probe.key} = ${probe.served ?? "<unserved>"} (source ${
-        probe.expected
-      }) ${probe.ok ? "OK" : "MISMATCH"}`,
-    );
+  // The asset keeps serving its reads after the migration. Oracle: sampled
+  // record ids must return the exact source payload, and the migrated nonce
+  // must equal the source nonce. Token: the balances of the target are the
+  // balances of the source.
+  let assetServesReads: boolean;
+  if (scenario.token !== null) {
+    const liveness = await checkTokenLiveness(scenario, { sampleSize: 5 });
+    for (const probe of liveness.sampledBalances) {
+      console.log(
+        `balance read    : ${probe.key} -> ${probe.served ?? "<unserved>"} (source ${probe.expected}) ${probe.ok ? "OK" : "MISMATCH"}`,
+      );
+    }
+    assetServesReads = liveness.ok;
+  } else {
+    const liveness = await checkOracleLiveness(scenario);
+    for (const probe of liveness.sampledRecords) {
+      console.log(
+        `oracle read     : ${probe.key.slice(0, 26)}... -> ${probe.expected} ${
+          probe.ok ? "OK (exact source payload)" : "MISMATCH"
+        }`,
+      );
+    }
+    for (const probe of liveness.nonceProbes) {
+      console.log(
+        `oracle nonce    : ${probe.key} = ${probe.served ?? "<unserved>"} (source ${
+          probe.expected
+        }) ${probe.ok ? "OK" : "MISMATCH"}`,
+      );
+    }
+    assetServesReads = liveness.ok;
   }
 
   // Role re-establishment at redeploy (the cross-authentication step):
   // ORACLE_ROLE is granted to the identity-mapped operator on the
   // redeployed oracle (TODO-MVP: simulated - no real grantRole tx is sent).
-  const roleGrants = reestablishOracleRoles(scenario);
+  // The tokens carry no role: their holders keep their addresses.
+  const roleGrants =
+    scenario.token === null ? reestablishOracleRoles(scenario) : [];
   for (const grant of roleGrants) {
     console.log(
       `role re-grant   : ORACLE_ROLE ${grant.roleId.slice(0, 14)}... -> ${grant.targetOperator} on ${grant.namespace} (simulated redeploy)`,
@@ -189,6 +256,8 @@ export async function runDemoTranscript(options: DemoOptions): Promise<number> {
   console.log(
     `wall clock      : ${elapsedMs} ms (in-process committee + simulated ledgers)`,
   );
+  console.log(`operations      : ${operationsLine(operations)}`);
+  console.log(`escrow gas      : ${formatEscrowGas(operations)}`);
   console.log(
     `report artifact : evidence bundle of ${JSON.stringify(outcome.evidence).length} JSON bytes (see eval harness reports for full metrics)`,
   );
@@ -202,8 +271,9 @@ export async function runDemoTranscript(options: DemoOptions): Promise<number> {
     new Set(approvals).size >= quorumSize &&
     escrowRecord !== null &&
     decommission?.complete === true &&
-    liveness.ok &&
-    roleGrants.length === scenario.sourceDescriptor.contracts.kv.length;
+    assetServesReads &&
+    (scenario.token !== null ||
+      roleGrants.length === scenario.sourceDescriptor.contracts.kv.length);
   console.log(`=== demo result: ${clean ? "CLEAN COMMIT" : "UNCLEAN"} ===`);
   return clean ? 0 : 1;
 }

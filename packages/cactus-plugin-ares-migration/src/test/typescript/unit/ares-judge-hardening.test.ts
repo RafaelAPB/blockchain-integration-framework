@@ -149,6 +149,7 @@ describe("Judge (hardened)", () => {
       ...evidence,
       config,
       cfgDigest: digestConfig(config),
+      agreement: null,
       configEndorsements: [],
       acceptedViews: [],
       rejectedViews: [],
@@ -182,6 +183,22 @@ describe("Judge (hardened)", () => {
     const { evidence, keyring } = await committedEvidence();
     const hostileBundles = [
       { ...evidence, cfgDigest: "not-a-digest" },
+      // The signature of the leader on the agreement record: a member and
+      // its signature, or nothing.
+      {
+        ...evidence,
+        agreement: {
+          leaderId: "M1",
+          signature: "not-a-signature",
+        } as unknown as EvidenceBundle["agreement"],
+      },
+      {
+        ...evidence,
+        agreement: {
+          leaderId: 7,
+          signature: new Uint8Array(64),
+        } as unknown as EvidenceBundle["agreement"],
+      },
       { ...evidence, acceptedViews: undefined as unknown as SignedView[] },
       {
         ...evidence,

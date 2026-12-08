@@ -26,7 +26,15 @@ import {
   digestConfig,
   proofFormatOf,
 } from "./ares-cfg";
-import { MerkleProof, buildMerkleTree, verifyMerkleInclusion } from "./merkle";
+import {
+  MerkleLevels,
+  MerkleProof,
+  MerkleTree,
+  buildMerkleTree,
+  merkleLeafHash,
+  merkleValueHash,
+  verifyMerkleInclusion,
+} from "./merkle";
 import {
   PublicKeyring,
   isPublicKey,
@@ -36,13 +44,14 @@ import {
 import { keccak256Hex } from "./canonical";
 
 /**
- * The notary's signature over one entry of a view, under the proof format
+ * A notarization of one entry of a view, under the proof format
  * "notarization". The signed message is {@link notarizationDigest}: the
  * entry, the height and the state root of its view's header, the source
- * ledger, the run, and the notary's own identifier - so that the name of
- * the signer cannot be changed after the signing. The notary is a party
- * distinct from the members; the signature verifies under the public key
- * the run holds for the notary, not under any key the name stands for.
+ * ledger, the run, and the signer's own identifier - so that the name of
+ * the signer cannot be changed after the signing. The signer is the reader
+ * of the node of the member that holds the migrator role, which is no party
+ * apart from the members; the signature verifies under the public key the
+ * run holds for that reader, not under any key the name stands for.
  */
 export interface EntryNotarization {
   /** The identifier of the notary that signed, as its key pair names it. */
@@ -304,6 +313,15 @@ export function assertProofVerifiable(
  * key of the run's notary: read under the notarization format only.
  * Throws the typed {@link AresConfigError} when the format of `cfg` cannot
  * be verified here at all (see {@link assertProofVerifiable}).
+ *
+ * Under the Merkle format a view is proven in one of two ways, which accept
+ * and refuse alike. A view that commits the whole state - its view root is
+ * the state root the source committed, and no key appears twice in it - is
+ * proven against the tree rebuilt over its entries, which is then the state
+ * tree itself: every proof is compared with the levels of that tree
+ * ({@link stateTreeOf}, {@link proofAgreesWithTree}). Any other view is
+ * proven by walking every proof to the state root, a digest a level: a
+ * verifier that holds no tree to compare with has no other way.
  */
 export function acceptSignedView(
   view: SignedView,
@@ -334,10 +352,10 @@ export function acceptSignedView(
       detail: `state root ${view.header.stateRoot} is not committed by ${sourceCommitment.ledgerId} at height ${sourceCommitment.height}`,
     };
   }
-  const recomputedViewRoot = buildMerkleTree(
+  const rebuilt = buildMerkleTree(
     view.entries.map((entry) => ({ key: entry.key, value: entry.value })),
-  ).root;
-  if (recomputedViewRoot !== view.header.viewRoot) {
+  );
+  if (rebuilt.root !== view.header.viewRoot) {
     return {
       accepted: false,
       reason: "view-root-mismatch",
@@ -347,9 +365,17 @@ export function acceptSignedView(
   // Scope membership is checked once per entry: a set makes it a constant
   // time lookup instead of a scan of cfg.scope per entry.
   const scope = new Set(cfg.scope);
+  // The proofs of the entries have a tree to be compared with only under
+  // the Merkle format, and only for a view of the whole state.
+  const stateTree =
+    proofFormat === "merkle" ? stateTreeOf(view, rebuilt) : undefined;
   for (const entry of view.entries) {
     if (proofFormat === "merkle") {
-      if (!verifyInclusionAgainst(entry, view.header.stateRoot)) {
+      const proven =
+        stateTree === undefined
+          ? verifyInclusionAgainst(entry, view.header.stateRoot)
+          : proofAgreesWithTree(entry, stateTree);
+      if (!proven) {
         return {
           accepted: false,
           reason: "merkle-proof-failure",
@@ -632,6 +658,89 @@ export function validateSignedViewStructure(
 
 function verifyInclusionAgainst(entry: ViewEntry, stateRoot: string): boolean {
   return verifyMerkleInclusion(entry.key, entry.value, entry.proof, stateRoot);
+}
+
+/** A state tree to compare the proofs of a view with. */
+interface StateTree {
+  readonly levels: MerkleLevels;
+  /** The position of the leaf of each key of the view, by key. */
+  readonly leafOf: Readonly<Record<string, number>>;
+}
+
+/**
+ * The state tree of a view that commits the whole state, for its proofs to
+ * be compared with instead of walked: the levels of the tree rebuilt over
+ * the entries of the view, and where the leaf of every key stands on the
+ * leaf level. Such a view carries the state root for view root, so the tree
+ * rebuilt over its entries - whose root is that root - is the tree the
+ * source committed.
+ *
+ * No tree for any other view. One whose view root is not the state root is
+ * a view of a scope smaller than the state. One where a key appears twice
+ * has two leaves for one key, and a position names one of them: the proof
+ * of either entry is walked from the entry it claims.
+ */
+function stateTreeOf(
+  view: SignedView,
+  rebuilt: MerkleTree,
+): StateTree | undefined {
+  if (view.header.viewRoot !== view.header.stateRoot) {
+    return undefined;
+  }
+  // Without a prototype: a key named like a member of Object.prototype
+  // (a plain "__proto__" in particular) has a leaf like any other.
+  const leafOf: Record<string, number> = Object.create(null);
+  for (const [index, key] of rebuilt.keys.entries()) {
+    if (leafOf[key] !== undefined) {
+      return undefined;
+    }
+    leafOf[key] = index;
+  }
+  return { levels: rebuilt.levels, leafOf };
+}
+
+/**
+ * Whether the proof of an entry agrees with the levels of the state tree,
+ * which is to say whether a walk of it from the leaf of the entry reaches
+ * the root of that tree: it is bound to the key and the value of the entry
+ * (the leaf hash is recomputed, as a proof cannot be transplanted between
+ * entries), its path is as long as the levels below the root, and on every
+ * level it names the node beside the position of the leaf, on the side that
+ * node lies on. From its own leaf a path climbs through these nodes and
+ * through no others, so what the walk accepts this accepts.
+ *
+ * The side is free where a node is paired with itself, the last of an odd
+ * level: its sibling is the node itself, and the parent hashes that pair
+ * alike whichever side is named, so the walk accepts the proof with either.
+ */
+function proofAgreesWithTree(entry: ViewEntry, stateTree: StateTree): boolean {
+  const { proof } = entry;
+  const leafHash = merkleLeafHash(entry.key, merkleValueHash(entry.value));
+  if (proof.key !== entry.key || proof.leafHash !== leafHash) {
+    return false;
+  }
+  const { levels, leafOf } = stateTree;
+  if (proof.path.length !== levels.length - 1) {
+    return false;
+  }
+  let index = leafOf[entry.key];
+  for (let depth = 0; depth < proof.path.length; depth++) {
+    const level = levels[depth];
+    const beside =
+      index % 2 === 0 ? Math.min(index + 1, level.length - 1) : index - 1;
+    const node = proof.path[depth];
+    if (node.siblingHash !== level[beside]) {
+      return false;
+    }
+    if (
+      node.siblingOnLeft !== beside < index &&
+      level[beside] !== level[index]
+    ) {
+      return false;
+    }
+    index = Math.floor(index / 2);
+  }
+  return true;
 }
 
 /** Creates the commitment view handed to acceptance checks. */

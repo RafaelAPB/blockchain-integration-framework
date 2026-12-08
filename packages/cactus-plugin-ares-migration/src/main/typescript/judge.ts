@@ -4,6 +4,7 @@
  *
  * The evidence bundle E(sigma) is the set of all signed artifacts of a run:
  * view headers and views, the quorum-endorsed conflict decisions D, the
+ * signature of the leader on the agreement record, the
  * endorsement lists P, P* and E_d, the checkpoints, the commit record the
  * writers submitted, and the commit record the escrow holds.
  *
@@ -22,7 +23,9 @@
  *    treated as rejected artifacts with blame, never crash the re-verification;
  *    every published view is judged on its own content;
  *  - quorum counts are restricted to cfg.committee (Invariant 4): signatures
- *    from identities outside the migration committee never count;
+ *    from identities outside the migration committee never count; the
+ *    endorsement of the configuration makes the agreement record, and every
+ *    quorum after it is counted over the members of the record alone;
  *  - two distinct endorsed decision records for the same conflict are the
  *    Definition-8 inconsistent witness: only the members whose signatures
  *    verify over every one of them are blamed; a record resolves a conflict
@@ -34,11 +37,21 @@
  *  - every approval the escrow recorded is attributed to a member by that
  *    member's signature over the approval; an approver without a valid
  *    endorsement of both digests is blamed, a name nobody signed is a
- *    finding against nobody (approval-unattributed);
+ *    finding against nobody (approval-unattributed); an approval, an
+ *    endorsement or the agreement record itself that a member outside the
+ *    agreement record signed is a finding against nobody too, and counts for
+ *    nothing: the member agreed to no configuration of this run;
  *  - a committed run whose evidence lacks the escrow's record or the final
  *    state is not sound, complete or fair: missing evidence is not sound;
- *  - checkpoints are exactly one per layer index, contiguous from the first
- *    layer; a duplicate fails integrity and is its signer's;
+ *    what the state must hold for each entry is fixed by the migration
+ *    granularity of the configuration (the value, its digest, or nothing
+ *    until the user's claim);
+ *  - checkpoints are exactly one per batch index, contiguous from the first
+ *    batch (a batch is a layer at packed and a block of the plan tree at
+ *    digest and packed digest), and each is the digest of the checkpoint
+ *    before it and of its batch, back to c*; a duplicate fails integrity and
+ *    is its signer's; a gap is missing evidence that no member signs, and is
+ *    a finding against nobody;
  *  - a commit the escrow executed although its own rules refuse it is an
  *    escrow finding ({@link EscrowFinding}): reported against the escrow,
  *    never a blame output;
@@ -49,9 +62,11 @@
 
 import {
   AresConfig,
-  MigrationDetail,
+  MigrationGranularity,
   digestConfig,
+  configuredGranularityOf,
   proofFormatOf,
+  stageBatchSizeOf,
 } from "./ares-cfg";
 import { keccak256Hex } from "./canonical";
 import {
@@ -84,12 +99,15 @@ import { ConsolidatedView, MergeAbortedError, mergeViews } from "./merge";
 import {
   AresPlanError,
   MigrationPlan,
-  PlanLayer,
+  StagingUnit,
   buildPlanWithDigest,
   checkpointDigest,
+  deliveredValueOf,
+  stagingUnitsOf,
   targetKeyOf,
 } from "./plan";
 import { CommitRecord, digestOfEscrowLabel } from "./target-ledger";
+import { agreementRecordDigest } from "./run-log";
 import { EscrowCommitRecord, EscrowViolationName } from "./escrow-rules";
 
 /** Trace events (Definition 6): one step of the run's trace sigma. */
@@ -97,7 +115,7 @@ export type TraceAction =
   | "accept"
   | "sign"
   | "adopt"
-  | "arm"
+  | "prepare"
   | "approve"
   | "stage"
   | "commit"
@@ -134,13 +152,30 @@ export interface EndorsedDecision {
   readonly quorumMet: boolean;
 }
 
-/** One checkpoint entry (Invariant 5). */
+/** One checkpoint entry (Invariant 5): the leader's record of the batches the escrow confirmed. */
 export interface CheckpointRecord {
+  /** The index of the batch the checkpoint closes, among the batches of the plan. */
   readonly index: number;
+  /** The digest of that batch: the digest of its layer at packed, the root of its block at digest and packed digest. */
   readonly layerDigest: string;
+  /**
+   * The checkpoint of the batch: the digest of the checkpoint before it and
+   * of the batch, back to c*. It commits to every batch confirmed so far,
+   * in order.
+   */
   readonly processedPrefixDigest: string;
+  /** d*: the plan whose batches the checkpoint counts. */
+  readonly dStar: string;
   readonly recordedBy: string;
   /** The recorder's signature over what the checkpoint commits to. */
+  readonly signature: Uint8Array;
+}
+
+/** The agreement record as the evidence holds it: the member that signed it, and its signature. */
+export interface AgreementSignature {
+  /** The member that signed the agreement record: the first of the committee. */
+  readonly leaderId: string;
+  /** The signature, over digest(cfg) with the endorsements P on it. */
   readonly signature: Uint8Array;
 }
 
@@ -161,21 +196,55 @@ export interface EscrowFinding {
 /**
  * An inconsistency of the evidence that no member's signature attributes
  * to a member: a finding against nobody (Theorem 3: the verifier names
- * faulty members only).
+ * faulty members only). It is also where the verifier reports what no
+ * member's signature can stand for: a view, an endorsement or an approval
+ * of a member outside the agreement record, and the members the evidence
+ * records as absent from a round or still pending when it ended.
  */
 export interface UnattributedFinding {
   readonly violation: string;
   readonly detail: string;
 }
 
+/** The rounds that call the members one after another, in committee order. */
+export type AttendedRound = "extraction" | "prepare" | "approval";
+
+/**
+ * How a round ended. `quorum`: the quorum was complete, and the members not
+ * yet called were not called. `members`: every member of the round was
+ * called. `budget`: the round's budget ended it, with members not called.
+ * `aborted`: the run aborted while the round was open.
+ */
+export type RoundEnding = "quorum" | "members" | "budget" | "aborted";
+
+/**
+ * A round of the run as it ended: who was absent and who was still pending.
+ * The evidence says it of its own run: no member signs it, and nobody is
+ * blamed for it. A member is absent when its call stayed silent until its
+ * budget ended; pending when the round ended before it was called.
+ */
+export interface RoundAttendance {
+  readonly round: AttendedRound;
+  readonly ended: RoundEnding;
+  /** The members whose call stayed silent, in committee order. */
+  readonly absent: readonly string[];
+  /** The members of the round not called when it ended, in committee order. */
+  readonly pending: readonly string[];
+}
+
 /** The evidence bundle E(sigma) of a run (Definition 8). */
 export interface EvidenceBundle {
   readonly config: AresConfig;
   readonly cfgDigest: string;
-  /** How much of each migrated record the escrow stores: the migration detail of the configuration. */
-  readonly migrationDetail: MigrationDetail;
+  /** How much of each migrated record the escrow stores: the migration granularity of the configuration. */
+  readonly migrationGranularity: MigrationGranularity;
   /** P: configuration endorsements collected by Agreement. */
   readonly configEndorsements: readonly Endorsement[];
+  /**
+   * The leader's signature on the agreement record, (cfg, P); null when the
+   * committee did not agree.
+   */
+  readonly agreement: AgreementSignature | null;
   readonly acceptedViews: readonly SignedView[];
   readonly rejectedViews: readonly RejectedViewRecord[];
   /** D: decisions that reached quorum and entered the merge. */
@@ -206,6 +275,12 @@ export interface EvidenceBundle {
   readonly sourceLedgerCommitment: SourceLedgerCommitment;
   /** Target state after the commit event (null when not committed). */
   readonly finalTargetState: Readonly<Record<string, string>> | null;
+  /**
+   * The rounds that call the members as they ended: who was absent and who
+   * was still pending. A run fills it as its rounds end; an evidence of a
+   * run that ended none carries none, and an older evidence carries none.
+   */
+  readonly attendance?: readonly RoundAttendance[];
   readonly trace: readonly TraceEvent[];
 }
 
@@ -241,6 +316,12 @@ export interface JudgeReport {
   readonly escrowFindings: readonly EscrowFinding[];
   /** Inconsistencies of the evidence that no signature attributes to a member. */
   readonly unattributedFindings: readonly UnattributedFinding[];
+  /**
+   * The rounds of the evidence that the verifier could read, as the evidence
+   * records them: who was absent and who was still pending when each ended.
+   * None for an evidence that records none.
+   */
+  readonly attendance: readonly RoundAttendance[];
   readonly recompute: {
     /** True when Merge over the accepted views and D aborts. */
     readonly mergeAborted: boolean;
@@ -280,8 +361,13 @@ export class AresJudgeError extends Error {
  * what the verifier can name a member for.
  */
 export const BLAME_LABELS = {
+  agreementRecordNotSigned: "agreement-record-not-signed",
+  agreementRecordNotSignedByLeader: "agreement-record-not-signed-by-leader",
+  agreementRecordSignatureInvalid: "agreement-record-signature-invalid",
   approvalWithoutEndorsement: "approval-without-endorsement",
   checkpointBeyondPlan: "checkpoint-beyond-plan",
+  checkpointNotSignedByLeader: "checkpoint-not-signed-by-leader",
+  checkpointPlanMismatch: "checkpoint-plan-mismatch",
   checkpointLayerMismatch: "checkpoint-layer-mismatch",
   checkpointWithoutComputablePlan: "checkpoint-without-computable-plan",
   checkpointWithoutConsolidatedView: "checkpoint-without-consolidated-view",
@@ -377,6 +463,14 @@ function validateBundleShape(evidence: EvidenceBundle): void {
     }
   }
   if (
+    evidence.attendance !== undefined &&
+    !Array.isArray(evidence.attendance)
+  ) {
+    throw new AresJudgeError(
+      "evidence.attendance must be an array when it is present",
+    );
+  }
+  if (
     evidence.sourceLedgerCommitment === null ||
     typeof evidence.sourceLedgerCommitment !== "object" ||
     !Array.isArray(evidence.sourceLedgerCommitment.committedStateRoots)
@@ -402,6 +496,17 @@ function validateBundleShape(evidence: EvidenceBundle): void {
   ) {
     throw new AresJudgeError(
       "evidence.consolidatedView must be null or carry an entries array",
+    );
+  }
+  const agreement = evidence.agreement;
+  if (
+    agreement !== null &&
+    (typeof agreement !== "object" ||
+      typeof agreement.leaderId !== "string" ||
+      !(agreement.signature instanceof Uint8Array))
+  ) {
+    throw new AresJudgeError(
+      "evidence.agreement must be null or carry the member that signed the agreement record and its signature",
     );
   }
   const record = evidence.commitRecord;
@@ -482,11 +587,13 @@ export function checkpointRecordDigest(record: {
   readonly index: number;
   readonly layerDigest: string;
   readonly processedPrefixDigest: string;
+  readonly dStar: string;
 }): string {
   return keccak256Hex({
     index: record.index,
     layerDigest: record.layerDigest,
     processedPrefixDigest: record.processedPrefixDigest,
+    dStar: record.dStar,
   });
 }
 
@@ -521,10 +628,17 @@ export function judgeReport(
   validateBundleShape(evidence);
   const cfg: AresConfig = evidence.config;
   assertProofVerifiable(proofFormatOf(cfg), notaryPublicKey);
+  // The batches the checkpoints are checked against are cut by the batch
+  // size of the configuration: one that is not a power of two is refused
+  // here, typed, before any checkpoint is judged.
+  stageBatchSizeOf(cfg);
 
   const blame = new BlameAccumulator();
   const quorum = cfg.endorsementQuorumSize;
   const committee = new Set<string>(cfg.committee);
+  // The leader is the first of the committee; nobody when the evidence
+  // names none.
+  const leader: string = cfg.committee[0] ?? NOBODY;
   const committed = evidence.commitRecord !== null;
   const unattributedFindings: UnattributedFinding[] = [];
   /** Records an inconsistency of the evidence that no signature attributes to a member. */
@@ -644,14 +758,89 @@ export function judgeReport(
     cfgDigestMatches && (committed ? cfgEvaluation.quorumMet : true);
   /** !A(sigma): no agreement violation so far. */
   let agreement = true;
-  // The members of the agreement record are the only ones whose views the
-  // run's log takes. A readable view that a key outside the record signs
-  // was published outside the agreement: it is nobody's to blame (an
-  // endorsement missing from the evidence proves nothing), and a view of
-  // the sort must never have been merged.
+  // The leader signs the agreement record, (cfg, P), and publishes it once.
+  // Without that signature the evidence holds endorsements, not an
+  // agreement: a committed run cannot stand on it. A signature no key of the
+  // committee verifies is nobody's doing; one that another member's key
+  // verifies is that member's.
+  const agreementSignature = evidence.agreement;
+  /** Who signed the agreement record, as its signature shows; nobody when the evidence holds none or no key verifies. */
+  let agreementSigner: string = NOBODY;
+  if (agreementSignature === null) {
+    if (committed) {
+      blame.blame(NOBODY, BLAME_LABELS.agreementRecordNotSigned);
+      agreement = false;
+    }
+  } else {
+    agreementSigner = signedBy(
+      agreementSignature.leaderId,
+      agreementRecordDigest(evidence.cfgDigest, evidence.configEndorsements),
+      agreementSignature.signature,
+      keyring,
+    );
+    if (agreementSigner === NOBODY) {
+      blame.blame(NOBODY, BLAME_LABELS.agreementRecordSignatureInvalid);
+      agreement = false;
+    } else if (agreementSigner !== leader) {
+      blame.blame(
+        agreementSigner,
+        BLAME_LABELS.agreementRecordNotSignedByLeader,
+      );
+      agreement = false;
+    }
+  }
+  // The members of the agreement record are the committee of the run: the
+  // only ones whose views the log takes, and the ones every later quorum is
+  // counted over.
   const agreedMembers = new Set(
     cfgEvaluation.valid.map((endorsement) => endorsement.memberId),
   );
+  if (agreementSigner !== NOBODY && !agreedMembers.has(agreementSigner)) {
+    // The run stood on an agreement record that a member outside the record
+    // signed: that member agreed to no configuration of this run. Nobody is
+    // accused: a member missing from the evidence proves nothing.
+    findAgainstNobody(
+      "leader-outside-agreement",
+      `${agreementSigner} signed the agreement record, and is not in the agreement record`,
+    );
+    agreement = false;
+  }
+  /**
+   * The endorsements of `digest` that can count: those of the members of
+   * the agreement record. One that a member outside the record signed is
+   * reported as a finding against nobody and left out: the member agreed to
+   * no configuration of this run, so nothing it signs in it is evaluated,
+   * counted or held against it. One that no key of its member verifies
+   * stays where it was: it binds nobody, as any invalid endorsement does.
+   */
+  const endorsementsOfTheRecord = (
+    endorsements: readonly Endorsement[],
+    digest: string | null,
+    of: string,
+  ): readonly Endorsement[] => {
+    const counted: Endorsement[] = [];
+    for (const endorsement of endorsements) {
+      if (
+        !isEndorsementShape(endorsement) ||
+        digest === null ||
+        agreedMembers.has(endorsement.memberId) ||
+        endorsementSignedBy(endorsement, digest, evidence, keyring) !==
+          endorsement.memberId
+      ) {
+        counted.push(endorsement);
+        continue;
+      }
+      findAgainstNobody(
+        "endorser-outside-agreement",
+        `${endorsement.memberId} is not in the agreement record, and its key signs an endorsement of ${of}`,
+      );
+    }
+    return counted;
+  };
+  // A readable view that a key outside the record signs was published
+  // outside the agreement: it is nobody's to blame (an endorsement missing
+  // from the evidence proves nothing), and a view of the sort must never
+  // have been merged.
   for (const view of screenableViews) {
     const signer = viewSigner(view, keyring);
     if (signer !== NOBODY && !agreedMembers.has(signer)) {
@@ -671,6 +860,16 @@ export function judgeReport(
   for (const conflict of conflicts) {
     candidateValuesByKey.set(conflict.key, conflict.candidates);
   }
+  /** The endorsements of a decision record that can count: those of the members of the agreement record. */
+  const decisionEndorsementsOfTheRecord = (
+    record: DecisionRecord,
+    endorsements: readonly Endorsement[],
+  ): readonly Endorsement[] =>
+    endorsementsOfTheRecord(
+      endorsements,
+      safeDecisionRecordDigest(record),
+      "a decision record",
+    );
   // Definition 8: two distinct endorsed decision records for the same
   // conflict are a minimally inconsistent witness. The members at fault are
   // those whose signatures verify over EVERY distinct record: only they
@@ -687,10 +886,10 @@ export function judgeReport(
     for (const endorsement of evaluateEndorsements(
       evidence.cfgDigest,
       digest,
-      endorsed.endorsements.filter(isEndorsementShape),
+      decisionEndorsementsOfTheRecord(endorsed.record, endorsed.endorsements),
       keyring,
       quorum,
-      committee,
+      agreedMembers,
     ).valid) {
       endorsers.add(endorsement.memberId);
     }
@@ -746,10 +945,10 @@ export function judgeReport(
     const evaluation = evaluateEndorsements(
       evidence.cfgDigest,
       safeDecisionRecordDigest(record),
-      endorsed.endorsements.filter(isEndorsementShape),
+      decisionEndorsementsOfTheRecord(record, endorsed.endorsements),
       keyring,
       quorum,
-      committee,
+      agreedMembers,
     );
     evaluation.invalid.forEach(() =>
       blame.blame(NOBODY, BLAME_LABELS.invalidDecisionEndorsement),
@@ -825,30 +1024,50 @@ export function judgeReport(
 
   // ---- Recompute the plan and its digest d* (Invariant 4) ----------------
   // The plan is a deterministic function of V* and the configuration, and
-  // d* the root of the tree of its transactions.
+  // d* the root of the tree of its transactions. Its batches, in staging
+  // order, are what the checkpoints are checked against.
   let plan: MigrationPlan | null = null;
+  let units: readonly StagingUnit[] = [];
   if (expectedView !== null) {
     try {
       plan = buildPlanWithDigest(expectedView, cfg);
+      units = stagingUnitsOf(plan, cfg);
     } catch (error) {
       if (!(error instanceof AresPlanError)) {
         throw error;
       }
-      // An uncomputable plan (e.g. an unimplemented fidelity level) is a
+      // An uncomputable plan (e.g. an unimplemented granularity) is a
       // configuration failure, not member misbehavior: d* cannot be
       // recomputed, and Invariant 5 is checked against that below.
+      plan = null;
+      units = [];
     }
   }
   const expectedDStar =
     plan === null ? null : digestOfEscrowLabel(plan.tree.root);
   const expectedPlanSize = plan === null ? null : plan.tree.leafCount;
-  const expectedFinalCheckpoint =
-    plan !== null && expectedCDigest !== null
-      ? finalCheckpointOf(plan.layers, expectedCDigest)
+  // The checkpoints of the plan in staging order, each the digest of the one
+  // before it and of its batch: what the checkpoints of the evidence must
+  // equal. The chain starts at the c* the evidence states, the one the run
+  // chained its checkpoints from. It is computed once: one hash a batch.
+  const chainFrom = (cStarDigest: string): readonly string[] =>
+    checkpointChainOf(units, cStarDigest);
+  const checkpointChain =
+    plan !== null && evidence.cStarDigest !== null
+      ? chainFrom(evidence.cStarDigest)
       : null;
+  // The plan's final checkpoint is the last link of the chain of the c* that
+  // recomputes: the chain above whenever that c* is the one the evidence
+  // states.
+  const expectedFinalCheckpoint =
+    plan === null || expectedCDigest === null
+      ? null
+      : checkpointChain !== null && evidence.cStarDigest === expectedCDigest
+        ? checkpointChain[checkpointChain.length - 1]
+        : chainFrom(expectedCDigest)[units.length];
 
   // ---- Endorsements of c* (Invariant 4) -----------------------------------
-  // The member that drives Migration: it arms the escrow and submits the
+  // The member that drives Migration: it prepares the escrow and submits the
   // commit, so the commit record is its statement.
   const escrowFindings: EscrowFinding[] = [];
   const findAgainstEscrow = (
@@ -862,14 +1081,16 @@ export function judgeReport(
   };
   /**
    * Checks one endorsement list the commit record carries against the
-   * endorsers of its digest. An entry that does not verify names whom
-   * anyone could have named: it binds nobody. Returns false - and breaks
-   * endorsement discipline - when the list is not exactly the distinct
-   * valid endorsers.
+   * endorsers of its digest, the members of the agreement record. An entry
+   * that does not verify names whom anyone could have named: it binds
+   * nobody. One a member outside the record signed counts for nothing, here
+   * as in the round. Returns false - and breaks endorsement discipline -
+   * when the list is not exactly the distinct valid endorsers.
    */
   const carriesExactly = (
     carried: readonly Endorsement[],
     digest: string,
+    of: string,
     endorsers: ReadonlySet<string>,
     violation: BlameLabel,
   ): boolean => {
@@ -877,6 +1098,20 @@ export function judgeReport(
     let holds = true;
     for (const entry of carried) {
       const shaped = isEndorsementShape(entry);
+      if (
+        shaped &&
+        !agreedMembers.has(entry.memberId) &&
+        endorsementSignedBy(entry, digest, evidence, keyring) === entry.memberId
+      ) {
+        // The list is not exactly the endorsers': nobody signs the record,
+        // so nobody is blamed for it.
+        findAgainstNobody(
+          "endorser-outside-agreement",
+          `${entry.memberId} is not in the agreement record, and its key signs an endorsement of ${of}`,
+        );
+        holds = false;
+        continue;
+      }
       const validEntry =
         shaped &&
         !validCarried.has(entry.memberId) &&
@@ -886,7 +1121,7 @@ export function judgeReport(
           [entry],
           keyring,
           quorum,
-          committee,
+          agreedMembers,
         ).valid.length === 1;
       if (validEntry) {
         validCarried.add(entry.memberId);
@@ -906,6 +1141,12 @@ export function judgeReport(
     return holds;
   };
   let validCStarEndorsers = new Set<string>();
+  // The endorsements of c* that can count: those of the agreement record.
+  const cStarOfTheRecord = endorsementsOfTheRecord(
+    evidence.cStarEndorsements,
+    evidence.cStarDigest,
+    "c*",
+  );
   // The members whose endorsement of the c* the evidence states verifies.
   // An approval is checked against it: a member approved the pair the
   // evidence names, and what it signed for that pair is what counts,
@@ -916,10 +1157,10 @@ export function judgeReport(
       : evaluateEndorsements(
           evidence.cfgDigest,
           evidence.cStarDigest,
-          evidence.cStarEndorsements.filter(isEndorsementShape),
+          cStarOfTheRecord,
           keyring,
           quorum,
-          committee,
+          agreedMembers,
         ).valid.map((endorsement) => endorsement.memberId),
   );
   if (expectedCDigest === null) {
@@ -929,7 +1170,7 @@ export function judgeReport(
     // abort (evidence without the views or the coverage to merge) nobody is
     // blamed: truncated evidence is not a member's doing.
     if (mergeAbortKind === "unresolved-conflict") {
-      for (const endorsement of evidence.cStarEndorsements) {
+      for (const endorsement of cStarOfTheRecord) {
         if (isEndorsementShape(endorsement)) {
           blame.blame(
             endorsementSignedBy(
@@ -956,10 +1197,10 @@ export function judgeReport(
     const cStarEvaluation = evaluateEndorsements(
       evidence.cfgDigest,
       expectedCDigest,
-      evidence.cStarEndorsements.filter(isEndorsementShape),
+      cStarOfTheRecord,
       keyring,
       quorum,
-      committee,
+      agreedMembers,
     );
     for (const endorsement of cStarEvaluation.invalid) {
       // An endorsement that verifies over the stated c*, a digest the merge
@@ -1003,13 +1244,19 @@ export function judgeReport(
       endorsementDiscipline = false;
     }
   } else {
+    // The endorsements of d* that can count: those of the agreement record.
+    const dStarOfTheRecord = endorsementsOfTheRecord(
+      evidence.dStarEndorsements,
+      dStarEndorsed,
+      "d*",
+    );
     const dStarEvaluation = evaluateEndorsements(
       evidence.cfgDigest,
       dStarEndorsed,
-      evidence.dStarEndorsements.filter(isEndorsementShape),
+      dStarOfTheRecord,
       keyring,
       quorum,
-      committee,
+      agreedMembers,
     );
     dStarEvaluation.invalid.forEach(() =>
       blame.blame(NOBODY, BLAME_LABELS.planEndorsementInvalid),
@@ -1049,14 +1296,16 @@ export function judgeReport(
       fairness = false;
     }
     // Invariant 4: the record carries E* and E_d - exactly the distinct
-    // valid endorsers of the reproducible c*, and of the endorsed d*. An
-    // entry of a list that does not verify binds nobody; a list that is not
-    // exactly the endorsers' is a record that misstates what was endorsed.
+    // valid endorsers of the reproducible c*, and of the endorsed d*, among
+    // the members of the agreement record. An entry of a list that does not
+    // verify binds nobody; a list that is not exactly the endorsers' is a
+    // record that misstates what was endorsed.
     if (expectedCDigest !== null) {
       agreement =
         carriesExactly(
           record.cStarEndorsements,
           expectedCDigest,
+          "c*",
           validCStarEndorsers,
           BLAME_LABELS.claimedEndorsementInvalidCstar,
         ) && agreement;
@@ -1066,6 +1315,7 @@ export function judgeReport(
         carriesExactly(
           record.dStarEndorsements,
           dStarEndorsed,
+          "d*",
           validDStarEndorsers,
           BLAME_LABELS.planEndorsementInvalid,
         ) && agreement;
@@ -1091,7 +1341,8 @@ export function judgeReport(
     // What the escrow holds must be the record the writers submitted: the
     // same labels, and the plan's number of transactions. And a commit may
     // only have executed on approvals the rules accept, each signed by the
-    // member that gave it.
+    // member that gave it, the quorum of them among the members of the
+    // agreement record.
     const held = evidence.escrowCommitRecord;
     let escrowHoldsTheRecord = false;
     if (held !== null) {
@@ -1101,6 +1352,7 @@ export function judgeReport(
         (expectedPlanSize === null ||
           held.transactionCount === expectedPlanSize);
       const recorded = new Set<string>();
+      /** The approvals that count toward the quorum: a member of the agreement record, that its key signed. */
       let attributed = 0;
       for (const approver of held.approvers) {
         if (!committee.has(approver)) {
@@ -1124,6 +1376,17 @@ export function judgeReport(
             );
             continue;
           }
+          if (!agreedMembers.has(approver)) {
+            // The approval is the member's own signed act on the escrow, but
+            // the member is outside the agreement record: it agreed to no
+            // configuration of this run, its approval counts for nothing,
+            // and nobody is accused.
+            findAgainstNobody(
+              "approver-outside-agreement",
+              `${approver} is recorded among the approvals, and is not in the agreement record`,
+            );
+            continue;
+          }
           attributed += 1;
           if (
             !statedCStarEndorsers.has(approver) ||
@@ -1136,11 +1399,12 @@ export function judgeReport(
           }
         }
       }
-      // Only an approval a member's key signed counts toward the quorum.
+      // Only an approval a member of the agreement record's key signed
+      // counts toward the quorum.
       if (attributed < quorum) {
         findAgainstEscrow(
           "commit-without-quorum",
-          `the escrow executed the commit on ${attributed} approvals a member's key signed, quorum ${quorum}`,
+          `the escrow executed the commit on ${attributed} approvals of members of the agreement record that their keys signed, quorum ${quorum}`,
         );
       }
     }
@@ -1163,30 +1427,58 @@ export function judgeReport(
       const targetState = evidence.finalTargetState;
       if (targetState !== null) {
         // Soundness: the target state equals the adopted view under the
-        // identity map: the value of each entry sits under the key id maps
-        // its key to.
-        for (const entry of expectedView.entries) {
+        // identity map, as the migration granularity prescribes: under the
+        // key id maps its key to, the value of the entry at packed and its
+        // leaf digest at digest; at packed digest nothing until the user
+        // claims the entry, and the value once it has.
+        const granularity = configuredGranularityOf(cfg);
+        if (granularity === "full") {
+          // A level the package does not implement leaves the judge no
+          // form to check the delivered state against: as missing evidence,
+          // it is not sound, complete or fair.
+          soundness = false;
+          completeness = false;
+          fairness = false;
+        }
+        for (const [layer, entry] of expectedView.entries.entries()) {
+          if (granularity === "full") {
+            break;
+          }
           const key = targetKeyOf(cfg, entry.key);
           // Only an own entry of the delivered state counts: a key named
           // like a member of Object.prototype is never read off it.
           const migrated = Object.hasOwn(targetState, key)
             ? targetState[key]
             : undefined;
-          if (migrated !== entry.value) {
+          const delivered = deliveredValueOf(
+            { layer, key, value: entry.value },
+            granularity,
+          );
+          const asPrescribed =
+            granularity === "packed-digest"
+              ? migrated === undefined || migrated === entry.value
+              : migrated === delivered;
+          if (!asPrescribed) {
             soundness = false;
           }
         }
         // Fairness: all-or-nothing under the identity map: no proper
-        // non-empty subset of the scope may be the committed outcome.
-        const targetKeys = new Set(Object.keys(targetState));
-        let missing = 0;
-        for (const key of cfg.scope) {
-          if (!targetKeys.has(targetKeyOf(cfg, key))) {
-            missing += 1;
+        // non-empty subset of the scope may be the committed outcome. At
+        // packed digest the claims of the users follow the run, so a subset
+        // of them is no partial commit: that level is all-or-nothing by the
+        // number of transactions the escrow records with its commit, which
+        // is checked above.
+        if (granularity !== "packed-digest") {
+          const targetKeys = new Set(Object.keys(targetState));
+          let missing = 0;
+          for (const key of cfg.scope) {
+            if (!targetKeys.has(targetKeyOf(cfg, key))) {
+              missing += 1;
+            }
           }
-        }
-        if (missing > 0 && missing < cfg.scope.length) {
-          fairness = false;
+          if (missing > 0 && missing < cfg.scope.length) {
+            fairness = false;
+          }
         }
         // Soundness: nothing outside the scope may be committed. Scope
         // membership is checked once per target key: a set makes it a
@@ -1210,7 +1502,7 @@ export function judgeReport(
       checkpointIntegrity = false;
     }
   }
-  // Exactly one checkpoint per layer index: a second one for an index is
+  // Exactly one checkpoint per batch index: a second one for an index is
   // its signer's, and fails integrity whoever signed the first.
   const indexes = new Set<number>();
   for (const record of checkpoints) {
@@ -1223,34 +1515,47 @@ export function judgeReport(
     }
     indexes.add(record.index);
   }
-  // The indexes are contiguous from the first layer: a gap is missing
+  // The indexes are contiguous from the first batch: a gap is missing
   // evidence, and fails integrity.
   const sortedIndexes = [...indexes].sort((left, right) => left - right);
   if (sortedIndexes.some((index, position) => index !== position)) {
     checkpointIntegrity = false;
   }
-  if (plan !== null && evidence.cStarDigest !== null) {
-    // A run that recorded no checkpoint and did not commit never staged a
-    // layer: Invariant 5 quantifies over the checkpoints of a run that did,
-    // and is vacuous for that one.
+  if (checkpointChain !== null) {
+    // The plan recomputes and the evidence states a c*: the checkpoints have
+    // a chain to be held to. A run that recorded no checkpoint and did not
+    // commit never staged a batch: Invariant 5 quantifies over the
+    // checkpoints of a run that did, and is vacuous for that one.
     const stagedAnything = checkpoints.length > 0 || committed;
-    const processed: string[] = [];
-    for (const layer of plan.layers) {
-      processed.push(layer.layerDigest);
-      const record = checkpoints.find(
-        (checkpoint) => checkpoint.index === layer.index,
-      );
+    // The checkpoint a batch is checked through is the first recorded for
+    // its index: a second one was named above as a duplicate. They are kept
+    // by index, so that the pass over the batches stays linear.
+    const firstByIndex = new Map<number, CheckpointRecord>();
+    for (const record of checkpoints) {
+      if (!firstByIndex.has(record.index)) {
+        firstByIndex.set(record.index, record);
+      }
+    }
+    /** The batches of the plan no checkpoint closes, in order. */
+    const missing: number[] = [];
+    /** The last batch of the plan that a checkpoint closes; none when no checkpoint does. */
+    let lastRecorded = -1;
+    for (const [position, batch] of units.entries()) {
+      const record = firstByIndex.get(batch.index);
       if (record === undefined) {
         if (stagedAnything) {
           checkpointIntegrity = false;
         }
+        missing.push(batch.index);
         continue;
       }
-      const expectedCheckpoint = checkpointDigest(
-        processed,
-        evidence.cStarDigest,
-      );
-      if (record.layerDigest !== layer.layerDigest) {
+      lastRecorded = batch.index;
+      // The link of the chain the batch closes: the digest of the checkpoint
+      // before it and of the batch's own digest.
+      const expectedCheckpoint = checkpointChain[position + 1];
+      // A checkpoint names the batch it closes: the digest of its layer at
+      // packed, the root of its block at digest and packed digest.
+      if (record.layerDigest !== batch.digest) {
         blame.blame(
           checkpointSigner(record, keyring),
           BLAME_LABELS.checkpointLayerMismatch,
@@ -1264,9 +1569,30 @@ export function judgeReport(
         );
         checkpointIntegrity = false;
       }
+      // The checkpoint counts the batches of the plan the run endorsed.
+      if (record.dStar !== evidence.dStarDigest) {
+        blame.blame(
+          checkpointSigner(record, keyring),
+          BLAME_LABELS.checkpointPlanMismatch,
+        );
+        checkpointIntegrity = false;
+      }
+    }
+    // The chain runs from the first batch with no link missing. A checkpoint
+    // that does not start there, or that skips a batch before the last one
+    // recorded, leaves a gap the chain cannot be followed across. The gap is
+    // missing evidence, which no member signs: a finding against nobody. The
+    // checkpoints after it are held to the chain the plan gives, as before it.
+    const firstMissing = missing.find((index) => index < lastRecorded);
+    if (firstMissing !== undefined) {
+      checkpointIntegrity = false;
+      findAgainstNobody(
+        "checkpoint-gap",
+        `no checkpoint closes batch ${firstMissing} while one closes batch ${lastRecorded} after it: the chain from c* is broken at that batch and cannot be followed across the gap`,
+      );
     }
     const extraCheckpoints = checkpoints.filter(
-      (checkpoint) => checkpoint.index >= plan.layers.length,
+      (checkpoint) => checkpoint.index >= units.length,
     );
     for (const record of extraCheckpoints) {
       blame.blame(
@@ -1277,7 +1603,7 @@ export function judgeReport(
     }
   } else if (checkpoints.length > 0) {
     // Without a recomputable plan there is nothing to check a checkpoint
-    // against. An uncomputable plan (e.g. an unimplemented fidelity level)
+    // against. An uncomputable plan (e.g. an unimplemented granularity)
     // is a configuration failure, not member misbehavior: Invariant 5 is
     // vacuous while no checkpoint was recorded, violated otherwise.
     const violation =
@@ -1289,13 +1615,23 @@ export function judgeReport(
     }
     checkpointIntegrity = false;
   }
+  // A checkpoint is the leader's, whoever else's its content is right for:
+  // one that no key of the committee signs, or that the key of another
+  // member signs, fails under the name of its recorder, or nobody's.
+  for (const record of checkpoints) {
+    const signer = checkpointSigner(record, keyring);
+    if (signer !== leader) {
+      blame.blame(signer, BLAME_LABELS.checkpointNotSignedByLeader);
+      checkpointIntegrity = false;
+    }
+  }
   // The evidence-bundle c* must equal the reproducible c* when present.
   if (
     evidence.cStarDigest !== null &&
     expectedCDigest !== null &&
     evidence.cStarDigest !== expectedCDigest
   ) {
-    for (const endorsement of evidence.cStarEndorsements) {
+    for (const endorsement of cStarOfTheRecord) {
       if (isEndorsementShape(endorsement)) {
         blame.blame(
           endorsementSignedBy(
@@ -1309,6 +1645,44 @@ export function judgeReport(
       }
     }
     agreement = false;
+  }
+
+  // ---- The attendance of the rounds ----------------------------------------
+  // Who was absent or still pending when a round ended is the run's own
+  // record: no member signs it, and nobody is blamed for it. A member whose
+  // call stayed silent may have crashed, and a member not called withheld
+  // nothing; the evidence tells of neither, so each is a finding against
+  // nobody, and the verdict counts the quorum over the record as it does
+  // with or without them.
+  for (const record of evidence.attendance ?? []) {
+    if (!isRoundAttendanceShape(record)) {
+      findAgainstNobody(
+        "attendance-malformed",
+        "the evidence carries a record of a round that cannot be read",
+      );
+      continue;
+    }
+    // How the round ended is part of what is said of a member left pending.
+    const ending =
+      record.ended === "quorum"
+        ? "ended at its quorum"
+        : record.ended === "budget"
+          ? "ended on its budget"
+          : record.ended === "aborted"
+            ? "was ended by an abort"
+            : "ended";
+    for (const memberId of record.absent) {
+      findAgainstNobody(
+        "member-absent",
+        `${memberId} was absent when the ${record.round} round ${ending}: its call stayed silent`,
+      );
+    }
+    for (const memberId of record.pending) {
+      findAgainstNobody(
+        "member-pending",
+        `${memberId} was still pending when the ${record.round} round ${ending}: it was not called`,
+      );
+    }
   }
 
   const predicates: ViolationPredicates = {
@@ -1326,6 +1700,7 @@ export function judgeReport(
     blame: blame.snapshot(),
     escrowFindings,
     unattributedFindings,
+    attendance: (evidence.attendance ?? []).filter(isRoundAttendanceShape),
     recompute: {
       mergeAborted,
       mergeAbortKind,
@@ -1433,15 +1808,25 @@ function lastCheckpointDigest(
   return null;
 }
 
-/** The checkpoint after the last layer of the plan: digest(L_1 ... L_g, c*). */
-function finalCheckpointOf(
-  layers: readonly PlanLayer[],
+/**
+ * The chain of the checkpoints of a plan over its batches in staging order:
+ * c* alone before the first batch, then the checkpoint of each batch, the
+ * digest of the link before it and of the batch's digest. The link at index
+ * i + 1 is the checkpoint of the batch of index i, and the last is the
+ * plan's final checkpoint, which is c* alone when the plan has no batch.
+ * One hash a batch.
+ */
+function checkpointChainOf(
+  units: readonly StagingUnit[],
   cStarDigest: string,
-): string {
-  return checkpointDigest(
-    layers.map((layer) => layer.layerDigest),
-    cStarDigest,
-  );
+): readonly string[] {
+  const chain: string[] = [cStarDigest];
+  let previous = cStarDigest;
+  for (const batch of units) {
+    previous = checkpointDigest(previous, batch.digest);
+    chain.push(previous);
+  }
+  return chain;
 }
 
 function isEndorsedDecisionShape(value: unknown): value is EndorsedDecision {
@@ -1462,6 +1847,7 @@ function isCheckpointShape(value: unknown): value is CheckpointRecord {
     typeof checkpoint.index === "number" &&
     typeof checkpoint.layerDigest === "string" &&
     typeof checkpoint.processedPrefixDigest === "string" &&
+    typeof checkpoint.dStar === "string" &&
     typeof checkpoint.recordedBy === "string" &&
     checkpoint.signature instanceof Uint8Array
   );
@@ -1476,6 +1862,38 @@ function isDecisionRecordShape(value: unknown): value is DecisionRecord {
     typeof record.chosenReaderId === "string" &&
     typeof record.chosenValue === "string" &&
     typeof record.cfgDigest === "string"
+  );
+}
+
+/** The rounds a record of attendance can name. */
+const ATTENDED_ROUNDS: ReadonlySet<string> = new Set<string>([
+  "extraction",
+  "prepare",
+  "approval",
+]);
+
+/** The ways a record of attendance can say a round ended. */
+const ROUND_ENDINGS: ReadonlySet<string> = new Set<string>([
+  "quorum",
+  "members",
+  "budget",
+  "aborted",
+]);
+
+/** Whether a record of a round can be read: a known round, a known ending, and two lists of names. */
+function isRoundAttendanceShape(value: unknown): value is RoundAttendance {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const record = value as RoundAttendance;
+  return (
+    ATTENDED_ROUNDS.has(record.round) &&
+    ROUND_ENDINGS.has(record.ended) &&
+    Array.isArray(record.absent) &&
+    Array.isArray(record.pending) &&
+    [...record.absent, ...record.pending].every(
+      (memberId) => typeof memberId === "string",
+    )
   );
 }
 

@@ -6,7 +6,7 @@
  */
 
 import {
-  ArmedPair,
+  PreparedPair,
   AresConfig,
   AresInvariantViolationError,
   AresMigrationRun,
@@ -96,14 +96,16 @@ class DeferredAnchor implements ISourceLedgerAnchor {
 
 /** A target whose every escrow call settles one turn later. */
 class DeferredTarget extends InMemoryTargetLedger {
-  public arm(
+  public prepare(
     memberId: string,
     cStar: string,
     dStar: string,
     leafCount: number,
     depth: number,
   ): Promise<void> {
-    return deferred(() => super.arm(memberId, cStar, dStar, leafCount, depth));
+    return deferred(() =>
+      super.prepare(memberId, cStar, dStar, leafCount, depth),
+    );
   }
 
   public stage(
@@ -126,17 +128,17 @@ class DeferredTarget extends InMemoryTargetLedger {
     return deferred(() => super.commit(record));
   }
 
-  public armedPair(): Promise<ArmedPair> {
-    return deferred(() => super.armedPair());
+  public preparedPair(): Promise<PreparedPair> {
+    return deferred(() => super.preparedPair());
   }
 
-  public arms(
+  public preparers(
     cStar: string,
     dStar: string,
     leafCount: number,
     depth: number,
   ): Promise<readonly string[]> {
-    return deferred(() => super.arms(cStar, dStar, leafCount, depth));
+    return deferred(() => super.preparers(cStar, dStar, leafCount, depth));
   }
 
   public leafCount(): Promise<number> {
@@ -175,8 +177,8 @@ class DeferredTarget extends InMemoryTargetLedger {
     return deferred(() => super.stagedEntries());
   }
 
-  public isArmed(): Promise<boolean> {
-    return deferred(() => super.isArmed());
+  public isPrepared(): Promise<boolean> {
+    return deferred(() => super.isPrepared());
   }
 
   public isCommitted(): Promise<boolean> {
@@ -237,13 +239,13 @@ describe("The ledger ports are asynchronous", () => {
     );
 
     await expect(
-      target.arm("M1", C_STAR, plan.root, plan.leafCount, plan.depth),
+      target.prepare("M1", C_STAR, plan.root, plan.leafCount, plan.depth),
     ).resolves.toBeUndefined();
     await expect(
-      target.arm("M2", C_STAR, plan.root, plan.leafCount, plan.depth),
+      target.prepare("M2", C_STAR, plan.root, plan.leafCount, plan.depth),
     ).resolves.toBeUndefined();
     await expect(
-      target.arms(C_STAR, plan.root, plan.leafCount, plan.depth),
+      target.preparers(C_STAR, plan.root, plan.leafCount, plan.depth),
     ).resolves.toEqual(["M1", "M2"]);
     await expect(
       target.stage(C_STAR, plan.root, plan.transactions[0]),
@@ -264,7 +266,7 @@ describe("The ledger ports are asynchronous", () => {
         finalCheckpoint: FINAL_CHECKPOINT,
       }),
     ).resolves.toBeUndefined();
-    await expect(target.armedPair()).resolves.toEqual({
+    await expect(target.preparedPair()).resolves.toEqual({
       cStar: C_STAR,
       dStar: plan.root,
     });
@@ -283,7 +285,7 @@ describe("The ledger ports are asynchronous", () => {
     await expect(target.stagedEntries()).resolves.toEqual([
       { layer: 0, key: "k1", value: "v1" },
     ]);
-    await expect(target.isArmed()).resolves.toBe(false); // armed only before the commit
+    await expect(target.isPrepared()).resolves.toBe(false); // prepared only before the commit
     await expect(target.isCommitted()).resolves.toBe(true);
     await expect(target.activationCount()).resolves.toBe(1);
 
@@ -436,7 +438,7 @@ function violationsOf(check: () => void): readonly string[] {
 }
 
 describe("checkInvariants takes a plain escrow snapshot", () => {
-  test("readEscrowSnapshot returns the fourteen escrow readings as a plain value", async () => {
+  test("readEscrowSnapshot returns the fifteen escrow readings as a plain value", async () => {
     const target = new InMemoryTargetLedger({
       ledgerId: "mock-target",
       committee: ["M1", "M2"],
@@ -445,36 +447,39 @@ describe("checkInvariants takes a plain escrow snapshot", () => {
     const plan = buildPlanTree(keccak256Hashing, [
       { layer: 0, key: "k1", value: "v1" },
     ]);
-    await target.arm("M1", C_STAR, plan.root, plan.leafCount, plan.depth);
-    await target.arm("M2", C_STAR, plan.root, plan.leafCount, plan.depth);
+    await target.prepare("M1", C_STAR, plan.root, plan.leafCount, plan.depth);
+    await target.prepare("M2", C_STAR, plan.root, plan.leafCount, plan.depth);
     await target.stage(C_STAR, plan.root, plan.transactions[0]);
 
     const staged = await readEscrowSnapshot(target);
     expect(Object.keys(staged).sort()).toEqual([
       "activationCount",
       "approvals",
-      "arms",
       "cStar",
       "commitRecord",
       "dStar",
       "depth",
       "finalState",
       "fullyStaged",
-      "isArmed",
       "isCommitted",
+      "isPrepared",
       "leafCount",
+      "migrationGranularity",
+      "preparers",
       "stagedCount",
       "stagedEntries",
     ]);
     expect(staged).toEqual({
       activationCount: 0,
-      isArmed: true,
+      isPrepared: true,
       isCommitted: false,
       cStar: C_STAR,
       dStar: plan.root,
       leafCount: plan.leafCount,
       depth: plan.depth,
-      arms: ["M1", "M2"],
+      // The level of a deployment that names none.
+      migrationGranularity: "packed",
+      preparers: ["M1", "M2"],
       stagedCount: 1,
       fullyStaged: true,
       approvals: [],
@@ -496,11 +501,11 @@ describe("checkInvariants takes a plain escrow snapshot", () => {
     const committed = await readEscrowSnapshot(target);
     expect(committed).toMatchObject({
       activationCount: 1,
-      isArmed: false, // the escrow stays bound to the plan, but is no longer armed
+      isPrepared: false, // the escrow stays bound to the plan, but is no longer prepared
       isCommitted: true,
       leafCount: 1,
       stagedCount: 1,
-      fullyStaged: false, // committed: no longer armed
+      fullyStaged: false, // committed: no longer prepared
       approvals: ["M1", "M2"],
     });
     expect(committed.commitRecord).toEqual({
@@ -509,8 +514,8 @@ describe("checkInvariants takes a plain escrow snapshot", () => {
       approvers: ["M1", "M2"],
       transactionCount: 1,
     });
-    // The arms of the tuple the escrow is armed with stay readable.
-    expect(committed.arms).toEqual(["M1", "M2"]);
+    // The prepares of the tuple the escrow is prepared with stay readable.
+    expect(committed.preparers).toEqual(["M1", "M2"]);
     if (committed.finalState === null) {
       throw new Error("final state unexpectedly null after commit");
     }
@@ -544,24 +549,24 @@ describe("checkInvariants takes a plain escrow snapshot", () => {
     expect(() => checkInvariants({ ...state, escrow: honest })).not.toThrow();
 
     // An escrow snapshot that never committed cannot back a commit record.
-    const unarmed = await readEscrowSnapshot(
+    const unprepared = await readEscrowSnapshot(
       new InMemoryTargetLedger({
         ledgerId: "liar",
         committee: ["M1", "M2", "M3"],
         quorum: 2,
       }),
     );
-    expect(() => checkInvariants({ ...state, escrow: unarmed })).toThrow(
+    expect(() => checkInvariants({ ...state, escrow: unprepared })).toThrow(
       AresInvariantViolationError,
     );
     expect(
-      violationsOf(() => checkInvariants({ ...state, escrow: unarmed })),
+      violationsOf(() => checkInvariants({ ...state, escrow: unprepared })),
     ).toEqual([
       "ESCROW: committed flag (false) disagrees with the evidence commit record (true)",
     ]);
 
     // A snapshot is a plain value, so a forged one can be fed in directly:
-    // a commit that never activated, and an escrow that was never armed for
+    // a commit that never activated, and an escrow that was never prepared for
     // a plan, are each caught by the checks that condition on the snapshot's
     // own readings.
     expect(
@@ -582,7 +587,7 @@ describe("checkInvariants takes a plain escrow snapshot", () => {
         }),
       ),
     ).toEqual([
-      "ESCROW: committed escrow was never armed",
+      "ESCROW: committed escrow was never prepared",
       "ESCROW: the commit record the escrow holds counts 2 transactions, the plan has 0",
     ]);
   });
@@ -609,28 +614,31 @@ describe("checkInvariants takes a plain escrow snapshot", () => {
 
     // One snapshot per transition: agreement, extraction, consolidation,
     // c* endorsements, d* endorsements, commit - and never the live ledger
-    // itself. The escrow is armed only after the last endorsement round.
+    // itself. The escrow is prepared only after the last endorsement round.
     expect(snapshots).toHaveLength(6);
     for (const snapshot of snapshots) {
       expect(snapshot).not.toBeInstanceOf(InMemoryTargetLedger);
       expect(typeof snapshot.isCommitted).toBe("boolean");
     }
     expect(snapshots[0]).toMatchObject({
-      isArmed: false,
+      isPrepared: false,
       isCommitted: false,
       activationCount: 0,
     });
     expect(snapshots[4]).toMatchObject({
-      isArmed: false,
+      isPrepared: false,
       isCommitted: false,
       leafCount: 0,
     });
+    // Changed on 2026-12-05: before, every member that endorsed both digests
+    // approved, so the committed escrow held three approvals; now the
+    // approval round ends once the quorum is in, and it holds the quorum.
     expect(snapshots[5]).toMatchObject({
-      isArmed: false,
+      isPrepared: false,
       isCommitted: true,
       activationCount: 1,
       leafCount: 2,
-      approvals: ["M1", "M2", "M3"],
+      approvals: ["M1", "M2"],
     });
   });
 });

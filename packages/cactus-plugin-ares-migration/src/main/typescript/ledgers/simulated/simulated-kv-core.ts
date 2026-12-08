@@ -10,6 +10,12 @@
  * evaluation harness honest transaction counts, written-byte accounting, and
  * height-addressable state roots.
  *
+ * Every instance holds, at each height, what a contract that implements
+ * IMigrationCapable holds there: the last snapshot it took (the root of its
+ * entries, their number, and the height of the transaction), and whether it
+ * was closed, at which height (the freeze and the decommission of the
+ * contracts: both refuse further writes).
+ *
  * The mutating operations are asynchronous: the escrow discipline they
  * delegate to is the protocol core's own asynchronous InMemoryTargetLedger,
  * which applies the rules of escrow-rules.ts. A transaction still mutates
@@ -21,13 +27,18 @@
  * ledgers/fabric/fabric-client.ts for the documented real-impl shapes.
  */
 
-import { buildMerkleTree } from "../../merkle";
-import { MigrationDetail } from "../../ares-cfg";
-import { StagedPlanTransaction } from "../../plan-digest";
+import { merkleRootOf } from "../../merkle";
+import { MigrationGranularity } from "../../ares-cfg";
+import {
+  EscrowEntry,
+  StagedPlanBatch,
+  stagedInDeliveryOrder,
+} from "../../escrow-rules";
 import {
   EscrowDeployment,
   EscrowDisciplineError,
   InMemoryTargetLedger,
+  StagedCall,
 } from "../../target-ledger";
 
 /** Lifecycle of one KV namespace: open for writes, or burned post-migration. */
@@ -45,20 +56,71 @@ export interface SimulatedTxRecord {
   readonly storageWrites: number;
 }
 
+/**
+ * The refusal of a simulated contract: its transaction reverts, and nothing
+ * of it is applied. `reason` names the refusal, as the violations of the
+ * escrow are named; the contract on a node reverts with its own error
+ * (NamespaceMigrated(), WriteAfterDecommission(), NotTheIssuer(), ...).
+ */
+export class SimulatedRevert extends Error {
+  constructor(
+    readonly reason: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "SimulatedRevert";
+  }
+}
+
+/** A snapshot, as a contract that implements IMigrationCapable records it. */
+export interface SimulatedSnapshot {
+  /** The root of the tree over the entries at the height of the snapshot; 64 hexadecimal characters, without a 0x prefix. */
+  readonly root: string;
+  /** The number of the entries the snapshot committed. */
+  readonly entryCount: number;
+  /** The height of the transaction that took the snapshot. */
+  readonly height: number;
+}
+
+/** What one instance holds at a height. */
+interface InstanceSnapshot {
+  /** The entries of the instance at that height. */
+  readonly entries: Map<string, string>;
+  /** Whether the instance was closed by that height (frozen or decommissioned): it refuses further writes. */
+  readonly closed: boolean;
+  /** The height at which the instance was closed; null while it is open. */
+  readonly closedAt: number | null;
+  /** The last snapshot the instance committed by that height; null when it took none. */
+  readonly snapshot: SimulatedSnapshot | null;
+}
+
+/** One change of the entries of an instance, applied as one transaction. */
+export interface SimulatedEntryChange {
+  /** The name of the entry point in the records of the ledger. */
+  readonly method: string;
+  /** The entries written: a key and its value. */
+  readonly set: Readonly<Record<string, string>>;
+  /** The keys removed. */
+  readonly delete: readonly string[];
+  /** The bytes of key and value the transaction persists. */
+  readonly writtenBytes: number;
+  /** The storage slots the transaction writes (gas model input). */
+  readonly storageWrites: number;
+}
+
 interface InstanceState {
   readonly name: string;
-  /** One entry per block height; index == height. */
-  readonly snapshots: Array<Map<string, string>>;
-  frozen: boolean;
+  /** What the instance holds at each block height; index == height. */
+  readonly snapshots: InstanceSnapshot[];
 }
 
 export interface SimulatedKvLedgerCoreOptions {
   readonly ledgerId: string;
-  /** Namespace names of the deployed KV contract instances. */
+  /** Names of the deployed instances: the KV namespaces, and the holders of the tokens. */
   readonly kvInstanceNames: readonly string[];
   /**
    * The escrow deployed on the ledger: its committee, its quorum and the
-   * migration detail it stores the plan's records at. A ledger deployed
+   * migration granularity it stores the plan's records at. A ledger deployed
    * without one holds no escrow, and every escrow transaction on it is
    * refused.
    */
@@ -78,20 +140,34 @@ function nextTxId(counter: number, method: string): string {
   return `tx-${counter.toString().padStart(8, "0")}-${method}`;
 }
 
+/** The state of an instance before its first transaction: empty and open. */
+function openSnapshot(): InstanceSnapshot {
+  return {
+    entries: new Map<string, string>(),
+    closed: false,
+    closedAt: null,
+    snapshot: null,
+  };
+}
+
 export class SimulatedKvLedgerCore {
   public readonly ledgerId: string;
   private readonly instances = new Map<string, InstanceState>();
   private readonly escrowLedger: InMemoryTargetLedger | null;
   private readonly txRecords: SimulatedTxRecord[] = [];
   private txCounter = 0;
+  /** The entries the escrow enumerates, with the height they were read at: one sort a height. */
+  private deliveryOrder: {
+    readonly height: number;
+    readonly entries: readonly EscrowEntry[];
+  } | null = null;
 
   constructor(options: SimulatedKvLedgerCoreOptions) {
     this.ledgerId = options.ledgerId;
     for (const name of options.kvInstanceNames) {
       this.instances.set(name, {
         name,
-        snapshots: [new Map<string, string>()],
-        frozen: false,
+        snapshots: [openSnapshot()],
       });
     }
     this.escrowLedger =
@@ -101,7 +177,7 @@ export class SimulatedKvLedgerCore {
             ledgerId: options.ledgerId,
             committee: options.escrow.committee,
             quorum: options.escrow.quorum,
-            migrationDetail: options.escrow.migrationDetail,
+            migrationGranularity: options.escrow.migrationGranularity,
           });
   }
 
@@ -109,22 +185,42 @@ export class SimulatedKvLedgerCore {
 
   /** Current (latest) simulated block height. */
   public get currentHeight(): number {
-    return this.instanceState(this.firstInstanceName()).snapshots.length - 1;
+    return this.firstInstance().snapshots.length - 1;
   }
 
-  /** Entries of one KV instance at `height`. */
+  /** Entries of one instance at `height`. */
   public instanceEntriesAt(
     instanceName: string,
     height: number,
   ): ReadonlyMap<string, string> {
-    const instance = this.instanceState(instanceName);
-    const snapshot = instance.snapshots[height];
-    if (snapshot === undefined) {
-      throw new Error(
-        `SimulatedKvLedgerCore(${this.ledgerId}): instance ${instanceName} has no height ${height} (current ${this.currentHeight})`,
-      );
-    }
-    return snapshot;
+    return this.snapshotAt(instanceName, height).entries;
+  }
+
+  /**
+   * The last snapshot one instance committed by `height`; null when it took
+   * none by then.
+   */
+  public instanceSnapshotAt(
+    instanceName: string,
+    height: number,
+  ): SimulatedSnapshot | null {
+    return this.snapshotAt(instanceName, height).snapshot;
+  }
+
+  /** Whether one instance was closed (frozen or decommissioned) by `height`. */
+  public instanceClosedAt(instanceName: string, height: number): boolean {
+    return this.snapshotAt(instanceName, height).closed;
+  }
+
+  /**
+   * The height at which one instance was closed, as known at `height`; null
+   * while it is open.
+   */
+  public instanceClosureAt(
+    instanceName: string,
+    height: number,
+  ): number | null {
+    return this.snapshotAt(instanceName, height).closedAt;
   }
 
   /** Contract-maintained Merkle root of one KV instance at `height`. */
@@ -164,46 +260,108 @@ export class SimulatedKvLedgerCore {
     instanceName: string,
     writes: Readonly<Record<string, string>>,
   ): Promise<SimulatedTxRecord> {
-    const instance = this.instanceState(instanceName);
-    this.assertNotFrozen(instance);
-    const next = new Map(instance.snapshots[instance.snapshots.length - 1]);
     let writtenBytes = 0;
     for (const [key, value] of Object.entries(writes)) {
-      if (key.length === 0) {
-        throw new Error(
-          `SimulatedKvLedgerCore(${this.ledgerId}): empty keys are not storable`,
-        );
-      }
-      next.set(key, value);
       writtenBytes += Buffer.byteLength(key) + Buffer.byteLength(value);
     }
-    return this.appendBlock(instance, "putBatch", {
-      method: "put",
+    return this.write(instanceName, "putBatch", "put", {
+      set: writes,
+      delete: [],
       writtenBytes,
       storageWrites: Object.keys(writes).length,
-      applyTo: [instance],
-      mutate: () => instance.snapshots.push(next),
     });
+  }
+
+  /**
+   * Applies one change to the entries of one instance as one transaction and
+   * appends a block: the writes and the removals of a token's transfer, in
+   * the place of the put of the KV store. Refused once the instance is
+   * closed (burn-on-source).
+   */
+  public async writeEntries(
+    instanceName: string,
+    change: SimulatedEntryChange,
+  ): Promise<SimulatedTxRecord> {
+    return this.write(instanceName, change.method, change.method, change);
   }
 
   /** Freezes one KV namespace: marks it MIGRATED and refuses further writes. */
   public async freeze(instanceName: string): Promise<SimulatedTxRecord> {
     const instance = this.instanceState(instanceName);
-    this.assertNotFrozen(instance);
-    return this.appendBlock(instance, "freeze", {
-      method: "freeze",
+    this.assertNotClosed(instance);
+    return this.closeWith(instance, "freeze");
+  }
+
+  /**
+   * decommission: closes the instance for good, at the height of this
+   * transaction. A call on a closed instance changes nothing, as the
+   * contract's.
+   */
+  public async close(instanceName: string): Promise<SimulatedTxRecord> {
+    const instance = this.instanceState(instanceName);
+    if (this.latest(instance).closed) {
+      // The transaction exists, and writes nothing.
+      return this.appendBlock(instance, "decommission", {
+        method: "decommission",
+        writtenBytes: 0,
+        storageWrites: 0,
+        applyTo: [],
+        mutate: () => undefined,
+      });
+    }
+    return this.closeWith(instance, "decommission");
+  }
+
+  /**
+   * snapshot: the instance commits the root of its entries and their number
+   * at the height of this transaction. Refused once it is closed.
+   */
+  public async recordSnapshot(
+    instanceName: string,
+  ): Promise<SimulatedTxRecord> {
+    const instance = this.instanceState(instanceName);
+    this.assertNotClosed(instance);
+    const latest = this.latest(instance);
+    const height = this.nextHeight();
+    const snapshot: SimulatedSnapshot = {
+      root: this.rootOfEntries(latest.entries),
+      entryCount: latest.entries.size,
+      height,
+    };
+    return this.appendBlock(instance, "snapshot", {
+      method: "snapshot",
       writtenBytes: 0,
-      storageWrites: 1,
+      storageWrites: 3,
       applyTo: [instance],
-      mutate: () => {
-        instance.frozen = true;
-      },
+      mutate: () => this.push(instance, { ...latest, snapshot }),
+    });
+  }
+
+  /**
+   * Records one transaction that writes no entry of any instance, and
+   * appends a block: the approval of an allowance, which is not an entry of
+   * a namespace.
+   */
+  public async recordTransaction(
+    label: string,
+    method: string,
+    writtenBytes: number,
+    storageWrites: number,
+  ): Promise<SimulatedTxRecord> {
+    return this.appendBlock(this.firstInstance(), label, {
+      method,
+      writtenBytes,
+      storageWrites,
+      applyTo: [],
+      mutate: () => undefined,
     });
   }
 
   /** Burn-on-source status of one KV namespace. */
   public status(instanceName: string): KvNamespaceStatus {
-    return this.instanceState(instanceName).frozen ? "MIGRATED" : "OPEN";
+    return this.latest(this.instanceState(instanceName)).closed
+      ? "MIGRATED"
+      : "OPEN";
   }
 
   // ---- Migration escrow role ----------------------------------------------
@@ -211,8 +369,8 @@ export class SimulatedKvLedgerCore {
   // escrow-rules.ts: the simulated ledger enforces exactly the discipline
   // the protocol core models, and holds no copy of it.
 
-  /** arm: records that a member arms the tuple; the quorum of distinct members arms the escrow. */
-  public async escrowArm(
+  /** prepare: records that a member prepares the tuple; the quorum of distinct members prepares the escrow. */
+  public async escrowPrepare(
     memberId: string,
     cStar: string,
     dStar: string,
@@ -220,15 +378,15 @@ export class SimulatedKvLedgerCore {
     depth: number,
   ): Promise<SimulatedTxRecord> {
     const escrow = this.deployedEscrow();
-    return this.appendBlock(this.escrowAnchor(), "escrowArm", {
-      method: "arm",
+    return this.appendBlock(this.escrowAnchor(), "escrowPrepare", {
+      method: "prepare",
       writtenBytes:
         Buffer.byteLength(memberId) +
         Buffer.byteLength(cStar) +
         Buffer.byteLength(dStar),
       storageWrites: 3,
       applyTo: [],
-      mutate: () => escrow.arm(memberId, cStar, dStar, leafCount, depth),
+      mutate: () => escrow.prepare(memberId, cStar, dStar, leafCount, depth),
     });
   }
 
@@ -236,7 +394,7 @@ export class SimulatedKvLedgerCore {
   public async escrowStage(
     cStar: string,
     dStar: string,
-    transaction: StagedPlanTransaction,
+    transaction: StagedCall,
   ): Promise<SimulatedTxRecord> {
     const escrow = this.deployedEscrow();
     const writtenBytes =
@@ -257,6 +415,60 @@ export class SimulatedKvLedgerCore {
     });
   }
 
+  /**
+   * stageBatch: one block of the plan with one proof, verified by the escrow
+   * (digest and packed digest). Its cost is one proof for many entries; at
+   * digest the block carries the body of each of them.
+   */
+  public async escrowStageBatch(
+    cStar: string,
+    dStar: string,
+    batch: StagedPlanBatch,
+  ): Promise<SimulatedTxRecord> {
+    const escrow = this.deployedEscrow();
+    const writtenBytes =
+      Buffer.byteLength(cStar) +
+      Buffer.byteLength(dStar) +
+      batch.entries.reduce((sum, entry) => sum + Buffer.byteLength(entry), 0) +
+      batch.proof.reduce((sum, sibling) => sum + Buffer.byteLength(sibling), 0);
+    return this.appendBlock(this.escrowAnchor(), "escrowStageBatch", {
+      method: "stageBatch",
+      writtenBytes,
+      // At packed digest the block sets the bits of one word and moves the
+      // staged count; at digest it writes one entry per leaf.
+      storageWrites: batch.entries.length === 0 ? 2 : 2 * batch.blockSize,
+      applyTo: [],
+      mutate: () => escrow.stageBatch(cStar, dStar, batch),
+    });
+  }
+
+  /**
+   * claim: at packed digest and after the commit, one entry with the proof
+   * of its leaf, which the escrow verifies and writes as final.
+   */
+  public async escrowClaim(
+    cStar: string,
+    dStar: string,
+    transaction: StagedCall,
+  ): Promise<SimulatedTxRecord> {
+    const escrow = this.deployedEscrow();
+    const writtenBytes =
+      Buffer.byteLength(cStar) +
+      Buffer.byteLength(dStar) +
+      Buffer.byteLength(transaction.key) +
+      Buffer.byteLength(transaction.value) +
+      transaction.proof.reduce(
+        (sum, sibling) => sum + Buffer.byteLength(sibling),
+        0,
+      );
+    return this.appendBlock(this.escrowAnchor(), "escrowClaim", {
+      method: "claim",
+      writtenBytes,
+      storageWrites: 2,
+      applyTo: [],
+      mutate: () => escrow.claim(cStar, dStar, transaction),
+    });
+  }
   /** approve: one approval of the endorsed pair, by one member. */
   public async escrowApprove(
     memberId: string,
@@ -289,10 +501,10 @@ export class SimulatedKvLedgerCore {
       storageWrites: 3,
       applyTo: [],
       mutate: () => {
-        const armed = escrow.escrowState();
+        const prepared = escrow.escrowState();
         return escrow.commit({
-          cStar: armed.cStar,
-          dStar: armed.dStar,
+          cStar: prepared.cStar,
+          dStar: prepared.dStar,
           cStarEndorsements: [],
           dStarEndorsements: [],
           finalCheckpoint: "",
@@ -329,7 +541,7 @@ export class SimulatedKvLedgerCore {
   public deployedEscrow(): InMemoryTargetLedger {
     if (this.escrowLedger === null) {
       throw new EscrowDisciplineError(
-        "staging-before-armed",
+        "staging-before-prepared",
         `SimulatedKvLedgerCore(${this.ledgerId}): no escrow is deployed on this ledger`,
       );
     }
@@ -337,11 +549,96 @@ export class SimulatedKvLedgerCore {
   }
 
   /**
-   * The migration detail the escrow deployed on this ledger stores the
+   * The migration granularity the escrow deployed on this ledger stores the
    * plan's records at; null when the ledger holds no escrow.
    */
-  public get migrationDetail(): MigrationDetail | null {
-    return this.escrowLedger?.migrationDetail ?? null;
+  public get migrationGranularity(): MigrationGranularity | null {
+    return this.escrowLedger?.recordedGranularity ?? null;
+  }
+
+  /**
+   * The entries the escrow holds in the order it enumerates them, by leaf
+   * index: what its views read when they name one entry at a time (the key
+   * at a position, and the count of the final entries). The order is sorted
+   * once per height, not once per read: every transaction of the escrow
+   * appends a block, so at one height the escrow holds one state, and a
+   * query changes nothing. The entries are the escrow's own objects: they
+   * are read, never kept past a transaction.
+   */
+  public escrowEntriesInDeliveryOrder(): readonly EscrowEntry[] {
+    const height = this.currentHeight;
+    if (this.deliveryOrder?.height !== height) {
+      this.deliveryOrder = {
+        height,
+        entries: stagedInDeliveryOrder(this.deployedEscrow().escrowState()),
+      };
+    }
+    return this.deliveryOrder.entries;
+  }
+
+  /** Applies one change to the entries of one instance as one transaction; the block it appends carries `method`. */
+  private async write(
+    instanceName: string,
+    label: string,
+    method: string,
+    change: Pick<
+      SimulatedEntryChange,
+      "set" | "delete" | "writtenBytes" | "storageWrites"
+    >,
+  ): Promise<SimulatedTxRecord> {
+    const instance = this.instanceState(instanceName);
+    this.assertNotClosed(instance);
+    const next = new Map(this.latest(instance).entries);
+    for (const [key, value] of Object.entries(change.set)) {
+      if (key.length === 0) {
+        throw new Error(
+          `SimulatedKvLedgerCore(${this.ledgerId}): empty keys are not storable`,
+        );
+      }
+      next.set(key, value);
+    }
+    for (const key of change.delete) {
+      next.delete(key);
+    }
+    return this.appendBlock(instance, label, {
+      method,
+      writtenBytes: change.writtenBytes,
+      storageWrites: change.storageWrites,
+      applyTo: [instance],
+      mutate: () =>
+        this.push(instance, { ...this.latest(instance), entries: next }),
+    });
+  }
+
+  /** Closes one instance at the height of the transaction that closes it. */
+  private async closeWith(
+    instance: InstanceState,
+    method: "freeze" | "decommission",
+  ): Promise<SimulatedTxRecord> {
+    const height = this.nextHeight();
+    return this.appendBlock(instance, method, {
+      method,
+      writtenBytes: 0,
+      storageWrites: method === "freeze" ? 1 : 2,
+      applyTo: [instance],
+      mutate: () =>
+        this.push(instance, {
+          ...this.latest(instance),
+          closed: true,
+          closedAt: height,
+        }),
+    });
+  }
+
+  private snapshotAt(instanceName: string, height: number): InstanceSnapshot {
+    const instance = this.instanceState(instanceName);
+    const snapshot = instance.snapshots[height];
+    if (snapshot === undefined) {
+      throw new Error(
+        `SimulatedKvLedgerCore(${this.ledgerId}): instance ${instance.name} has no height ${height} (current ${this.currentHeight})`,
+      );
+    }
+    return snapshot;
   }
 
   private instanceState(instanceName: string): InstanceState {
@@ -354,14 +651,31 @@ export class SimulatedKvLedgerCore {
     return instance;
   }
 
-  private firstInstanceName(): string {
+  /** What an instance holds at its latest height. */
+  private latest(instance: InstanceState): InstanceSnapshot {
+    return instance.snapshots[
+      instance.snapshots.length - 1
+    ] as InstanceSnapshot;
+  }
+
+  /** Appends what an instance holds at the next height. */
+  private push(instance: InstanceState, snapshot: InstanceSnapshot): void {
+    instance.snapshots.push(snapshot);
+  }
+
+  /** The height the next transaction appends. */
+  private nextHeight(): number {
+    return this.currentHeight + 1;
+  }
+
+  private firstInstance(): InstanceState {
     const first = this.sortedInstanceNames()[0];
     if (first === undefined) {
       throw new Error(
         `SimulatedKvLedgerCore(${this.ledgerId}): no KV instances configured`,
       );
     }
-    return first;
+    return this.instanceState(first);
   }
 
   private sortedInstanceNames(): readonly string[] {
@@ -379,14 +693,17 @@ export class SimulatedKvLedgerCore {
   }
 
   private rootOfEntries(entries: ReadonlyMap<string, string>): string {
-    return buildMerkleTree(
+    // The commitment alone: no caller of this core reads a proof of the
+    // tree, so its leaves are not proven one by one.
+    return merkleRootOf(
       [...entries.entries()].map(([key, value]) => ({ key, value })),
-    ).root;
+    );
   }
 
-  private assertNotFrozen(instance: InstanceState): void {
-    if (instance.frozen) {
-      throw new Error(
+  private assertNotClosed(instance: InstanceState): void {
+    if (this.latest(instance).closed) {
+      throw new SimulatedRevert(
+        "namespace-migrated",
         `SimulatedKvLedgerCore(${this.ledgerId}): namespace ${instance.name} is MIGRATED and refuses further writes (burn-on-source)`,
       );
     }
@@ -397,7 +714,7 @@ export class SimulatedKvLedgerCore {
    * snapshot chain length is the ledger height.
    */
   private escrowAnchor(): InstanceState {
-    return this.instanceState(this.firstInstanceName());
+    return this.firstInstance();
   }
 
   private async appendBlock(
@@ -419,9 +736,7 @@ export class SimulatedKvLedgerCore {
     // escrow's own state is not snapshotted: always read at latest height).
     for (const instance of this.instances.values()) {
       if (!spec.applyTo.includes(instance)) {
-        instance.snapshots.push(
-          instance.snapshots[instance.snapshots.length - 1],
-        );
+        this.push(instance, this.latest(instance));
       }
     }
     const height = anchor.snapshots.length - 1;

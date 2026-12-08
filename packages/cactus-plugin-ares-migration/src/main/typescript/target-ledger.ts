@@ -13,13 +13,13 @@
  *       through that commit;
  *  (iii) common code - the escrow code digest is fixed in cfg.
  *
- * The discipline is the one of escrow-rules.ts (four entry points: arm,
- * stage, approve, commit), which the Solidity escrow and the chaincode
- * enforce as well; the mock below holds no copy of the rules. Arming is an
- * act of the quorum: every member arms the endorsed tuple, and the first
- * tuple that the quorum of distinct members arms arms the escrow. Every
- * refused call rejects with an EscrowDisciplineError that carries the name
- * of the violation.
+ * The discipline is the one of escrow-rules.ts (the entry points prepare,
+ * stage, stageBatch, approve, commit and claim), which the Solidity escrow
+ * and the chaincode enforce as well; the mock below holds no copy of the
+ * rules. Preparing is an act of the quorum: every member prepares the
+ * endorsed tuple, and the first tuple that the quorum of distinct members
+ * prepares the escrow. Every refused call rejects with an
+ * EscrowDisciplineError that carries the name of the violation.
  *
  * Labels: the escrow knows c* and d* as labels, 0x-prefixed bytes32 strings
  * (the form the contract takes and the rules compare). The core's digests
@@ -36,32 +36,60 @@
  */
 
 import { Endorsement } from "./crypto";
-import { MigrationDetail, migrationDetailOf } from "./ares-cfg";
+import {
+  DEFAULT_MIGRATION_GRANULARITY,
+  MigrationGranularity,
+} from "./ares-cfg";
 import {
   ESCROW_VIOLATIONS,
   EscrowCommitRecord,
   EscrowEntry,
+  EscrowGranularity,
   EscrowResult,
   EscrowState,
   EscrowViolationName,
+  StagedPlanBatch,
   approveEscrow,
-  armEscrow,
-  armsOf,
+  claimEscrow,
+  claimedCountOf,
+  prepareEscrow,
+  preparersOf,
   commitEscrow,
   createEscrow,
   deliveredState,
   escrowFullyStaged,
+  isClaimed,
   isStaged,
+  stageBatchEscrow,
   stageEscrow,
+  stagedCountOf,
   stagedInDeliveryOrder,
 } from "./escrow-rules";
 import { keccak256Hashing } from "./hashing";
-import { StagedPlanTransaction, isBytes32 } from "./plan-digest";
+import { PlanTransaction, isBytes32 } from "./plan-digest";
 
 // The types the port is written in, so that an implementation of the port
 // needs this module only.
-export type { EscrowCommitRecord, EscrowEntry } from "./escrow-rules";
+export type {
+  EscrowCommitRecord,
+  EscrowEntry,
+  EscrowGranularity,
+  StagedPlanBatch,
+} from "./escrow-rules";
 export type { StagedPlanTransaction } from "./plan-digest";
+
+/**
+ * A transaction as a stage or a claim hands it to the escrow: the entry it
+ * writes, the index of its leaf and the proof of that leaf. The escrow
+ * computes the leaf from the entry, so that a proof cannot be moved from one
+ * entry to another; a caller does not have to carry it.
+ */
+export interface StagedCall extends PlanTransaction {
+  /** The position of the leaf of the transaction in the plan. */
+  readonly index: number;
+  /** The inclusion proof of the leaf, against d*. */
+  readonly proof: readonly string[];
+}
 
 /**
  * The names of the violations of the escrow discipline, shared by the
@@ -100,8 +128,8 @@ export interface CommitRecord {
   readonly finalCheckpoint: string;
 }
 
-/** The endorsed pair the escrow was armed with; empty labels before that. */
-export interface ArmedPair {
+/** The endorsed pair the escrow was prepared with; empty labels before that. */
+export interface PreparedPair {
   readonly cStar: string;
   readonly dStar: string;
 }
@@ -127,12 +155,12 @@ export function digestOfEscrowLabel(label: string): string {
 export interface ITargetLedger {
   readonly ledgerId: string;
   /**
-   * arm: records that `memberId` arms the tuple (c*, d*, leafCount, depth),
+   * prepare: records that `memberId` prepares the tuple (c*, d*, leafCount, depth),
    * once per member and tuple. The first tuple that the quorum of distinct
-   * members arms arms the escrow; an arm of another tuple counts for
+   * members prepares prepares the escrow; an prepare of another tuple counts for
    * nothing.
    */
-  arm(
+  prepare(
     memberId: string,
     cStar: string,
     dStar: string,
@@ -145,10 +173,19 @@ export interface ITargetLedger {
    * whose key another leaf wrote, or whose proof does not verify against
    * d*; a resubmission changes nothing.
    */
-  stage(
+  stage(cStar: string, dStar: string, transaction: StagedCall): Promise<void>;
+  /**
+   * stageBatch: a block of the plan's entries with one proof, at digest
+   * and packed digest. Refuses a block that is misaligned, beyond the plan
+   * or of the wrong length, whose leaves are staged, whose proof does not
+   * verify against d*, whose entries at digest do not build the root that
+   * the proof names, and every block under the packed level; a
+   * resubmission changes nothing.
+   */
+  stageBatch(
     cStar: string,
     dStar: string,
-    transaction: StagedPlanTransaction,
+    batch: StagedPlanBatch,
   ): Promise<void>;
   /** approve: one approval of the endorsed pair per member. */
   approve(memberId: string, cStar: string, dStar: string): Promise<void>;
@@ -159,24 +196,37 @@ export interface ITargetLedger {
    * escrow verifies nothing of it but the labels.
    */
   commit(record: CommitRecord): Promise<void>;
-  /** The endorsed pair the escrow was armed with. */
-  armedPair(): Promise<ArmedPair>;
-  /** The members that armed the tuple, in order; none when no member did. */
-  arms(
+  /**
+   * claim: at packed digest, after the commit, one transaction with the
+   * proof of its entry; the escrow writes it as final. Refuses a claim
+   * under another level or before the commit, a second claim of an entry,
+   * and a proof that does not verify against d*.
+   */
+  claim(cStar: string, dStar: string, transaction: StagedCall): Promise<void>;
+  /** The endorsed pair the escrow was prepared with. */
+  preparedPair(): Promise<PreparedPair>;
+  /** The members that prepared the tuple, in order; none when no member did. */
+  preparers(
     cStar: string,
     dStar: string,
     leafCount: number,
     depth: number,
   ): Promise<readonly string[]>;
-  /** The number of the plan's transactions; 0 before the escrow is armed. */
+  /** The number of the plan's transactions; 0 before the escrow is prepared. */
   leafCount(): Promise<number>;
-  /** The number of levels of the plan's tree; 0 before the escrow is armed. */
+  /** The number of levels of the plan's tree; 0 before the escrow is prepared. */
   depth(): Promise<number>;
-  /** The number of staged transactions. */
+  /** What the escrow stores for each entry of the plan; fixed at its deployment. */
+  migrationGranularity(): Promise<EscrowGranularity>;
+  /** The number of staged leaves, with an entry or with a bit. */
   stagedCount(): Promise<number>;
   /** Whether the leaf at `leafIndex` is staged. */
   isStaged(leafIndex: number): Promise<boolean>;
-  /** True while the escrow is armed and every leaf of the plan is staged. */
+  /** The number of entries the users claimed at packed digest; 0 under another granularity. */
+  claimedCount(): Promise<number>;
+  /** Whether the entry at `leafIndex` was claimed. */
+  isClaimed(leafIndex: number): Promise<boolean>;
+  /** True while the escrow is prepared and every leaf of the plan is staged. */
   fullyStaged(): Promise<boolean>;
   /** The members that approved, in the order of their approvals. */
   approvals(): Promise<readonly string[]>;
@@ -186,11 +236,50 @@ export interface ITargetLedger {
   finalState(): Promise<ReadonlyMap<string, string> | null>;
   /** Staged transactions, by leaf index: the entries the commit delivers. */
   stagedEntries(): Promise<readonly EscrowEntry[]>;
-  /** True while the escrow is armed and not committed. */
-  isArmed(): Promise<boolean>;
+  /** True while the escrow is prepared and not committed. */
+  isPrepared(): Promise<boolean>;
   isCommitted(): Promise<boolean>;
   /** Number of commit activations recorded (must be 0 or 1). */
   activationCount(): Promise<number>;
+  /**
+   * Hands over every transaction the ledger sends to the escrow, when its
+   * receipt is read: the seam of the run's operation log. A ledger that
+   * sends no transaction, an in-memory escrow, leaves the method out; so
+   * does one that reads no receipt.
+   */
+  onReceipt?(listener: (receipt: EscrowReceipt) => void): void;
+}
+
+/** The entry points of the escrow a transaction calls. */
+export type EscrowEntryPoint =
+  | "prepare"
+  | "stage"
+  | "stageBatch"
+  | "claim"
+  | "approve"
+  | "commit";
+
+/**
+ * A transaction of the escrow as the ledger that took it reports it: what
+ * a ledger hands to {@link ITargetLedger.onReceipt}.
+ */
+export interface EscrowReceipt {
+  /** The entry point the transaction called. */
+  readonly entryPoint: EscrowEntryPoint;
+  /** The hash, or the identifier, the ledger gave the transaction. */
+  readonly transactionHash: string;
+  /**
+   * `mined`: the transaction went through. `reverted`: the contract
+   * refused it, and its gas is spent all the same.
+   */
+  readonly status: "mined" | "reverted";
+  /** The gas the transaction used; absent where the ledger meters no gas. */
+  readonly gasUsed?: number;
+  /**
+   * The time from the send to the reading of the receipt, in milliseconds;
+   * absent where a transaction settles at once.
+   */
+  readonly receiptMs?: number;
 }
 
 /**
@@ -199,20 +288,22 @@ export interface ITargetLedger {
  */
 export interface EscrowSnapshot {
   readonly activationCount: number;
-  /** True only while the escrow is armed and not committed. */
-  readonly isArmed: boolean;
+  /** True only while the escrow is prepared and not committed. */
+  readonly isPrepared: boolean;
   readonly isCommitted: boolean;
-  /** The endorsed pair the escrow was armed with; empty labels before that. */
+  /** The endorsed pair the escrow was prepared with; empty labels before that. */
   readonly cStar: string;
   readonly dStar: string;
-  /** The number of the plan's transactions; 0 before the escrow is armed. */
+  /** The number of the plan's transactions; 0 before the escrow is prepared. */
   readonly leafCount: number;
   readonly depth: number;
-  /** The members that armed the tuple the escrow is armed with, in order. */
-  readonly arms: readonly string[];
-  /** The number of staged transactions at the time of the read. */
+  /** What the escrow stores for each entry of the plan; fixed at its deployment. */
+  readonly migrationGranularity: EscrowGranularity;
+  /** The members that prepared the tuple the escrow is prepared with, in order. */
+  readonly preparers: readonly string[];
+  /** The number of staged leaves at the time of the read, with an entry or with a bit. */
   readonly stagedCount: number;
-  /** True while the escrow is armed and every leaf of the plan is staged. */
+  /** True while the escrow is prepared and every leaf of the plan is staged. */
   readonly fullyStaged: boolean;
   /** The members that approved, in the order of their approvals. */
   readonly approvals: readonly string[];
@@ -220,23 +311,24 @@ export interface EscrowSnapshot {
   readonly commitRecord: EscrowCommitRecord | null;
   /** Final state at the time of the read; null when nothing was committed. */
   readonly finalState: ReadonlyMap<string, string> | null;
-  /** The staged transactions, by leaf index. */
+  /** The entries the escrow holds: staged at packed and digest, claimed at packed digest. */
   readonly stagedEntries: readonly EscrowEntry[];
 }
 
-/** Reads an {@link EscrowSnapshot} off a target ledger (thirteen awaited reads). */
+/** Reads an {@link EscrowSnapshot} off a target ledger (fifteen awaited reads). */
 export async function readEscrowSnapshot(
   target: ITargetLedger,
 ): Promise<EscrowSnapshot> {
-  const isArmed = await target.isArmed();
+  const isPrepared = await target.isPrepared();
   const isCommitted = await target.isCommitted();
   const activationCount = await target.activationCount();
-  const armedPair = await target.armedPair();
+  const preparedPair = await target.preparedPair();
   const leafCount = await target.leafCount();
   const depth = await target.depth();
-  const arms = await target.arms(
-    armedPair.cStar,
-    armedPair.dStar,
+  const migrationGranularity = await target.migrationGranularity();
+  const preparers = await target.preparers(
+    preparedPair.cStar,
+    preparedPair.dStar,
     leafCount,
     depth,
   );
@@ -248,13 +340,14 @@ export async function readEscrowSnapshot(
   const stagedEntries = await target.stagedEntries();
   return {
     activationCount,
-    isArmed,
+    isPrepared,
     isCommitted,
-    cStar: armedPair.cStar,
-    dStar: armedPair.dStar,
+    cStar: preparedPair.cStar,
+    dStar: preparedPair.dStar,
     leafCount,
     depth,
-    arms,
+    migrationGranularity,
+    preparers,
     stagedCount,
     fullyStaged,
     approvals,
@@ -265,22 +358,29 @@ export async function readEscrowSnapshot(
 }
 
 /**
- * The deployment of an escrow: the members that may arm and approve, and
- * how many distinct ones arm the escrow and let a commit through. Fixed
+ * The deployment of an escrow: the members that may prepare and approve, and
+ * how many distinct ones prepare the escrow and let a commit through. Fixed
  * when the escrow is deployed (the constructor of the contract, InitEscrow
  * in the chaincode).
  */
 export interface EscrowDeployment {
-  /** The members that may arm and approve: the committee of the configuration. */
+  /**
+   * The members that may prepare and approve: the members of the agreement
+   * record of the run, those whose endorsement of the configuration
+   * verifies. They are the committee of the configuration when no member's
+   * endorsement is over another digest; a member outside the record is no
+   * approver of the escrow, which refuses its prepare and its approval.
+   */
   readonly committee: readonly string[];
-  /** The distinct arms that arm the escrow and approvals a commit needs: Q_e. */
+  /** The distinct prepares that prepare the escrow and approvals a commit needs: Q_e. */
   readonly quorum: number;
   /**
-   * How much of each migrated record the escrow stores: the migration
-   * detail of the configuration of the run, handed down when the escrow is
-   * deployed. The whole record ("full") when the deployment names none.
+   * What the escrow stores for each migrated entry: the migration
+   * granularity of the configuration of the run, handed down when the
+   * escrow is deployed. The latest value of each key ("packed") when the
+   * deployment names none.
    */
-  readonly migrationDetail?: MigrationDetail;
+  readonly migrationGranularity?: MigrationGranularity;
 }
 
 export interface InMemoryTargetLedgerOptions extends EscrowDeployment {
@@ -294,35 +394,41 @@ export interface InMemoryTargetLedgerOptions extends EscrowDeployment {
  * arguments (the contract's ABI and the chaincode's parsing do that), so a
  * hostile call is a typed refusal and never a raw TypeError.
  *
- * The escrow records the migration detail of its deployment: the level the
- * plan's records are stored at. It implements the whole record ("full")
- * only, and a deployment naming another level is refused.
+ * The escrow records the migration granularity of its deployment: what it
+ * stores for each entry of the plan. It stores the latest value of each
+ * key, its digest, or a bit the users redeem; a deployment naming the
+ * whole history is refused.
  */
 export class InMemoryTargetLedger implements ITargetLedger {
   public readonly ledgerId: string;
-  private readonly recordedDetail: MigrationDetail;
   private state: EscrowState;
   private activations = 0;
 
   constructor(options: InMemoryTargetLedgerOptions) {
     this.ledgerId = options.ledgerId;
     // Refused before the escrow exists, like a committee it cannot be
-    // deployed with: the escrow would record a level it does not store.
-    this.recordedDetail = migrationDetailOf(options);
-    const created = createEscrow(options.committee, options.quorum);
+    // deployed with: the escrow would record a granularity it does not store.
+    const granularity =
+      options.migrationGranularity ?? DEFAULT_MIGRATION_GRANULARITY;
+    const created = createEscrow(
+      options.committee,
+      options.quorum,
+      granularity as EscrowGranularity,
+    );
     if (typeof created === "string") {
       // The deployment is refused before the escrow exists: it cannot be
-      // armed with this committee and quorum.
+      // prepared with this committee and quorum, or it would store what it
+      // does not store.
       throw new EscrowDisciplineError(
-        "invalid-committee",
-        `escrow ${this.ledgerId} cannot be deployed (${created}): it needs distinct members and a quorum between one and all`,
+        created,
+        `escrow ${this.ledgerId} cannot be deployed (${created}): it needs distinct members and a quorum between one and all, and a granularity it stores`,
       );
     }
     this.state = created;
   }
 
-  /** arm: records that the member arms the tuple, once per member and tuple. */
-  public async arm(
+  /** prepare: records that the member prepares the tuple, once per member and tuple. */
+  public async prepare(
     memberId: string,
     cStar: string,
     dStar: string,
@@ -330,7 +436,7 @@ export class InMemoryTargetLedger implements ITargetLedger {
     depth: number,
   ): Promise<void> {
     this.apply(
-      armEscrow(
+      prepareEscrow(
         keccak256Hashing,
         this.state,
         cStar,
@@ -346,7 +452,7 @@ export class InMemoryTargetLedger implements ITargetLedger {
   public async stage(
     cStar: string,
     dStar: string,
-    transaction: StagedPlanTransaction,
+    transaction: StagedCall,
   ): Promise<void> {
     if (!areLabels(cStar, dStar)) {
       this.refuse("labels-mismatch");
@@ -355,11 +461,6 @@ export class InMemoryTargetLedger implements ITargetLedger {
       this.refuse("invalid-entry");
     }
     // The escrow keeps the transaction, not the proof it verified it with.
-    const entry: EscrowEntry = {
-      layer: transaction.layer,
-      key: transaction.key,
-      value: transaction.value,
-    };
     this.apply(
       stageEscrow(
         keccak256Hashing,
@@ -367,9 +468,26 @@ export class InMemoryTargetLedger implements ITargetLedger {
         cStar,
         dStar,
         transaction.index,
-        entry,
+        entryOf(transaction),
         transaction.proof,
       ),
+    );
+  }
+
+  /** stageBatch: a block of the plan's entries, with one proof of its root against d*. */
+  public async stageBatch(
+    cStar: string,
+    dStar: string,
+    batch: StagedPlanBatch,
+  ): Promise<void> {
+    if (!areLabels(cStar, dStar)) {
+      this.refuse("labels-mismatch");
+    }
+    if (!isStagedBatch(batch)) {
+      this.refuse("invalid-batch");
+    }
+    this.apply(
+      stageBatchEscrow(keccak256Hashing, this.state, cStar, dStar, batch),
     );
   }
 
@@ -387,7 +505,7 @@ export class InMemoryTargetLedger implements ITargetLedger {
 
   /**
    * commit: the single activation of the staged plan. The escrow takes no
-   * argument it cannot verify: the record must name the armed pair, and
+   * argument it cannot verify: the record must name the prepared pair, and
    * the endorsement lists are the members' publication, not the escrow's.
    */
   public async commit(record: CommitRecord): Promise<void> {
@@ -408,17 +526,42 @@ export class InMemoryTargetLedger implements ITargetLedger {
     this.activations += 1;
   }
 
-  public async armedPair(): Promise<ArmedPair> {
+  /** claim: at packed digest after the commit, one entry with the proof of its leaf. */
+  public async claim(
+    cStar: string,
+    dStar: string,
+    transaction: StagedCall,
+  ): Promise<void> {
+    if (!areLabels(cStar, dStar)) {
+      this.refuse("labels-mismatch");
+    }
+    if (!isStagedTransaction(transaction)) {
+      this.refuse("invalid-entry");
+    }
+    this.apply(
+      claimEscrow(
+        keccak256Hashing,
+        this.state,
+        cStar,
+        dStar,
+        transaction.index,
+        entryOf(transaction),
+        transaction.proof,
+      ),
+    );
+  }
+
+  public async preparedPair(): Promise<PreparedPair> {
     return { cStar: this.state.cStar, dStar: this.state.dStar };
   }
 
-  public async arms(
+  public async preparers(
     cStar: string,
     dStar: string,
     leafCount: number,
     depth: number,
   ): Promise<readonly string[]> {
-    return armsOf(keccak256Hashing, this.state, {
+    return preparersOf(keccak256Hashing, this.state, {
       cStar,
       dStar,
       leafCount,
@@ -434,16 +577,28 @@ export class InMemoryTargetLedger implements ITargetLedger {
     return this.state.depth;
   }
 
+  public async migrationGranularity(): Promise<EscrowGranularity> {
+    return this.state.migrationGranularity;
+  }
+
   public async stagedCount(): Promise<number> {
-    return Object.keys(this.state.staged).length;
+    return stagedCountOf(this.state);
   }
 
   public async isStaged(leafIndex: number): Promise<boolean> {
     return isStaged(this.state, leafIndex);
   }
 
+  public async claimedCount(): Promise<number> {
+    return claimedCountOf(this.state);
+  }
+
+  public async isClaimed(leafIndex: number): Promise<boolean> {
+    return isClaimed(this.state, leafIndex);
+  }
+
   public async fullyStaged(): Promise<boolean> {
-    return this.state.phase === "ARMED" && escrowFullyStaged(this.state);
+    return this.state.phase === "PREPARED" && escrowFullyStaged(this.state);
   }
 
   public async approvals(): Promise<readonly string[]> {
@@ -465,8 +620,8 @@ export class InMemoryTargetLedger implements ITargetLedger {
     return stagedInDeliveryOrder(this.state);
   }
 
-  public async isArmed(): Promise<boolean> {
-    return this.state.phase === "ARMED";
+  public async isPrepared(): Promise<boolean> {
+    return this.state.phase === "PREPARED";
   }
 
   public async isCommitted(): Promise<boolean> {
@@ -479,19 +634,21 @@ export class InMemoryTargetLedger implements ITargetLedger {
 
   /**
    * The escrow's state as the rules hold it. Not part of the port: a plain
-   * accessor for the simulated ledgers, which expose it as one read.
+   * accessor for the simulated ledgers, which expose it as one read. It is
+   * the live state, whose records the rules write in place: a caller that
+   * keeps it clones it first (cloneEscrowState).
    */
   public escrowState(): EscrowState {
     return this.state;
   }
 
   /**
-   * The migration detail the escrow was deployed with: how much of each
-   * migrated record it stores. Not part of the port: a plain read for the
+   * The migration granularity the escrow was deployed with: what it stores
+   * for each entry of the plan. Not part of the port: a plain read for the
    * simulated ledgers.
    */
-  public get migrationDetail(): MigrationDetail {
-    return this.recordedDetail;
+  public get recordedGranularity(): EscrowGranularity {
+    return this.state.migrationGranularity;
   }
 
   /** Stores the state of an accepted call; refuses with the name of a rejected one. */
@@ -513,23 +670,23 @@ export class InMemoryTargetLedger implements ITargetLedger {
 
   /** What the escrow holds, for the message of a refusal (every name of the rules). */
   private describe(violation: EscrowViolationName): string {
-    const stagedCount = Object.keys(this.state.staged).length;
+    const stagedCount = stagedCountOf(this.state);
     switch (violation) {
       case "invalid-committee":
         return "the committee needs distinct members and a quorum between one and all";
-      case "already-armed":
-        return "that member armed the tuple already";
-      case "invalid-arm":
-        return "arm needs bytes32 labels, at least one transaction, and the depth of a tree with that many leaves";
+      case "already-prepared":
+        return "that member prepared the tuple already";
+      case "invalid-prepare":
+        return "prepare needs bytes32 labels, at least one transaction, and the depth of a tree with that many leaves";
       case "staging-after-commit":
         return "the escrow is committed and closed";
-      case "staging-before-armed":
-      case "commit-before-armed":
-        return "the escrow is not armed";
+      case "staging-before-prepared":
+      case "commit-before-prepared":
+        return "the escrow is not prepared";
       case "already-committed":
         return "staged state cannot be activated twice";
       case "labels-mismatch":
-        return `the labels are not the pair the escrow is armed with (${this.state.cStar}, ${this.state.dStar})`;
+        return `the labels are not the pair the escrow is prepared with (${this.state.cStar}, ${this.state.dStar})`;
       case "invalid-entry":
         return "a transaction needs a non-empty key";
       case "index-out-of-range":
@@ -548,6 +705,16 @@ export class InMemoryTargetLedger implements ITargetLedger {
         return `${this.state.approvals.length} distinct approvals are recorded, quorum ${this.state.quorum}`;
       case "plan-not-fully-staged":
         return `${stagedCount} of ${this.state.leafCount} transactions of the plan are staged`;
+      case "invalid-granularity":
+        return "the escrow stores the latest value of each key, its digest, or a bit the users redeem; no history is replayed";
+      case "invalid-batch":
+        return "a block starts at a multiple of its size, holds a power of two of entries inside the plan, and names its leaves and keys at digest only";
+      case "stage-form-not-allowed":
+        return `one transaction with its proof is staged under packed, a block under digest and packed digest, and an entry is claimed at packed digest only (the escrow stores ${this.state.migrationGranularity})`;
+      case "claim-before-commit":
+        return "entries are claimed after the commit";
+      case "already-claimed":
+        return "that entry was claimed already";
       default: {
         // Every name of the rules is described above.
         const exhaustive: never = violation;
@@ -567,18 +734,41 @@ function isViolationName(name: string): name is EscrowViolationName {
 }
 
 /** Whether a call's argument has the shape of a staged plan transaction. */
-function isStagedTransaction(
-  transaction: unknown,
-): transaction is StagedPlanTransaction {
+function isStagedTransaction(transaction: unknown): transaction is StagedCall {
   if (transaction === null || typeof transaction !== "object") {
     return false;
   }
-  const candidate = transaction as StagedPlanTransaction;
+  const candidate = transaction as StagedCall;
   return (
     Number.isInteger(candidate.layer) &&
     typeof candidate.key === "string" &&
     typeof candidate.value === "string" &&
     Number.isInteger(candidate.index) &&
+    Array.isArray(candidate.proof)
+  );
+}
+
+/** The entry a staged transaction writes: its layer, key and value. */
+function entryOf(transaction: StagedCall): EscrowEntry {
+  return {
+    layer: transaction.layer,
+    key: transaction.key,
+    value: transaction.value,
+  };
+}
+
+/** Whether a call's argument has the shape of a block of the plan. */
+function isStagedBatch(batch: unknown): batch is StagedPlanBatch {
+  if (batch === null || typeof batch !== "object") {
+    return false;
+  }
+  const candidate = batch as StagedPlanBatch;
+  return (
+    Number.isInteger(candidate.firstIndex) &&
+    Number.isInteger(candidate.blockSize) &&
+    typeof candidate.blockRoot === "string" &&
+    Array.isArray(candidate.entries) &&
+    candidate.entries.every((entry) => typeof entry === "string") &&
     Array.isArray(candidate.proof)
   );
 }

@@ -38,6 +38,8 @@ import {
   StagedPlanTransaction,
   buildMerkleTree,
   buildPlanTree,
+  CheckpointRecord,
+  agreementRecordDigest,
   checkInvariants,
   checkpointRecordDigest,
   decisionRecordDigest,
@@ -948,16 +950,22 @@ describe("The approval threshold of the escrow", () => {
   const tree = buildPlanTree(keccak256Hashing, transactions);
   const cStar = `0x${"ab".repeat(32)}`;
 
-  /** An armed escrow with the whole plan staged, for a committee and a quorum. */
+  /** An prepared escrow with the whole plan staged, for a committee and a quorum. */
   async function stagedEscrow(committee: readonly MemberId[], quorum: number) {
     const escrow = new InMemoryTargetLedger({
       ledgerId: "mock-target",
       committee,
       quorum,
     });
-    // Arming is an act of the quorum.
+    // Preparing is an act of the quorum.
     for (const member of committee.slice(0, quorum)) {
-      await escrow.arm(member, cStar, tree.root, tree.leafCount, tree.depth);
+      await escrow.prepare(
+        member,
+        cStar,
+        tree.root,
+        tree.leafCount,
+        tree.depth,
+      );
     }
     for (const transaction of tree.transactions) {
       await escrow.stage(
@@ -1048,38 +1056,44 @@ describe("The approval threshold of the escrow", () => {
     ).toBe("labels-mismatch");
     // No approval yet: the quorum is the first rule a commit trips.
     expect(await refusal(escrow.commit(record))).toBe("commit-without-quorum");
-    // A member arms a tuple once, and only a member arms.
+    // A member prepares a tuple once, and only a member prepares.
     expect(
       await refusal(
-        escrow.arm("M1", cStar, tree.root, tree.leafCount, tree.depth),
+        escrow.prepare("M1", cStar, tree.root, tree.leafCount, tree.depth),
       ),
-    ).toBe("already-armed");
+    ).toBe("already-prepared");
     expect(
       await refusal(
-        escrow.arm("M9", cStar, tree.root, tree.leafCount, tree.depth),
+        escrow.prepare("M9", cStar, tree.root, tree.leafCount, tree.depth),
       ),
     ).toBe("not-a-member");
     expect(
       await refusal(
-        escrow.arm("M3", "not a label", tree.root, tree.leafCount, tree.depth),
+        escrow.prepare(
+          "M3",
+          "not a label",
+          tree.root,
+          tree.leafCount,
+          tree.depth,
+        ),
       ),
-    ).toBe("invalid-arm");
+    ).toBe("invalid-prepare");
     expect(
       await refusal(
-        escrow.arm("M3", cStar, tree.root, tree.leafCount, tree.depth + 1),
+        escrow.prepare("M3", cStar, tree.root, tree.leafCount, tree.depth + 1),
       ),
-    ).toBe("invalid-arm");
-    // An arm of another tuple by one member is recorded, and arms nothing.
-    await escrow.arm(
+    ).toBe("invalid-prepare");
+    // An prepare of another tuple by one member is recorded, and prepares nothing.
+    await escrow.prepare(
       "M3",
       `0x${"22".repeat(32)}`,
       tree.root,
       tree.leafCount,
       tree.depth,
     );
-    expect(await escrow.armedPair()).toEqual({ cStar, dStar: tree.root });
+    expect(await escrow.preparedPair()).toEqual({ cStar, dStar: tree.root });
     expect(
-      await escrow.arms(
+      await escrow.preparers(
         `0x${"22".repeat(32)}`,
         tree.root,
         tree.leafCount,
@@ -1100,7 +1114,7 @@ describe("The approval threshold of the escrow", () => {
     expect(await refusal(escrow.commit(record))).toBe("already-committed");
     expect(
       await refusal(
-        escrow.arm("M2", cStar, tree.root, tree.leafCount, tree.depth),
+        escrow.prepare("M2", cStar, tree.root, tree.leafCount, tree.depth),
       ),
     ).toBe("staging-after-commit");
     expect(
@@ -1119,7 +1133,13 @@ describe("The approval threshold of the escrow", () => {
       quorum: 2,
     });
     for (const member of committee.slice(0, 2)) {
-      await escrow.arm(member, cStar, tree.root, tree.leafCount, tree.depth);
+      await escrow.prepare(
+        member,
+        cStar,
+        tree.root,
+        tree.leafCount,
+        tree.depth,
+      );
     }
     await escrow.stage(
       cStar,
@@ -1300,6 +1320,7 @@ describe("The verifier names each tampering of the evidence", () => {
       index: number;
       layerDigest: string;
       processedPrefixDigest: string;
+      dStar: string;
     },
     memberId: MemberId = "M1",
   ) => ({
@@ -1348,18 +1369,21 @@ describe("The verifier names each tampering of the evidence", () => {
     // The endorsements of c*, d* and of the record were made for the true
     // configuration: under the tampered one they bind nobody.
     expect(blameOf(tampered)).toEqual([
-      `${NOBODY}: endorsed-digest-mismatch-cstar, plan-endorsement-invalid, claimed-endorsement-invalid-cstar`,
+      // The leader's signature on the agreement record was made for the true
+      // configuration as well.
+      `${NOBODY}: agreement-record-signature-invalid, endorsed-digest-mismatch-cstar, plan-endorsement-invalid, claimed-endorsement-invalid-cstar`,
       "M1: endorsed-non-recomputable-config",
       "M2: endorsed-non-recomputable-config",
       "M3: endorsed-non-recomputable-config",
     ]);
     // With signatures that verify under no key, the same tampering binds nobody.
     // The endorsements of c*, d* and of the record bind nobody under the
-    // tampered configuration, as above.
+    // tampered configuration, as above; the leader's signature on the
+    // agreement record is in that case the one the honest run made.
     expect(
       blameOf({ ...tampered, configEndorsements: ["M1", "M2"].map(garbage) }),
     ).toEqual([
-      `${NOBODY}: endorsed-non-recomputable-config, invalid-config-endorsement, endorsed-digest-mismatch-cstar, plan-endorsement-invalid, claimed-endorsement-invalid-cstar`,
+      `${NOBODY}: endorsed-non-recomputable-config, invalid-config-endorsement, agreement-record-signature-invalid, endorsed-digest-mismatch-cstar, plan-endorsement-invalid, claimed-endorsement-invalid-cstar`,
     ]);
   });
 
@@ -1456,7 +1480,41 @@ describe("The verifier names each tampering of the evidence", () => {
         entry.violations.includes("endorsed-unreproducible-cstar"),
       ),
     ).toEqual([]);
-    expect(report.unattributedFindings).toEqual([
+    // Changed on 2026-12-05: before, every member was asked to prepare and to
+    // approve, and this list held the one finding; now a round of the escrow
+    // ends once its quorum is in, so each member the quorum did not need is
+    // left pending in both rounds: findings against nobody, which do not
+    // affect the verdict.
+    const attendance = report.unattributedFindings.filter((finding) =>
+      ["member-pending", "member-absent"].includes(finding.violation),
+    );
+    expect(attendance).toEqual([
+      {
+        violation: "member-pending",
+        detail:
+          "M4 was still pending when the prepare round ended at its quorum: it was not called",
+      },
+      {
+        violation: "member-pending",
+        detail:
+          "M5 was still pending when the prepare round ended at its quorum: it was not called",
+      },
+      {
+        violation: "member-pending",
+        detail:
+          "M4 was still pending when the approval round ended at its quorum: it was not called",
+      },
+      {
+        violation: "member-pending",
+        detail:
+          "M5 was still pending when the approval round ended at its quorum: it was not called",
+      },
+    ]);
+    expect(
+      report.unattributedFindings.filter(
+        (finding) => !attendance.includes(finding),
+      ),
+    ).toEqual([
       {
         violation: "endorsed-unreproducible-cstar",
         detail: expect.stringContaining("incomplete-coverage"),
@@ -1522,8 +1580,8 @@ describe("The verifier names each tampering of the evidence", () => {
       withoutView.blame.find((entry) => entry.memberId === "M1")?.violations,
     ).toContain("checkpoint-without-consolidated-view");
     expect(withoutView.predicates.checkpointIntegrity).toBe(false);
-    // The configuration now asks for a fidelity level the plan cannot build.
-    const config = { ...base.config, fidelityLevel: "hist" as const };
+    // The configuration now asks for a migration granularity the plan cannot build.
+    const config = { ...base.config, migrationGranularity: "full" as const };
     const withoutPlan = judgeReport(
       { ...base, config, cfgDigest: digestConfig(config) },
       played.fixture.pubKeyring,
@@ -1574,9 +1632,11 @@ describe("The verifier names each tampering of the evidence", () => {
       played.fixture.pubKeyring,
     );
     expect(report.predicates.checkpointIntegrity).toBe(false);
+    // The duplicate is M2's; and a checkpoint is the leader's, so a
+    // checkpoint of M2 fails under its name for that as well.
     expect(
       report.blame.find((entry) => entry.memberId === "M2")?.violations,
-    ).toEqual(["duplicate-checkpoint"]);
+    ).toEqual(["duplicate-checkpoint", "checkpoint-not-signed-by-leader"]);
     // Without a signature any key verifies, it binds nobody.
     const forged = {
       ...second,
@@ -1620,15 +1680,66 @@ describe("The verifier names each tampering of the evidence", () => {
       index: 99,
       layerDigest: "ab".repeat(32),
       processedPrefixDigest: "cd".repeat(32),
+      dStar: first.dStar,
     });
     expect(
       blameOf({ ...base, checkpoints: [...base.checkpoints, beyond] }),
     ).toEqual(["M1: checkpoint-beyond-plan"]);
     // The same forgeries without the recorder's key bind nobody.
     const forged = { ...first, layerDigest: "ab".repeat(32) };
+    // A checkpoint no key signs is nobody's, and not the leader's either.
     expect(blameOf({ ...base, checkpoints: [forged] })).toEqual([
-      `${NOBODY}: checkpoint-layer-mismatch`,
+      `${NOBODY}: checkpoint-layer-mismatch, checkpoint-not-signed-by-leader`,
     ]);
+  });
+
+  test("the leader's signature: on the agreement record, and on every checkpoint", () => {
+    const base = played.outcome.evidence;
+    const recordDigest = agreementRecordDigest(
+      base.cfgDigest,
+      base.configEndorsements,
+    );
+    const keyOf = (memberId: MemberId): Buffer =>
+      (played.fixture.keyPairs[memberId] as MemberKeyPair).privateKey;
+    // Without the signature on the agreement record, a committed run stands
+    // on endorsements alone.
+    expect(blameOf({ ...base, agreement: null })).toEqual([
+      `${NOBODY}: agreement-record-not-signed`,
+    ]);
+    // Signed by another member of the committee, and by no key at all.
+    expect(
+      blameOf({
+        ...base,
+        agreement: {
+          leaderId: "M2",
+          signature: signDigestHex(recordDigest, keyOf("M2")),
+        },
+      }),
+    ).toEqual(["M2: agreement-record-not-signed-by-leader"]);
+    expect(
+      blameOf({
+        ...base,
+        agreement: { leaderId: "M1", signature: new Uint8Array(64) },
+      }),
+    ).toEqual([`${NOBODY}: agreement-record-signature-invalid`]);
+
+    // A checkpoint is the leader's, and counts the plan the run endorsed.
+    const first = base.checkpoints[0];
+    if (first === undefined) {
+      throw new Error("the run recorded a checkpoint");
+    }
+    const withFirst = (checkpoint: CheckpointRecord): EvidenceBundle => ({
+      ...base,
+      checkpoints: [checkpoint, ...base.checkpoints.slice(1)],
+    });
+    expect(blameOf(withFirst(signedCheckpoint(first, "M2")))).toEqual([
+      "M2: checkpoint-not-signed-by-leader",
+    ]);
+    expect(
+      blameOf(
+        withFirst(signedCheckpoint({ ...first, dStar: "ab".repeat(32) }, "M1")),
+      ),
+    ).toEqual(["M1: checkpoint-plan-mismatch"]);
   });
 });
 
@@ -1648,7 +1759,7 @@ describe("Coverage of the labels", () => {
     const produced = labels;
     expect(produced.filter((label) => !named(label))).toEqual([]);
     // A new label must be named here as well.
-    expect(labels.length).toBe(24);
+    expect(labels.length).toBe(29);
     // Everything the matrix produced is a label the verifier may name: a
     // view's label carries the reason of its rejection after the colon.
     for (const label of labelsOfTheMatrix) {

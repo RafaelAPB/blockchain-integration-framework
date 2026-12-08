@@ -10,11 +10,12 @@
  *   Protocol Initialization          -> ILedgerReader / extractView,
  *                                       acceptSignedView, detectConflicts,
  *                                       mergeViews, AresMigrationRun
- *   Protocol Migration               -> buildPlanWithDigest, ITargetLedger,
+ *   Protocol Migration               -> buildPlanWithDigest,
+ *                                       stagingUnitsOf, ITargetLedger,
  *                                       checkpointDigest, AresMigrationRun
  *   Run's log (single publication)   -> RunLog
- *   Plan digest d*                   -> plan-digest (buildPlanTree),
- *                                       plan (buildPlanWithDigest)
+ *   Plan digest d*                   -> plan-digest (buildPlanTree,
+ *                                       planBlock), plan (buildPlanWithDigest)
  *   Migration escrow                 -> escrow-rules (the discipline),
  *                                       target-ledger (the port),
  *                                       InMemoryTargetLedger
@@ -35,8 +36,13 @@
  *   Proof format of a view           -> ProofFormat, proofFormatOf,
  *                                       EntryNotarization,
  *                                       notarizationDigest
- *   Migration detail of the escrow   -> MigrationDetail, migrationDetailOf,
- *                                       EscrowDeployment.migrationDetail
+ *   Migration granularity of the escrow   -> MigrationGranularity, migrationGranularityOf,
+ *                                       stageBatchSizeOf, deliveredValueOf,
+ *                                       EscrowDeployment.migrationGranularity
+ *   MigrationCapable contracts       -> MigrationCapableContract, CapabilityReader,
+ *                                       CapabilityAnchor, JsonRpcCapability
+ *   Chains and their RPC endpoints   -> NetworkId, ChainDefinition,
+ *                                       RpcEndpoint, RpcPool, clientForChain
  *
  * The protocol core above is ledger-free and asynchronous only at its
  * three ledger ports (ILedgerReader, ISourceLedgerAnchor, ITargetLedger),
@@ -65,6 +71,7 @@ export * from "./plan";
 export * from "./state-machine";
 export * from "./judge";
 export * from "./run-log";
+export * from "./operation-log";
 export * from "./run";
 export * from "./invariants";
 export * from "./baseline";
@@ -85,8 +92,12 @@ export * from "./ledgers/besu/BesuEscrowTarget";
 
 // Shared wiring for demos and the evaluation harness.
 export * from "./ledgers/eval-scenario";
+// The same cells on a local EVM node: the source contracts and the escrow deployed there.
+export * from "./ledgers/eval-node-scenario";
 // SATP oracle scenario layer (use case: migrating the oracle contract).
 export * from "./ledgers/oracle-scenario";
+// Token scenario layer (the example asset that implements IMigrationCapable).
+export * from "./ledgers/token-scenario";
 export * from "./ledgers/evm/hex";
 export * from "./ledgers/evm/rlp";
 export * from "./ledgers/evm/abi";
@@ -97,3 +108,8 @@ export * from "./ledgers/evm/json-rpc-escrow";
 export * from "./ledgers/evm/json-rpc-target-ledger";
 export * from "./ledgers/evm/persisting-json-rpc-client";
 export * from "./ledgers/evm/json-rpc-kv-store";
+// A contract that implements IMigrationCapable: the reader and the anchor over one or several.
+export * from "./ledgers/capability";
+// The same contract on an EVM node, through JSON-RPC.
+export * from "./ledgers/evm/json-rpc-capable";
+export * from "./chains";

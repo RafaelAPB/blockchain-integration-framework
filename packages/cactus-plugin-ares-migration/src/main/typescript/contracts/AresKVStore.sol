@@ -1,26 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
+import {AresKvTree} from "./AresKvTree.sol";
+import {IMigrationCapable, WriteAfterDecommission} from "./IMigrationCapable.sol";
+
 /**
  * @title AresKVStore
  *
- * The KV-store role of the Ares migration evaluation's plain-KV asset model
- * A string-key/string-value namespace whose contract-maintained
- * Merkle root is refreshed on every write, plus a burn-on-source freeze().
+ * The KV-store role of the Ares migration evaluation's plain-KV asset model:
+ * a string-key/string-value namespace whose contract-maintained Merkle
+ * root is refreshed on every write, plus a burn-on-source freeze().
  *
- * The tree construction is byte-identical to the protocol core's merkle.ts
- * and the ares-kv chaincode's merkle.ts (keccak256 over ASCII-hex digests):
+ * The root is the root of the protocol core's merkle.ts and of the ares-kv
+ * chaincode's merkle.ts over the same entries: AresKvTree builds it, over
+ * the entries in the order of the sorted keys.
  *
- *   valueHash = keccak256(abi.encodePacked("value|", value))
- *   leaf      = keccak256(abi.encodePacked("leaf|", key, "|", valueHash))
- *   parent    = keccak256(abi.encodePacked(left, "|", right))
- *   emptyRoot = keccak256("leaf|empty")
+ * The tree is rebuilt in full on every write, and the sort is quadratic:
+ * O(n^2) per transaction at worst, an accepted cost for the small
+ * namespaces a write refreshes. A namespace of many entries is held by a
+ * contract that computes its root when asked (AresMigrationToken).
  *
- * Keys are processed in sorted order (keccak of the concatenated hex-string
- * keys); an odd node at a level is paired with itself. The root is rebuilt
- * in full on every write: O(n) per transaction, an accepted MVP cost.
+ * The store implements IMigrationCapable: a snapshot commits the root and
+ * the number of the entries at the height of the transaction, and the
+ * decommission closes the namespace for good. freeze() is the decommission
+ * under its first name.
  */
-contract AresKVStore {
+contract AresKVStore is IMigrationCapable {
+    using AresKvTree for bytes32;
+
     string private constant STATUS_OPEN = "OPEN";
     string private constant STATUS_MIGRATED = "MIGRATED";
 
@@ -29,6 +36,24 @@ contract AresKVStore {
     mapping(string => uint256) private _keyIndex; // 1-based; 0 = absent
     string private _root; // hex string (64 chars), no 0x prefix
     string private _status = STATUS_OPEN;
+
+    /** The last snapshot. */
+    struct Snapshot {
+        bytes32 root;
+        uint256 entryCount;
+        uint64 height;
+        bool taken;
+    }
+
+    Snapshot private _snapshot;
+
+    /** The decommission, once called. */
+    struct Decommission {
+        uint64 height;
+        bool done;
+    }
+
+    Decommission private _decommission;
 
     event Put(string indexed key); // indexed via keccak of the raw string
     event RootRefreshed(string root);
@@ -39,7 +64,7 @@ contract AresKVStore {
 
     /** Writes one key and refreshes the namespace Merkle root. */
     function put(string calldata key, string calldata value) external {
-        if (keccak256(bytes(_status)) == keccak256(bytes(STATUS_MIGRATED))) {
+        if (_decommission.done) {
             revert NamespaceMigrated();
         }
         if (bytes(key).length == 0) {
@@ -61,25 +86,21 @@ contract AresKVStore {
 
     /**
      * Returns every key, every value (index-aligned), and the root: the
-     * reader-side wire format of getAll. Values and keys are returned as
-     * arrays because Solidity cannot return dynamic mappings.
+     * reader-side wire format of getAll. Keys and values are in the order
+     * of the sorted keys, and are returned as arrays because Solidity
+     * cannot return dynamic mappings.
      */
     function getAll()
         external
         view
         returns (string[] memory keys, string[] memory values, string memory rootHex)
     {
-        keys = new string[](_keys.length);
-        values = new string[](_keys.length);
-        uint256[] memory order = _sortedOrder();
-        for (uint256 i = 0; i < order.length; i += 1) {
-            keys[i] = _keys[order[i]];
-            values[i] = _values[_keys[order[i]]];
-        }
+        (keys, values) = _entries();
+        (keys, values) = AresKvTree.sort(keys, values);
         return (keys, values, _root);
     }
 
-    /** The contract-maintained namespace Merkle root (hex, no 0x prefix). */
+    /** The contract-maintained namespace Merkle root (hex, no 0x prefix); empty until the first write. */
     function root() external view returns (string memory) {
         return _root;
     }
@@ -94,118 +115,76 @@ contract AresKVStore {
      * writes. Irreversible by construction (no un-freeze path exists).
      */
     function freeze() external {
-        if (keccak256(bytes(_status)) == keccak256(bytes(STATUS_MIGRATED))) {
+        if (_decommission.done) {
             revert NamespaceMigrated();
         }
-        _status = STATUS_MIGRATED;
+        _close();
         emit Frozen();
     }
 
-    // ---- Merkle tree over the namespace --------------------------------
+    // ---- IMigrationCapable ----------------------------------------------------
 
-    /**
-     * Byte-wise lexicographic order, replicating the protocol core's JS
-     * string sort (code-unit order; identical for the plain-KV model's
-     * ASCII keys). The tree's leaf order must match the core exactly or the
-     * roots diverge.
-     */
-    function _lessThan(
-        string memory a,
-        string memory b
-    ) private pure returns (bool) {
-        bytes memory ba = bytes(a);
-        bytes memory bb = bytes(b);
-        uint256 n = ba.length < bb.length ? ba.length : bb.length;
-        for (uint256 i = 0; i < n; i += 1) {
-            if (ba[i] != bb[i]) {
-                return uint8(ba[i]) < uint8(bb[i]);
-            }
+    function snapshot() external override returns (bytes32 root_, uint256 entryCount) {
+        if (_decommission.done) {
+            revert WriteAfterDecommission();
         }
-        return ba.length < bb.length;
+        (string[] memory keys, string[] memory values) = _entries();
+        (keys, values) = AresKvTree.sort(keys, values);
+        root_ = AresKvTree.rootOfSorted(keys, values);
+        entryCount = keys.length;
+        _snapshot = Snapshot({root: root_, entryCount: entryCount, height: uint64(block.number), taken: true});
+        emit SnapshotTaken(root_, entryCount, _snapshot.height);
     }
 
-    function _sortedOrder() private view returns (uint256[] memory order) {
-        order = new uint256[](_keys.length);
-        for (uint256 i = 0; i < order.length; i += 1) {
-            order[i] = i;
+    function snapshotState()
+        external
+        view
+        override
+        returns (bytes32 root_, uint256 entryCount, uint64 height)
+    {
+        return (_snapshot.root, _snapshot.entryCount, _snapshot.height);
+    }
+
+    function decommission() external override {
+        // Called again, by another member: the write path is closed already.
+        if (_decommission.done) {
+            return;
         }
-        // Insertion sort by key (namespace sizes of the evaluation are small;
-        // TODO-MVP: replace with an off-chain-sorted key list if needed).
-        for (uint256 i = 1; i < order.length; i += 1) {
-            uint256 current = order[i];
-            uint256 j = i;
-            while (
-                j > 0 && _lessThan(_keys[current], _keys[order[j - 1]])
-            ) {
-                order[j] = order[j - 1];
-                j -= 1;
-            }
-            order[j] = current;
+        _close();
+    }
+
+    function isDecommissioned() external view override returns (bool) {
+        return _decommission.done;
+    }
+
+    /** The height at which the store was decommissioned; 0 while it is not. */
+    function decommissionHeight() external view returns (uint64) {
+        return _decommission.height;
+    }
+
+    /** Closes the namespace for good: no write follows. */
+    function _close() private {
+        _status = STATUS_MIGRATED;
+        _decommission = Decommission({height: uint64(block.number), done: true});
+        emit Decommissioned(_decommission.height);
+    }
+
+    // ---- the namespace and its root -------------------------------------------
+
+    /** The namespace in memory: every key and every value, in the order the keys were written. */
+    function _entries() private view returns (string[] memory keys, string[] memory values) {
+        keys = new string[](_keys.length);
+        values = new string[](_keys.length);
+        for (uint256 i = 0; i < keys.length; i += 1) {
+            keys[i] = _keys[i];
+            values[i] = _values[keys[i]];
         }
-    }
-
-    function _emptyRoot() private pure returns (bytes32) {
-        return keccak256("leaf|empty");
-    }
-
-    function _leafHash(
-        string memory key,
-        string memory value
-    ) private pure returns (bytes32) {
-        // The core hashes the HEX-STRING digests ("leaf|k|<64 hex chars>"),
-        // so the value hash must be hex-encoded before it enters the leaf.
-        bytes32 valueHash = keccak256(abi.encodePacked("value|", value));
-        return
-            keccak256(
-                abi.encodePacked("leaf|", key, "|", _toHexString(valueHash))
-            );
-    }
-
-    function _hashPair(bytes32 left, bytes32 right) private pure returns (bytes32) {
-        // The core hashes the "hex(left)|hex(right)" ASCII string.
-        return
-            keccak256(
-                abi.encodePacked(
-                    _toHexString(left),
-                    "|",
-                    _toHexString(right)
-                )
-            );
     }
 
     function _refreshRoot() private {
-        if (_keys.length == 0) {
-            _root = _toHexString(_emptyRoot());
-            emit RootRefreshed(_root);
-            return;
-        }
-        uint256[] memory order = _sortedOrder();
-        bytes32[] memory level = new bytes32[](order.length);
-        for (uint256 i = 0; i < order.length; i += 1) {
-            level[i] = _leafHash(_keys[order[i]], _values[_keys[order[i]]]);
-        }
-        while (level.length > 1) {
-            // Parents of the current level; odd last node pairs with itself.
-            uint256 parentCount = (level.length + 1) / 2;
-            bytes32[] memory next = new bytes32[](parentCount);
-            for (uint256 i = 0; i < level.length; i += 2) {
-                bytes32 left = level[i];
-                bytes32 right = i + 1 < level.length ? level[i + 1] : level[i];
-                next[i / 2] = _hashPair(left, right);
-            }
-            level = next;
-        }
-        _root = _toHexString(level[0]);
+        (string[] memory keys, string[] memory values) = _entries();
+        (keys, values) = AresKvTree.sort(keys, values);
+        _root = AresKvTree.rootOfSorted(keys, values).toHexString();
         emit RootRefreshed(_root);
-    }
-
-    function _toHexString(bytes32 digest) private pure returns (string memory) {
-        bytes memory alphabet = "0123456789abcdef";
-        bytes memory out = new bytes(64);
-        for (uint256 i = 0; i < 32; i += 1) {
-            out[i * 2] = alphabet[uint8(digest[i]) >> 4];
-            out[i * 2 + 1] = alphabet[uint8(digest[i]) & 0x0f];
-        }
-        return string(out);
     }
 }

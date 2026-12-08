@@ -25,7 +25,7 @@
  *    stable across processes.
  */
 
-import { Keccak } from "sha3";
+import { keccak256 } from "js-sha3";
 
 /** Typed failure of canonical serialization (fail-closed, never lossy). */
 export class AresCanonicalizationError extends Error {
@@ -148,7 +148,8 @@ export function canonicalJson(value: unknown): string {
  * serialization of `value`. Corresponds to \digest{\cdot} in the paper.
  */
 export function keccak256Hex(value: unknown): string {
-  return new Keccak(256).update(canonicalJson(value)).digest("hex");
+  // Hashed as the bytes Node writes for the text, as everywhere in the core.
+  return keccak256(Buffer.from(canonicalJson(value), "utf8"));
 }
 
 /**

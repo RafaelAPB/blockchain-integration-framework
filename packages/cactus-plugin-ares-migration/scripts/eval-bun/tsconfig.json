@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "composite": false,
+    "incremental": true,
+    "tsBuildInfoFile": "../../../../.build-cache/cactus-plugin-ares-migration.eval-bun.tsbuildinfo",
+    "declaration": true,
+    "declarationDir": "dist/lib",
+    "noEmit": true,
+    "rootDir": "../.."
+  },
+  "include": ["eval.ts"]
+}

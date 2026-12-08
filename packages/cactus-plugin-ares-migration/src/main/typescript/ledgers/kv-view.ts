@@ -19,7 +19,7 @@ import {
   ViewHeader,
   viewHeaderDigest,
 } from "../ledger-reader";
-import { buildMerkleTree } from "../merkle";
+import { buildMerkleTree, merkleRootOf } from "../merkle";
 import { namespacedKey } from "./simulated/simulated-kv-core";
 
 /** One KV contract instance as seen by a reader at extraction time. */
@@ -80,9 +80,10 @@ export function buildSignedKvView(
   const { cfg, readerId, keyPair, height, instances } = options;
   const namespaced: Array<{ key: string; value: string }> = [];
   for (const instance of instances) {
-    const localRoot = buildMerkleTree(
+    // The commitment alone is recomputed: the proof of no entry is read.
+    const localRoot = merkleRootOf(
       Object.entries(instance.entries).map(([key, value]) => ({ key, value })),
-    ).root;
+    );
     if (localRoot !== instance.committedRoot) {
       throw new Error(
         `buildSignedKvView: instance ${instance.instanceName} committed root ` +
@@ -115,9 +116,12 @@ export function buildSignedKvView(
     readerId,
     height,
     stateRoot: namespaceTree.root,
-    viewRoot: buildMerkleTree(
-      entries.map((e) => ({ key: e.key, value: e.value })),
-    ).root,
+    // Every entry of the view is one of the namespaced entries, each once:
+    // a scope that keeps them all has for its view the namespace tree.
+    viewRoot:
+      entries.length === namespaced.length
+        ? namespaceTree.root
+        : merkleRootOf(entries.map((e) => ({ key: e.key, value: e.value }))),
   };
   const signature = signDigestHex(viewHeaderDigest(header), keyPair.privateKey);
   return { header, signature, entries };

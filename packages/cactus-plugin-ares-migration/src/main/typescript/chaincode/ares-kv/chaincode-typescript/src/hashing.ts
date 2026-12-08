@@ -2,20 +2,21 @@
 
 /*
  * keccak-256 over byte strings for the chaincode: the hash of the plan
- * digest and of the escrow rules. The library is js-sha3, the chaincode's
- * own dependency; plain arrays of bytes are accepted by every version of it.
+ * digest and of the escrow rules. The library is js-sha3, the version the
+ * chaincode's package pins: the hash object it creates is fed the parts one
+ * by one, and read once as bytes.
  */
 
-import { Keccak } from "js-sha3";
+import { keccak256 } from "js-sha3";
 
 import { Hashing } from "./plan-digest";
 
 export const keccak256Hashing: Hashing = {
   keccak256: (parts: readonly Uint8Array[]): Uint8Array => {
-    const hash = new Keccak(256);
+    const hash = keccak256.create();
     for (const part of parts) {
-      hash.update(Array.from(part));
+      hash.update(part);
     }
-    return Uint8Array.from(hash.digest());
+    return new Uint8Array(hash.arrayBuffer());
   },
 };

@@ -10,18 +10,25 @@ import {
 import { merkleRootOf } from "./merkle";
 import { keccak256Hashing } from "./hashing";
 import {
+  ESCROW_GRANULARITIES,
   EscrowResult,
   EscrowState,
   approveEscrow,
-  armEscrow,
-  armsOf,
+  claimEscrow,
+  claimedCountOf,
   commitEscrow,
   createEscrow,
   deliveredState,
   escrowFullyStaged,
+  isClaimed,
   isStaged,
+  prepareEscrow,
+  preparersOf,
+  stageBatchEscrow,
   stageEscrow,
+  stagedCountOf,
   stagedGet,
+  stagedInDeliveryOrder,
 } from "./escrow-rules";
 
 /**
@@ -37,7 +44,7 @@ import {
  *                   further writes.
  *  Escrow role    - the migration escrow: the contract in which the writers
  *                   stage the endorsed plan and through which the plan is
- *                   delivered by one commit (InitEscrow, Arm, Stage,
+ *                   delivered by one commit (InitEscrow, Prepare, Stage,
  *                   Approve, Commit). Staged state is never readable as
  *                   final state before the commit; the delivered state is
  *                   read through the escrow's own views, never from the
@@ -46,21 +53,30 @@ import {
  * The escrow applies the rules of escrow-rules.ts, the verbatim copy of the
  * protocol core's rules that the Solidity escrow implements as well:
  *
- *   InitEscrow  fixes the committee (the member identities) and the quorum;
- *               once, at deployment.
- *   Arm         records that the calling member arms the tuple (c*, d*,
+ *   InitEscrow  fixes the committee (the member identities), the quorum and
+ *               the migration granularity, once, at deployment.
+ *   Prepare     records that the calling member prepares the tuple (c*, d*,
  *               leafCount, depth); the first tuple that the quorum of
- *               distinct members arms arms the escrow.
+ *               distinct members prepares the escrow.
  *   Stage       verifies one plan transaction against the tree with root
  *               d* and stores it at its leaf index; a resubmission changes
- *               nothing.
+ *               nothing. The form of the level packed.
+ *   StageBatch  verifies one block of the plan, several transactions with
+ *               one proof, against d*: at digest it stores the key and the
+ *               leaf digest of each transaction, at packed digest one bit
+ *               per leaf. The form of the levels digest and packed digest.
  *   Approve     records one approval of (c*, d*) per member identity.
  *   Commit      once the quorum is reached and every leaf of the plan is
  *               staged, makes the staged entries the final state (FinalGet,
  *               FinalGetAll); no work is done per entry.
+ *   Claim       at packed digest, after the commit: verifies one transaction
+ *               against d* and writes it as final; the call of its user.
+ *
+ * The delivered entries are enumerated in the order of the leaf indices,
+ * whatever the order of the claims.
  *
  * Discipline violations are thrown as errors whose message starts with the
- * violation name of the rules (e.g. "staging-before-armed: ..."), the name
+ * violation name of the rules (e.g. "staging-before-prepared: ..."), the name
  * the Solidity escrow reverts with, so callers map rejections precisely.
  *
  * Key layout inside one deployment's namespace:
@@ -114,7 +130,7 @@ export class AresKV extends Contract {
     const bytes = await ctx.stub.getState(key);
     return bytes === undefined || bytes.length === 0
       ? ""
-      : bytes.toString("utf8");
+      : Buffer.from(bytes).toString("utf8");
   }
 
   /**
@@ -144,7 +160,7 @@ export class AresKV extends Contract {
     );
     return stored === undefined || stored.length === 0
       ? merkleRootOf(await this.plainLeaves(ctx))
-      : stored.toString("utf8");
+      : Buffer.from(stored).toString("utf8");
   }
 
   /**
@@ -172,9 +188,12 @@ export class AresKV extends Contract {
   // ---- Migration escrow role ----------------------------------------------
 
   /**
-   * Fixes the committee of the escrow, i.e., the client identities of the
-   * members that may approve, and the quorum of approvals a commit needs.
-   * Once, at deployment.
+   * Fixes the approvers of the escrow: the client identities of the members
+   * of the agreement record of the run, the only ones that may prepare and
+   * approve (the escrow refuses any other as not a member), the quorum of
+   * prepares that prepares the escrow and of approvals a commit needs, and
+   * the migration granularity: what the escrow stores for each entry of the
+   * plan, as "packed", "digest" or "packed-digest". Once, at deployment.
    */
   @Transaction()
   @Returns("boolean")
@@ -182,15 +201,25 @@ export class AresKV extends Contract {
     ctx: Context,
     membersJson: string,
     quorum: string,
+    granularity: string,
   ): Promise<boolean> {
     if (await this.escrowIsConfigured(ctx)) {
       throw new Error(
-        "escrow-already-configured: the committee and the quorum are fixed once, at deployment",
+        "escrow-already-configured: the committee, the quorum and the granularity are fixed once, at deployment",
+      );
+    }
+    const level = ESCROW_GRANULARITIES.find(
+      (candidate) => candidate === granularity,
+    );
+    if (level === undefined) {
+      throw new Error(
+        `invalid-granularity: ${granularity} is not a level the escrow stores (${ESCROW_GRANULARITIES.join(", ")})`,
       );
     }
     const state = createEscrow(
       this.parseStringArray(membersJson, "members"),
       this.parseCount(quorum, "quorum"),
+      level,
     );
     if (typeof state === "string") {
       throw new Error(
@@ -201,15 +230,22 @@ export class AresKV extends Contract {
     return true;
   }
 
+  /** The level the escrow stores, as InitEscrow named it. */
+  @Transaction(false)
+  @Returns("string")
+  public async Granularity(ctx: Context): Promise<string> {
+    return (await this.loadEscrow(ctx)).migrationGranularity;
+  }
+
   /**
-   * Records that the calling member arms the tuple (c*, d*, leafCount,
+   * Records that the calling member prepares the tuple (c*, d*, leafCount,
    * depth), once per member and tuple. The first tuple that the quorum of
-   * distinct members arms arms the escrow; an arm of another tuple counts
+   * distinct members prepares the escrow; an prepare of another tuple counts
    * for nothing.
    */
   @Transaction()
   @Returns("boolean")
-  public async Arm(
+  public async Prepare(
     ctx: Context,
     cStar: string,
     dStar: string,
@@ -220,7 +256,7 @@ export class AresKV extends Contract {
     const state = await this.loadEscrow(ctx);
     await this.apply(
       ctx,
-      armEscrow(
+      prepareEscrow(
         keccak256Hashing,
         state,
         cStar,
@@ -266,7 +302,75 @@ export class AresKV extends Contract {
     return true;
   }
 
-  /** Records the approval of the armed pair by the calling member, once. */
+  /**
+   * Stages one block of the plan, several transactions with one proof, after
+   * verifying the block against the tree with root d*. At digest the block
+   * carries the body of each of its transactions (`entriesJson`), the bytes
+   * its leaf hashes; the escrow hashes each body as it is, reads its key
+   * out of it, and stores the key and the leaf of each transaction; at
+   * packed digest the array is empty and the escrow stores one bit per
+   * leaf. A resubmission of a staged block changes nothing.
+   */
+  @Transaction()
+  @Returns("boolean")
+  public async StageBatch(
+    ctx: Context,
+    cStar: string,
+    dStar: string,
+    firstIndex: string,
+    blockSize: string,
+    blockRoot: string,
+    entriesJson: string,
+    proofJson: string,
+  ): Promise<boolean> {
+    const state = await this.loadEscrow(ctx);
+    await this.apply(
+      ctx,
+      stageBatchEscrow(keccak256Hashing, state, cStar, dStar, {
+        firstIndex: this.parseCount(firstIndex, "firstIndex"),
+        blockSize: this.parseCount(blockSize, "blockSize"),
+        blockRoot,
+        entries: this.parseStringArray(entriesJson, "entries"),
+        proof: this.parseStringArray(proofJson, "proof"),
+      }),
+    );
+    return true;
+  }
+
+  /**
+   * At packed digest, after the commit: verifies one transaction of the plan
+   * against the tree with root d* and writes it as final. The call of the
+   * user of the entry. A resubmission of the same claim changes nothing.
+   */
+  @Transaction()
+  @Returns("boolean")
+  public async Claim(
+    ctx: Context,
+    cStar: string,
+    dStar: string,
+    leafIndex: string,
+    layer: string,
+    key: string,
+    value: string,
+    proofJson: string,
+  ): Promise<boolean> {
+    const state = await this.loadEscrow(ctx);
+    await this.apply(
+      ctx,
+      claimEscrow(
+        keccak256Hashing,
+        state,
+        cStar,
+        dStar,
+        this.parseCount(leafIndex, "leafIndex"),
+        { layer: this.parseCount(layer, "layer"), key, value },
+        this.parseStringArray(proofJson, "proof"),
+      ),
+    );
+    return true;
+  }
+
+  /** Records the approval of the prepared pair by the calling member, once. */
   @Transaction()
   @Returns("boolean")
   public async Approve(
@@ -309,7 +413,7 @@ export class AresKV extends Contract {
     const bytes = await ctx.stub.getState(ACTIVATIONS_NAME);
     return bytes === undefined || bytes.length === 0
       ? "0"
-      : bytes.toString("utf8");
+      : Buffer.from(bytes).toString("utf8");
   }
 
   /** Final (activated) state as `{"k":"v"}`, or "" before the commit. */
@@ -332,26 +436,39 @@ export class AresKV extends Contract {
       : "";
   }
 
-  /** The number of final entries: 0 until the commit. */
+  /**
+   * The number of final entries: 0 until the commit; then the number of the
+   * plan's transactions, or at packed digest the number the users claimed.
+   */
   @Transaction(false)
   @Returns("string")
   public async FinalCount(ctx: Context): Promise<string> {
     const state = await this.loadEscrow(ctx);
-    return String(state.phase === "COMMITTED" ? state.leafCount : 0);
+    if (state.phase !== "COMMITTED") {
+      return "0";
+    }
+    return String(
+      state.migrationGranularity === "packed-digest"
+        ? claimedCountOf(state)
+        : state.leafCount,
+    );
   }
 
-  /** The key of the final entry at a leaf index, in the order of the leaf indices. */
+  /**
+   * The key of the final entry at a position: the leaf of that index at
+   * packed and digest; at packed digest the claimed leaf of that rank among
+   * the claimed leaves, in the order of their indices.
+   */
   @Transaction(false)
   @Returns("string")
-  public async FinalKeyAt(ctx: Context, leafIndex: string): Promise<string> {
+  public async FinalKeyAt(ctx: Context, position: string): Promise<string> {
     const state = await this.loadEscrow(ctx);
-    const entry = state.staged[this.parseCount(leafIndex, "leafIndex")];
-    if (state.phase !== "COMMITTED" || entry === undefined) {
-      throw new Error(
-        `invalid-entry: no final entry at leaf index ${leafIndex}`,
-      );
+    const entries = stagedInDeliveryOrder(state);
+    const at = this.parseCount(position, "position");
+    if (state.phase !== "COMMITTED" || at >= entries.length) {
+      throw new Error(`invalid-entry: no final entry at position ${position}`);
     }
-    return entry.key;
+    return entries[at]?.key ?? "";
   }
 
   /** The value staged for a key, or "" (publicly checkable, never final before the commit). */
@@ -361,13 +478,36 @@ export class AresKV extends Contract {
     return stagedGet(keccak256Hashing, await this.loadEscrow(ctx), key) ?? "";
   }
 
-  /** The staged transaction at a leaf as `{"layer","key","value"}`, or "". */
+  /**
+   * The entry a leaf holds as `{"layer","key","value"}`, or "": at digest the
+   * value is the leaf digest; at packed digest nothing until the user claims.
+   */
   @Transaction(false)
   @Returns("string")
   public async StagedEntry(ctx: Context, leafIndex: string): Promise<string> {
     const state = await this.loadEscrow(ctx);
-    const entry = state.staged[this.parseCount(leafIndex, "leafIndex")];
+    const at = this.parseCount(leafIndex, "leafIndex");
+    const entry = state.staged[at] ?? state.claimed[at];
     return entry === undefined ? "" : JSON.stringify(entry);
+  }
+
+  /** The number of entries the users claimed; 0 under another granularity. */
+  @Transaction(false)
+  @Returns("string")
+  public async ClaimedCount(ctx: Context): Promise<string> {
+    return String(claimedCountOf(await this.loadEscrow(ctx)));
+  }
+
+  /** Whether the entry of a leaf was claimed. */
+  @Transaction(false)
+  @Returns("string")
+  public async IsClaimed(ctx: Context, leafIndex: string): Promise<string> {
+    return String(
+      isClaimed(
+        await this.loadEscrow(ctx),
+        this.parseCount(leafIndex, "leafIndex"),
+      ),
+    );
   }
 
   /** Whether the leaf at an index is staged. */
@@ -382,10 +522,10 @@ export class AresKV extends Contract {
     );
   }
 
-  /** The members that armed the tuple, as a JSON array; none when no member did. */
+  /** The members that prepared the tuple, as a JSON array; none when no member did. */
   @Transaction(false)
   @Returns("string")
-  public async Arms(
+  public async Preparers(
     ctx: Context,
     cStar: string,
     dStar: string,
@@ -394,7 +534,7 @@ export class AresKV extends Contract {
   ): Promise<string> {
     const state = await this.loadEscrow(ctx);
     return JSON.stringify(
-      armsOf(keccak256Hashing, state, {
+      preparersOf(keccak256Hashing, state, {
         cStar,
         dStar,
         leafCount: this.parseCount(leafCount, "leafCount"),
@@ -405,8 +545,8 @@ export class AresKV extends Contract {
 
   @Transaction(false)
   @Returns("string")
-  public async IsArmed(ctx: Context): Promise<string> {
-    return String((await this.loadEscrow(ctx)).phase === "ARMED");
+  public async IsPrepared(ctx: Context): Promise<string> {
+    return String((await this.loadEscrow(ctx)).phase === "PREPARED");
   }
 
   @Transaction(false)
@@ -415,11 +555,11 @@ export class AresKV extends Contract {
     return String((await this.loadEscrow(ctx)).phase === "COMMITTED");
   }
 
-  /** Number of staged transactions, by leaf index (publicly checkable). */
+  /** Number of staged leaves: with an entry, or with a bit at packed digest. */
   @Transaction(false)
   @Returns("string")
   public async StagedCount(ctx: Context): Promise<string> {
-    return String(Object.keys((await this.loadEscrow(ctx)).staged).length);
+    return String(stagedCountOf(await this.loadEscrow(ctx)));
   }
 
   /** Whether every leaf of the plan is staged, i.e., the staged set is the plan. */
@@ -443,10 +583,10 @@ export class AresKV extends Contract {
     const bytes = await ctx.stub.getState(COMMIT_RECORD_NAME);
     return bytes === undefined || bytes.length === 0
       ? ""
-      : bytes.toString("utf8");
+      : Buffer.from(bytes).toString("utf8");
   }
 
-  /** The escrow state as JSON (committee, arms, staged entries, approvals). */
+  /** The escrow state as JSON (committee, prepares, staged entries, approvals). */
   @Transaction(false)
   @Returns("string")
   public async EscrowStateJson(ctx: Context): Promise<string> {
@@ -459,10 +599,10 @@ export class AresKV extends Contract {
     const bytes = await ctx.stub.getState(ESCROW_STATE_NAME);
     if (bytes === undefined || bytes.length === 0) {
       throw new Error(
-        "staging-before-armed: the escrow is not configured; InitEscrow fixes the committee at deployment",
+        "staging-before-prepared: the escrow is not configured; InitEscrow fixes the committee at deployment",
       );
     }
-    return JSON.parse(bytes.toString("utf8")) as EscrowState;
+    return JSON.parse(Buffer.from(bytes).toString("utf8")) as EscrowState;
   }
 
   private async escrowIsConfigured(ctx: Context): Promise<boolean> {
@@ -543,7 +683,7 @@ export class AresKV extends Contract {
       if (!this.isCompositeKey(key) && !reserved.has(key)) {
         leaves.push({
           key,
-          value: result.value.value.toString("utf8"),
+          value: Buffer.from(result.value.value).toString("utf8"),
         });
       }
       result = await iterator.next();
@@ -553,7 +693,9 @@ export class AresKV extends Contract {
 
   private async statusIs(ctx: Context, status: string): Promise<boolean> {
     const bytes = await ctx.stub.getState(STATUS_NAME);
-    return bytes !== undefined && bytes.toString("utf8") === status;
+    return (
+      bytes !== undefined && Buffer.from(bytes).toString("utf8") === status
+    );
   }
 
   private async assertNotMigrated(ctx: Context): Promise<void> {

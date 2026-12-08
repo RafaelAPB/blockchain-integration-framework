@@ -8,25 +8,30 @@
 
 import secp256k1 from "secp256k1";
 import { existsSync, readFileSync } from "fs";
+import { createServer } from "http";
+import { AddressInfo } from "net";
 import { resolve } from "path";
 
 import { ESCROW_VIOLATIONS } from "../../../main/typescript/escrow-rules";
 import {
   ESCROW_SIGNATURES,
   decodeAddressList,
-  decodeArmedTuple,
+  decodePreparedTuple,
   decodeBool,
   decodeBytes,
   decodeCommitRecord,
+  decodeGranularity,
   decodePhase,
   decodeStagedEntry,
   decodeUint,
   encodeApprove,
-  encodeArm,
-  encodeArms,
+  encodeClaim,
+  encodePrepare,
+  encodePreparers,
   encodeCommit,
   encodeDeployment,
   encodeStage,
+  encodeStageBatch,
   encodeStagedGet,
   encodeView,
 } from "../../../main/typescript/ledgers/evm/escrow-calls";
@@ -47,7 +52,9 @@ import {
   toQuantity,
 } from "../../../main/typescript/ledgers/evm/hex";
 import {
+  FetchLike,
   JsonRpcClient,
+  MAX_BATCH_SIZE,
   JsonRpcError,
   bytesOf,
   quantityOf,
@@ -483,7 +490,7 @@ describe("ABI encoding and decoding", () => {
     ]);
     const pair = decodeOutput(
       "bytes32,bytes32",
-      encodeArguments("arm(bytes32,bytes32,uint256,uint256)", [
+      encodeArguments("prepare(bytes32,bytes32,uint256,uint256)", [
         new Uint8Array(32).fill(1),
         new Uint8Array(32).fill(2),
         3n,
@@ -501,6 +508,101 @@ describe("ABI encoding and decoding", () => {
     expect(Buffer.from(decoded[0] as Uint8Array).toString("utf8")).toBe("dave");
     expect(decoded[1]).toBe(true);
     expect(decoded[2]).toEqual([1n, 2n, 3n]);
+  });
+
+  test("an array of bytes: its length, the offset of each element, then the data of the elements", () => {
+    const bytes = (value: string): Uint8Array =>
+      new Uint8Array(Buffer.from(value, "utf8"));
+    const w = (hex: string): string => hex.padStart(64, "0");
+    const padded = (value: string): string =>
+      `${Buffer.from(value, "utf8").toString("hex")}${"00".repeat(32 - value.length)}`;
+    const texts = ["one", "two", "three"];
+    // The offsets are relative to the start of the array, after its length
+    // and its three offset words.
+    expect(bytesToHex(encodeCall("g(bytes[])", [texts.map(bytes)]))).toBe(
+      [
+        "0xec259696",
+        w("20"),
+        w("3"),
+        w("60"),
+        w("a0"),
+        w("e0"),
+        w("3"),
+        padded("one"),
+        w("3"),
+        padded("two"),
+        w("5"),
+        padded("three"),
+      ].join(""),
+    );
+    expect(
+      decodeOutput(
+        "bytes[]",
+        encodeArguments("g(bytes[])", [texts.map(bytes)]),
+      ),
+    ).toEqual([texts.map(bytes)]);
+    // A string is encoded like bytes, in an array as on its own.
+    expect(bytesToHex(functionSelector("g(string[])"))).toBe("0xff1e233f");
+    expect(bytesToHex(encodeArguments("g(string[])", [texts.map(bytes)]))).toBe(
+      bytesToHex(encodeArguments("g(bytes[])", [texts.map(bytes)])),
+    );
+    // The selector of a form of words, arrays of bytes and arrays of words.
+    expect(
+      bytesToHex(functionSelector("f(bytes32,bytes32[],bytes[],bytes32[])")),
+    ).toBe("0x293121e4");
+    // Arrays of words, empty arrays, and empty elements.
+    const words = [new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)];
+    expect(
+      decodeOutput("bytes32[]", encodeArguments("g(bytes32[])", [words])),
+    ).toEqual([words]);
+    expect(
+      decodeOutput("bytes[]", encodeArguments("g(bytes[])", [[]])),
+    ).toEqual([[]]);
+    const empty = new Uint8Array(0);
+    expect(
+      decodeOutput("bytes[]", encodeArguments("g(bytes[])", [[empty, empty]])),
+    ).toEqual([[empty, empty]]);
+    // Several arrays follow one another, each at the offset its word names.
+    const both = encodeArguments("f(bytes[],bytes[])", [
+      texts.map(bytes),
+      [bytes("four")],
+    ]);
+    expect(decodeOutput("bytes[],bytes[]", both)).toEqual([
+      texts.map(bytes),
+      [bytes("four")],
+    ]);
+    // Words, then arrays of words and arrays of bytes, in one form.
+    const form = "f(bytes32,bytes32[],bytes[],bytes32[])";
+    const block = encodeArguments(form, [
+      words[0] as Uint8Array,
+      words,
+      texts.map(bytes),
+      [],
+    ]);
+    expect(decodeOutput("bytes32,bytes32[],bytes[],bytes32[]", block)).toEqual([
+      words[0],
+      words,
+      texts.map(bytes),
+      [],
+    ]);
+    // A list is a list: a bytes value is refused where an array is expected.
+    expect(() => encodeCall("g(bytes[])", [bytes("one")])).toThrow(
+      "an array argument is a list",
+    );
+    expect(() => encodeCall("g(bytes[])", [[1n]])).toThrow(
+      "a bytes argument holds bytes",
+    );
+    // Truncated data is refused, never read past its end.
+    const data = encodeArguments("g(bytes[])", [texts.map(bytes)]);
+    expect(() =>
+      decodeOutput("bytes[]", data.slice(0, data.length - 32)),
+    ).toThrow("outside the data");
+    const tampered = Buffer.from(data);
+    // The offset of an element points beyond the data.
+    tampered.writeUInt32BE(0xff, 4 * 32);
+    expect(() => decodeOutput("bytes[]", new Uint8Array(tampered))).toThrow(
+      "outside the data",
+    );
   });
 
   test("what does not fit or is not supported is refused", () => {
@@ -523,8 +625,11 @@ describe("ABI encoding and decoding", () => {
     expect(
       bytesToHex(encodeArguments("put(string,string)", [key, value])),
     ).toBe(bytesToHex(encodeArguments("f(bytes,bytes)", [key, value])));
-    expect(() => parseAbiParameter("string[]")).toThrow("not supported");
-    expect(() => parseAbiParameter("bytes[]")).toThrow("not supported");
+    expect(parseAbiParameter("bytes[]")).toEqual({
+      type: "bytes",
+      bits: 0,
+      isArray: true,
+    });
     expect(() => parseAbiParameter("uint7")).toThrow("integer width");
     expect(() => parseAbiSignature("no parentheses")).toThrow("malformed");
     expect(() => decodeOutput("uint256", new Uint8Array(31))).toThrow(
@@ -545,9 +650,9 @@ describe("Calls of the escrow", () => {
   const proof = [new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)];
 
   test("the entry points encode to words preceded by their selector", () => {
-    const arm = encodeArm(cStar, dStar, 5, 3);
-    expect(arm.length).toBe(4 + 32 * 4);
-    expect(bytesToHex(arm.slice(4, 36))).toBe(`0x${"ab".repeat(32)}`);
+    const prepare = encodePrepare(cStar, dStar, 5, 3);
+    expect(prepare.length).toBe(4 + 32 * 4);
+    expect(bytesToHex(prepare.slice(4, 36))).toBe(`0x${"ab".repeat(32)}`);
     const stage = encodeStage(
       cStar,
       dStar,
@@ -564,7 +669,7 @@ describe("Calls of the escrow", () => {
     expect(encodeApprove(cStar, dStar).length).toBe(4 + 64);
     // The commit takes no argument: its selector alone.
     expect(encodeCommit().length).toBe(4);
-    expect(encodeArms(cStar, dStar, 5, 3).length).toBe(4 + 32 * 4);
+    expect(encodePreparers(cStar, dStar, 5, 3).length).toBe(4 + 32 * 4);
     // The offset, the length, and the key padded to a word.
     expect(encodeStagedGet(new Uint8Array(Buffer.from("k1"))).length).toBe(
       4 + 32 * 3,
@@ -575,6 +680,96 @@ describe("Calls of the escrow", () => {
     );
   });
 
+  test("a block and a claim encode as the contract reads them", () => {
+    const root = new Uint8Array(32).fill(0xef);
+    const label = (value: number): string =>
+      `0x${value.toString(16).padStart(2, "0").repeat(32)}`;
+    const keys = [
+      new Uint8Array(Buffer.from("k1")),
+      new Uint8Array(Buffer.from("k2")),
+    ];
+    // The body of an entry as a block carries it: the layer and the length
+    // of the key as uint32 in big-endian order, then the key and the value.
+    const body = (layer: number, key: string, value: string): Uint8Array =>
+      new Uint8Array(
+        Buffer.concat([
+          Buffer.from([0, 0, 0, layer, 0, 0, 0, key.length]),
+          Buffer.from(key, "utf8"),
+          Buffer.from(value, "utf8"),
+        ]),
+      );
+    const bodies = [body(0, "k1", "10"), body(1, "k2", "20")];
+    // A block carries its proof as 0x-prefixed words, and its bodies as 0x-prefixed bytes.
+    const hexProof = proof.map(bytesToHex);
+    const blockForm =
+      "bytes32,bytes32,uint256,uint256,bytes32,bytes[],bytes32[]";
+    const block = encodeStageBatch(cStar, dStar, {
+      firstIndex: 4,
+      blockSize: 2,
+      blockRoot: label(0xef),
+      entries: bodies.map(bytesToHex),
+      proof: hexProof,
+    });
+    expect(block.slice(0, 4)).toEqual(
+      functionSelector(ESCROW_SIGNATURES.stageBatch),
+    );
+    // Seven words in the head; the data of the two arrays follows.
+    expect(decodeOutput(blockForm, block.slice(4))).toEqual([
+      cStar,
+      dStar,
+      4n,
+      2n,
+      root,
+      bodies,
+      proof,
+    ]);
+    // At packed digest, a block carries its root and its proof only.
+    const bits = encodeStageBatch(cStar, dStar, {
+      firstIndex: 4,
+      blockSize: 2,
+      blockRoot: label(0xef),
+      entries: [],
+      proof: hexProof,
+    });
+    expect(decodeOutput(blockForm, bits.slice(4))).toEqual([
+      cStar,
+      dStar,
+      4n,
+      2n,
+      root,
+      [],
+      proof,
+    ]);
+    const value = new Uint8Array(Buffer.from("10"));
+    const claim = encodeClaim(
+      cStar,
+      dStar,
+      2,
+      1,
+      keys[0] as Uint8Array,
+      value,
+      proof,
+    );
+    expect(claim.slice(0, 4)).toEqual(
+      functionSelector(ESCROW_SIGNATURES.claim),
+    );
+    expect(
+      decodeOutput(
+        "bytes32,bytes32,uint256,uint32,bytes,bytes,bytes32[]",
+        claim.slice(4),
+      ),
+    ).toEqual([cStar, dStar, 2n, 1n, keys[0], value, proof]);
+    // The granularity views: a code of the enum, and nothing else.
+    const code = (value: bigint): Uint8Array => {
+      const out = new Uint8Array(32);
+      out[31] = Number(value);
+      return out;
+    };
+    expect(decodeGranularity(code(0n))).toBe(0);
+    expect(decodeGranularity(code(2n))).toBe(2);
+    expect(() => decodeGranularity(code(3n))).toThrow("unknown granularity");
+  });
+
   test("the views decode", () => {
     const word = (value: bigint): Uint8Array => {
       const out = new Uint8Array(32);
@@ -582,10 +777,10 @@ describe("Calls of the escrow", () => {
       return out;
     };
     expect(decodePhase(word(0n))).toBe("OPEN");
-    expect(decodePhase(word(1n))).toBe("ARMED");
+    expect(decodePhase(word(1n))).toBe("PREPARED");
     expect(decodePhase(word(2n))).toBe("COMMITTED");
     expect(() => decodePhase(word(3n))).toThrow("unknown phase");
-    const tuple = decodeArmedTuple(
+    const tuple = decodePreparedTuple(
       concatAll([cStar, dStar, word(5n), word(3n)]),
     );
     expect(bytesToHex(tuple.cStar)).toBe(bytesToHex(cStar));
@@ -636,9 +831,17 @@ describe("Calls of the escrow", () => {
       bytecode,
       ["0x0000000000000000000000000000000000000001"],
       1,
+      2,
     );
     expect(bytesToHex(data).startsWith("0x6080")).toBe(true);
-    expect(data.length).toBe(bytecode.length + 32 * 4);
+    // The list: its offset, its length and its one address; the quorum; the granularity.
+    expect(data.length).toBe(bytecode.length + 32 * 5);
+    const argumentsData = data.subarray(bytecode.length);
+    expect(decodeOutput("address[],uint256,uint8", argumentsData)).toEqual([
+      ["0x0000000000000000000000000000000000000001"],
+      1n,
+      2n,
+    ]);
   });
 
   test("the signatures are those of the compiled contract", () => {
@@ -932,6 +1135,304 @@ describe("JSON-RPC client", () => {
         fetchImpl: silent.fetchImpl,
       }).call("eth_chainId"),
     ).rejects.toThrow("neither a result nor an error");
+  });
+
+  /**
+   * A transport over which the node answers the requests of a batch by
+   * identifier, in the order `answerIn` names, with an error for the
+   * requests `fail` names and `0x<identifier>` for the others. A request
+   * alone is answered alone.
+   */
+  function batchTransport(
+    answerIn: (ids: number[]) => number[],
+    fail: readonly number[] = [],
+  ) {
+    const seen: string[] = [];
+    const fetchImpl: FetchLike = async (_url, init) => {
+      seen.push(init.body);
+      const parsed = JSON.parse(init.body) as { id: number } | { id: number }[];
+      const batched = Array.isArray(parsed);
+      const requests = batched ? parsed : [parsed];
+      const envelope = (id: number) =>
+        fail.includes(id)
+          ? {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: `failed ${id}` },
+            }
+          : { jsonrpc: "2.0", id, result: `0x${id.toString(16)}` };
+      const envelopes = batched
+        ? answerIn(requests.map((request) => request.id)).map(envelope)
+        : envelope(requests[0]?.id ?? 0);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(envelopes),
+      };
+    };
+    return { fetchImpl, seen };
+  }
+
+  test("a batch is a POST of a JSON array, and the results come back in the order of the requests whatever the order the node answered in", async () => {
+    const { fetchImpl, seen } = batchTransport((ids) => [...ids].reverse());
+    const client = new JsonRpcClient({ url: "http://node.test", fetchImpl });
+    const results: unknown[] = await client.callBatch([
+      { method: "eth_blockNumber" },
+      { method: "eth_chainId" },
+      {
+        method: "eth_getBalance",
+        params: ["0x0000000000000000000000000000000000000001", "latest"],
+      },
+    ]);
+    expect(results).toEqual(["0x1", "0x2", "0x3"]);
+    expect(seen).toEqual([
+      '[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":3,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}]',
+    ]);
+  });
+
+  test("a long batch is cut in requests of the size given, a hundred at most; nothing is sent for no request; the identifiers go on from those of the calls", async () => {
+    const sizeOf = async (size: number): Promise<number[]> => {
+      const { fetchImpl, seen } = batchTransport((ids) => ids);
+      const client = new JsonRpcClient({ url: "http://node.test", fetchImpl });
+      await client.call("eth_chainId");
+      const requests = Array.from({ length: 250 }, () => ({
+        method: "eth_blockNumber" as const,
+      }));
+      expect(await client.callBatch(requests, size)).toHaveLength(250);
+      return seen
+        .slice(1)
+        .map((body) => (JSON.parse(body) as unknown[]).length);
+    };
+    expect(await sizeOf(100)).toEqual([100, 100, 50]);
+    // More than a hundred is a hundred, as a hundred is the most a batch carries.
+    expect(await sizeOf(MAX_BATCH_SIZE * 10)).toEqual([100, 100, 50]);
+    // A size under one is a request a view.
+    const { fetchImpl, seen } = batchTransport((ids) => ids);
+    const client = new JsonRpcClient({ url: "http://node.test", fetchImpl });
+    await client.callBatch(
+      [{ method: "eth_chainId" }, { method: "eth_gasPrice" }],
+      0,
+    );
+    expect(seen).toEqual([
+      '[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}]',
+      '[{"jsonrpc":"2.0","id":2,"method":"eth_gasPrice","params":[]}]',
+    ]);
+    expect(await client.callBatch([])).toEqual([]);
+    expect(seen).toHaveLength(2);
+  });
+
+  test("the error of one request of a batch is the failure of the batch, the first in the order of the requests; an answer left out and a wrong count of answers are exceptions too", async () => {
+    const failing = batchTransport((ids) => [...ids].reverse(), [1, 3]);
+    await expect(
+      new JsonRpcClient({
+        url: "http://node.test",
+        fetchImpl: failing.fetchImpl,
+      }).callBatch([
+        { method: "eth_chainId" },
+        { method: "eth_gasPrice" },
+        { method: "eth_blockNumber" },
+      ]),
+      // The failure names the method of the request that failed.
+    ).rejects.toMatchObject({
+      name: "JsonRpcError",
+      code: -32000,
+      message: "json-rpc: eth_chainId failed: failed 1",
+    });
+    const short = batchTransport((ids) => ids.slice(1));
+    await expect(
+      new JsonRpcClient({
+        url: "http://node.test",
+        fetchImpl: short.fetchImpl,
+      }).callBatch([
+        { method: "eth_chainId" },
+        { method: "eth_gasPrice" },
+        { method: "eth_blockNumber" },
+      ]),
+    ).rejects.toThrow(
+      "json-rpc: the node answered 2 requests of a batch of 3 requests",
+    );
+    const twice = batchTransport((ids) => [
+      ids[0] ?? 0,
+      ids[0] ?? 0,
+      ids[2] ?? 0,
+    ]);
+    await expect(
+      new JsonRpcClient({
+        url: "http://node.test",
+        fetchImpl: twice.fetchImpl,
+      }).callBatch([
+        { method: "eth_chainId" },
+        { method: "eth_gasPrice" },
+        { method: "eth_blockNumber" },
+      ]),
+    ).rejects.toThrow(
+      "json-rpc: the node answered nothing for request 2 of a batch of 3 requests (eth_gasPrice)",
+    );
+    // A node that answers a batch with a single envelope, as to a request alone.
+    const alone: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x1" }),
+    });
+    await expect(
+      new JsonRpcClient({
+        url: "http://node.test",
+        fetchImpl: alone,
+      }).callBatch([{ method: "eth_chainId" }, { method: "eth_gasPrice" }]),
+    ).rejects.toThrow(
+      "json-rpc: the node answered no requests of a batch of 2 requests",
+    );
+  });
+
+  /** A node over http that answers every request of a body by its identifier; what each request carried is kept. */
+  async function nodeOverHttp(
+    /** What the node answers; null: nothing, the request hangs. */
+    answer: (
+      status: number,
+      body: string,
+    ) => { readonly status: number; readonly text: string } | null = (
+      _status,
+      body,
+    ) => ({ status: 200, text: body }),
+  ) {
+    const received: {
+      readonly method: string;
+      readonly type: string;
+      readonly length: string;
+      readonly body: string;
+    }[] = [];
+    let connections = 0;
+    const server = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        received.push({
+          method: request.method ?? "",
+          type: String(request.headers["content-type"]),
+          length: String(request.headers["content-length"]),
+          body,
+        });
+        const requests = JSON.parse(body) as { id: number }[];
+        const envelopes = (Array.isArray(requests) ? requests : [requests]).map(
+          (request) => ({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: `0x${request.id.toString(16)}`,
+          }),
+        );
+        const sent = answer(
+          response.statusCode ?? 200,
+          JSON.stringify(Array.isArray(requests) ? envelopes : envelopes[0]),
+        );
+        if (sent === null) {
+          return;
+        }
+        response.writeHead(sent.status, {
+          "content-type": "application/json",
+        });
+        response.end(sent.text);
+      });
+    });
+    server.on("connection", () => {
+      connections += 1;
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    return {
+      url: `http://127.0.0.1:${port}`,
+      received,
+      connections: () => connections,
+      close: () => {
+        server.close();
+        server.closeAllConnections();
+      },
+    };
+  }
+
+  test("over the connections the http module keeps, a call is the request the global fetch carries, on one connection from the first to the last, and a batch is one of them", async () => {
+    const node = await nodeOverHttp();
+    try {
+      const client = new JsonRpcClient({ url: node.url, transport: "http" });
+      const results: unknown[] = [];
+      for (let call = 0; call < 5; call += 1) {
+        results.push(await client.call("eth_blockNumber"));
+      }
+      expect(results).toEqual(["0x1", "0x2", "0x3", "0x4", "0x5"]);
+      expect(node.received).toEqual(
+        [1, 2, 3, 4, 5].map((id) => ({
+          method: "POST",
+          type: "application/json",
+          length: String(
+            Buffer.byteLength(
+              `{"jsonrpc":"2.0","id":${id},"method":"eth_blockNumber","params":[]}`,
+            ),
+          ),
+          body: `{"jsonrpc":"2.0","id":${id},"method":"eth_blockNumber","params":[]}`,
+        })),
+      );
+      expect(
+        await client.callBatch([
+          { method: "eth_chainId" },
+          { method: "eth_gasPrice" },
+        ]),
+      ).toEqual(["0x6", "0x7"]);
+      expect(JSON.parse(node.received[5]?.body ?? "")).toHaveLength(2);
+      // Five calls and a batch over one connection.
+      expect(node.connections()).toBe(1);
+    } finally {
+      node.close();
+    }
+  });
+
+  test("over the kept connections, a bad status, a node that cannot be reached and a request that times out are the exceptions of a client", async () => {
+    const busy = await nodeOverHttp(() => ({ status: 503, text: "busy" }));
+    try {
+      await expect(
+        new JsonRpcClient({ url: busy.url, transport: "http" }).call(
+          "eth_chainId",
+        ),
+      ).rejects.toThrow("HTTP 503: busy");
+    } finally {
+      busy.close();
+    }
+    await expect(
+      new JsonRpcClient({ url: "http://127.0.0.1:9", transport: "http" }).call(
+        "eth_chainId",
+      ),
+    ).rejects.toThrow("could not reach");
+    const hanging = await nodeOverHttp(() => null);
+    try {
+      await expect(
+        new JsonRpcClient({
+          url: hanging.url,
+          transport: "http",
+          timeoutMs: 200,
+        }).call("eth_chainId"),
+      ).rejects.toThrow("could not reach");
+    } finally {
+      hanging.close();
+    }
+  });
+
+  test("an address of another protocol than http is left to the global fetch, whatever the transport named", async () => {
+    const envelope = JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x1" });
+    const global = jest
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(envelope, { status: 200 }));
+    try {
+      const client = new JsonRpcClient({
+        url: "ftp://node.test",
+        transport: "http",
+      });
+      expect(await client.call("eth_chainId")).toBe("0x1");
+      expect(global).toHaveBeenCalledTimes(1);
+    } finally {
+      global.mockRestore();
+    }
   });
 
   test("the readers of results check what the node returned", () => {

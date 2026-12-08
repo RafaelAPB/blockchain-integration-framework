@@ -1,6 +1,6 @@
 /*
  * Shared in-process fixtures for the Ares protocol unit tests: deterministic
- * committee construction, a seeded mock source ledger, a mock escrow armed
+ * committee construction, a seeded mock source ledger, a mock escrow prepared
  * for a plan, and a Byzantine reader wrapper used to fabricate inconsistent
  * signed views.
  */
@@ -9,13 +9,12 @@ import {
   AdversaryModel,
   AresConfig,
   CommitRecord,
-  FidelityLevel,
   ILedgerReader,
   InMemoryLedger,
   InMemoryTargetLedger,
   MemberKeyPair,
   MemberRuntime,
-  MigrationDetail,
+  MigrationGranularity,
   PlanTransaction,
   ProofFormat,
   PublicKeyring,
@@ -35,13 +34,14 @@ export function makeConfig(opts: {
   readonly maxFaults: number;
   readonly scope?: readonly string[];
   readonly escrowCodeDigest?: string;
-  readonly fidelityLevel?: FidelityLevel;
   readonly cutoffHeight?: number;
   readonly confirmationBufferDepth?: number;
   /** The proof format of the views; omitted, the configuration names none (Merkle proofs). */
   readonly proofFormat?: ProofFormat;
-  /** The migration detail; omitted, the configuration names none (the whole record). */
-  readonly migrationDetail?: MigrationDetail;
+  /** The migration granularity; omitted, the configuration names none (the latest value of each key). */
+  readonly migrationGranularity?: MigrationGranularity;
+  /** The most a block holds at digest and packed digest; omitted, the configuration names none (sixteen). */
+  readonly stageBatchSize?: number;
 }): AresConfig {
   return {
     migrationId: "migration-ares-1",
@@ -54,7 +54,6 @@ export function makeConfig(opts: {
     endorsementQuorumSize: opts.quorumSize,
     adversaryModel: opts.adversaryModel,
     maxFaults: opts.maxFaults,
-    fidelityLevel: opts.fidelityLevel ?? "agg",
     identityMap: { alice: "alice-target" },
     escrowCodeDigest: opts.escrowCodeDigest ?? "escrow-code-digest-v1",
     // A field the test does not name is left out, as a configuration that
@@ -62,9 +61,12 @@ export function makeConfig(opts: {
     ...(opts.proofFormat === undefined
       ? {}
       : { proofFormat: opts.proofFormat }),
-    ...(opts.migrationDetail === undefined
+    ...(opts.migrationGranularity === undefined
       ? {}
-      : { migrationDetail: opts.migrationDetail }),
+      : { migrationGranularity: opts.migrationGranularity }),
+    ...(opts.stageBatchSize === undefined
+      ? {}
+      : { stageBatchSize: opts.stageBatchSize }),
   };
 }
 
@@ -83,19 +85,19 @@ export interface CommitteeFixture {
 /**
  * A mock escrow deployed for a committee and its quorum, as the fixture's
  * target is: the members that may approve are the committee, and a commit
- * needs the quorum. The migration detail is the whole record unless the
+ * needs the quorum. The migration granularity is the whole record unless the
  * deployment names a level.
  */
 export function makeTarget(
   memberIds: readonly string[],
   quorumSize: number,
-  migrationDetail?: MigrationDetail,
+  migrationGranularity?: MigrationGranularity,
 ): InMemoryTargetLedger {
   return new InMemoryTargetLedger({
     ledgerId: "mock-target",
     committee: memberIds,
     quorum: quorumSize,
-    ...(migrationDetail === undefined ? {} : { migrationDetail }),
+    ...(migrationGranularity === undefined ? {} : { migrationGranularity }),
   });
 }
 
@@ -113,7 +115,7 @@ export function makeCommittee(opts: {
   readonly quorumSize: number;
   readonly visibility?: Readonly<Record<string, Visibility>>;
   readonly notary?: MemberKeyPair;
-  readonly migrationDetail?: MigrationDetail;
+  readonly migrationGranularity?: MigrationGranularity;
 }): CommitteeFixture {
   const keyPairs: Record<string, MemberKeyPair> = {};
   const pubKeyring: Record<string, Uint8Array> = {};
@@ -126,7 +128,7 @@ export function makeCommittee(opts: {
   const target = makeTarget(
     opts.memberIds,
     opts.quorumSize,
-    opts.migrationDetail,
+    opts.migrationGranularity,
   );
   const members: MemberRuntime[] = opts.memberIds.map((id) => ({
     memberId: id,
@@ -192,7 +194,7 @@ export class ByzantineReader implements ILedgerReader {
 
 /**
  * The committee a standalone escrow is deployed for, and its quorum: the
- * arms that arm it, and the approvals a commit needs.
+ * prepares that prepare it, and the approvals a commit needs.
  */
 export const ESCROW_COMMITTEE: readonly string[] = ["M1", "M2", "M3"];
 export const ESCROW_QUORUM = 2;
@@ -202,7 +204,7 @@ export const C_STAR = `0x${"ab".repeat(32)}`;
 export const FINAL_CHECKPOINT = `0x${"ef".repeat(32)}`;
 
 export interface EscrowFixture {
-  /** The escrow, deployed for ESCROW_COMMITTEE and armed for the plan. */
+  /** The escrow, deployed for ESCROW_COMMITTEE and prepared for the plan. */
   readonly target: InMemoryTargetLedger;
   readonly cStar: string;
   /** d*: the root of the plan's tree, the label the proofs verify against. */
@@ -213,8 +215,8 @@ export interface EscrowFixture {
   readonly transactions: readonly StagedPlanTransaction[];
 }
 
-/** An escrow armed for `transactions` (the plan's tree is built for them). */
-export async function armedEscrowFor(
+/** An escrow prepared for `transactions` (the plan's tree is built for them). */
+export async function preparedEscrowFor(
   transactions: readonly PlanTransaction[],
 ): Promise<EscrowFixture> {
   const target = new InMemoryTargetLedger({
@@ -223,9 +225,15 @@ export async function armedEscrowFor(
     quorum: ESCROW_QUORUM,
   });
   const tree = buildPlanTree(keccak256Hashing, transactions);
-  // Arming is an act of the quorum: the first members of the committee arm.
+  // Preparing is an act of the quorum: the first members of the committee prepare.
   for (const memberId of ESCROW_COMMITTEE.slice(0, ESCROW_QUORUM)) {
-    await target.arm(memberId, C_STAR, tree.root, tree.leafCount, tree.depth);
+    await target.prepare(
+      memberId,
+      C_STAR,
+      tree.root,
+      tree.leafCount,
+      tree.depth,
+    );
   }
   return {
     target,
@@ -237,9 +245,9 @@ export async function armedEscrowFor(
   };
 }
 
-/** An escrow armed for a plan of `count` independent writes of one layer. */
-export async function armedEscrow(count: number): Promise<EscrowFixture> {
-  return armedEscrowFor(
+/** An escrow prepared for a plan of `count` independent writes of one layer. */
+export async function preparedEscrow(count: number): Promise<EscrowFixture> {
+  return preparedEscrowFor(
     Array.from({ length: count }, (_, index) => ({
       layer: 0,
       key: `k${index + 1}`,
@@ -275,7 +283,7 @@ export function commitRecordFor(fixture: EscrowFixture): CommitRecord {
 
 /** An escrow with the whole plan staged and the quorum of approvals recorded. */
 export async function readyToCommit(count: number): Promise<EscrowFixture> {
-  const fixture = await armedEscrow(count);
+  const fixture = await preparedEscrow(count);
   await stageAll(fixture);
   await approveQuorum(fixture);
   return fixture;

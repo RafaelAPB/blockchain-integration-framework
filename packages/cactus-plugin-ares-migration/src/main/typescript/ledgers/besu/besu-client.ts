@@ -27,7 +27,7 @@ export interface BesuInvokeRequest {
   readonly params: readonly string[];
   /**
    * The committee member whose key signs a SEND transaction. The escrow
-   * takes arm and approve from a member only; a real implementation holds
+   * takes prepare and approve from a member only; a real implementation holds
    * the member's signing credential where the simulated one holds its
    * identity.
    */

@@ -7,17 +7,18 @@
  * KV namespace, plus one escrow deployment), so adapters cannot tell the
  * simulation from the real connector surface.
  *
- * The escrow role takes the chaincode's entry points: Arm, Stage, Approve
- * and Commit, with numbers as decimal strings and the proof as a JSON
- * array; Arm and Approve are submitted by the member that calls (the
- * chaincode reads the client identity, the request carries the signer), and
- * Commit takes no argument. The committee and the quorum that InitEscrow
- * fixes at deployment are the `escrow` option of the constructor. The
- * facade holds no escrow logic of its own: every escrow call is handed to
- * the protocol core's escrow (the rules of escrow-rules.ts through
- * InMemoryTargetLedger, the same rules the chaincode's verbatim copy
- * applies), so a refusal arrives as an EscrowDisciplineError that carries
- * the violation the chaincode throws.
+ * The escrow role takes the chaincode's entry points: Prepare, Stage,
+ * StageBatch, Claim, Approve and Commit, with numbers as decimal strings
+ * and arrays as JSON; Prepare and Approve are submitted by the member that
+ * calls (the chaincode reads the client identity, the request carries the
+ * signer), Commit takes no argument, and Claim is the user's, after the
+ * commit. The committee, the quorum and the migration granularity that
+ * InitEscrow fixes at deployment are the `escrow` option of the
+ * constructor. The facade holds no escrow logic of its own: every escrow
+ * call is handed to the protocol core's escrow (the rules of
+ * escrow-rules.ts through InMemoryTargetLedger, the same rules the
+ * chaincode's verbatim copy applies), so a refusal arrives as an
+ * EscrowDisciplineError that carries the violation the chaincode throws.
  *
  * Transaction accounting mirrors Fabric semantics: SEND invocations are
  * transactions (counted, bytes accumulated); CALL invocations are queries
@@ -37,7 +38,6 @@ import {
 } from "../simulated/simulated-kv-core";
 import { isStaged, stagedGet } from "../../escrow-rules";
 import { keccak256Hashing } from "../../hashing";
-import { planLeafHash } from "../../plan-digest";
 import { EscrowDeployment, EscrowDisciplineError } from "../../target-ledger";
 import {
   FabricTransactRequest,
@@ -208,12 +208,12 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
     params: readonly string[],
   ): Promise<FabricTransactResponse> {
     switch (methodName) {
-      case "Arm": {
+      case "Prepare": {
         this.expectSend(invocationType, methodName);
         this.expectArity(params, 4, methodName);
         return this.okSend(
           "true",
-          await this.core.escrowArm(
+          await this.core.escrowPrepare(
             this.caller(request, methodName),
             params[0],
             params[1],
@@ -235,7 +235,39 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
             key,
             value,
             index: parseCount(params[2], "leafIndex"),
-            leaf: planLeafHash(keccak256Hashing, { layer, key, value }),
+            proof: parseStringArray(params[6], "proof"),
+          }),
+        );
+      }
+      case "StageBatch": {
+        this.expectSend(invocationType, methodName);
+        this.expectArity(params, 7, methodName);
+        return this.okSend(
+          "true",
+          await this.core.escrowStageBatch(params[0], params[1], {
+            firstIndex: parseCount(params[2], "firstIndex"),
+            blockSize: parseCount(params[3], "blockSize"),
+            blockRoot: params[4],
+            entries: parseStringArray(params[5], "entries"),
+            proof: parseStringArray(params[6], "proof"),
+          }),
+        );
+      }
+      case "Claim": {
+        // The claim takes what Stage does: one transaction with the proof
+        // of its leaf. It is the users' call, after the commit.
+        this.expectSend(invocationType, methodName);
+        this.expectArity(params, 7, methodName);
+        const layer = parseCount(params[3], "layer");
+        const key = params[4];
+        const value = params[5];
+        return this.okSend(
+          "true",
+          await this.core.escrowClaim(params[0], params[1], {
+            layer,
+            key,
+            value,
+            index: parseCount(params[2], "leafIndex"),
             proof: parseStringArray(params[6], "proof"),
           }),
         );
@@ -307,22 +339,31 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
             ? stagedGet(keccak256Hashing, state, params[0] ?? "") ?? ""
             : "",
         );
+      // The final entries are what the escrow holds once committed: every
+      // entry of the plan at packed and digest, the claimed ones at packed
+      // digest. The enumeration is read once a height, whatever the number
+      // of positions asked for.
       case "FinalCount":
         this.expectArity(params, 0, methodName);
         return this.okQuery(
-          String(state.phase === "COMMITTED" ? state.leafCount : 0),
+          String(
+            state.phase === "COMMITTED"
+              ? this.core.escrowEntriesInDeliveryOrder().length
+              : 0,
+          ),
         );
       case "FinalKeyAt": {
         this.expectArity(params, 1, methodName);
-        const entry = state.staged[parseCount(params[0] ?? "", "leafIndex")];
-        if (state.phase !== "COMMITTED" || entry === undefined) {
-          throw new Error("invalid-entry: no final entry at that leaf index");
+        const position = parseCount(params[0] ?? "", "position");
+        const entries = this.core.escrowEntriesInDeliveryOrder();
+        if (state.phase !== "COMMITTED" || position >= entries.length) {
+          throw new Error("invalid-entry: no final entry at that position");
         }
-        return this.okQuery(entry.key);
+        return this.okQuery(entries[position]?.key ?? "");
       }
-      case "IsArmed":
+      case "IsPrepared":
         this.expectArity(params, 0, methodName);
-        return this.okQuery(String(await escrow.isArmed()));
+        return this.okQuery(String(await escrow.isPrepared()));
       case "IsCommitted":
         this.expectArity(params, 0, methodName);
         return this.okQuery(String(await escrow.isCommitted()));
@@ -330,6 +371,20 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
         this.expectArity(params, 1, methodName);
         return this.okQuery(
           String(isStaged(state, parseCount(params[0] ?? "", "leafIndex"))),
+        );
+      case "Granularity":
+        this.expectArity(params, 0, methodName);
+        return this.okQuery(state.migrationGranularity);
+      case "ClaimedCount":
+        this.expectArity(params, 0, methodName);
+        return this.okQuery(String(Object.keys(state.claimed).length));
+      case "IsClaimed":
+        this.expectArity(params, 1, methodName);
+        return this.okQuery(
+          String(
+            state.claimed[parseCount(params[0] ?? "", "leafIndex")] !==
+              undefined,
+          ),
         );
       case "StagedCount":
         this.expectArity(params, 0, methodName);
@@ -355,12 +410,12 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
         const entry = state.staged[parseCount(params[0] ?? "", "leafIndex")];
         return this.okQuery(entry === undefined ? "" : JSON.stringify(entry));
       }
-      case "Arms": {
+      case "Preparers": {
         this.expectArity(params, 4, methodName);
         const tuple = this.tupleOf(params);
         return this.okQuery(
           JSON.stringify(
-            await escrow.arms(
+            await escrow.preparers(
               tuple.cStar,
               tuple.dStar,
               tuple.leafCount,
@@ -383,7 +438,7 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
    * The member that submits a transaction the chaincode reserves to members
    * (the client identity on a real network): a submitter that is not a
    * member of the escrow's committee is refused before the escrow sees the
-   * call, as the chaincode's Arm refuses it.
+   * call, as the chaincode's Prepare refuses it.
    */
   private caller(request: FabricTransactRequest, methodName: string): string {
     const signer = request.signer;

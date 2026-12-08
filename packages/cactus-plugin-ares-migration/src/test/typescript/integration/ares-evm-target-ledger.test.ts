@@ -23,18 +23,29 @@ import {
   MemberRuntime,
   PublicKeyring,
   checkInvariants,
+  deliveredValueOf,
   judgeVerifies,
   runBaselineMigration,
 } from "../../../main/typescript/index";
 import { JsonRpcKvStore } from "../../../main/typescript/ledgers/evm/json-rpc-kv-store";
 
-import { StagedPlanTransaction } from "../../../main/typescript/plan-digest";
+import { MigrationGranularity } from "../../../main/typescript/ares-cfg";
+import {
+  StagedPlanTransaction,
+  planBodyHex,
+} from "../../../main/typescript/plan-digest";
+import { StagedPlanBatch } from "../../../main/typescript/escrow-rules";
 import {
   EscrowDisciplineError,
+  EscrowReceipt,
   ITargetLedger,
   readEscrowSnapshot,
 } from "../../../main/typescript/target-ledger";
-import { JsonRpcTargetLedger } from "../../../main/typescript/ledgers/evm/json-rpc-target-ledger";
+import {
+  JsonRpcTargetLedger,
+  JsonRpcTargetLedgerOptions,
+} from "../../../main/typescript/ledgers/evm/json-rpc-target-ledger";
+import * as httpTransport from "../../../main/typescript/ledgers/evm/http-transport";
 import {
   EvmSigner,
   signerFromKey,
@@ -59,6 +70,13 @@ const describeWithNode =
     ? describe
     : describe.skip;
 
+/** The levels an escrow stores. */
+const LEVELS_ON_NODE: readonly MigrationGranularity[] = [
+  "packed",
+  "digest",
+  "packed-digest",
+];
+
 describeWithNode("Target ledger on a local EVM node", () => {
   const fixture = buildEscrowFixture();
   const signers = Object.fromEntries(
@@ -68,7 +86,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
     ]),
   );
   const writer = signerFromKey(hexToBytes(`0x${"04".padStart(64, "0")}`));
-  /** The members whose arms reach the quorum. */
+  /** The members whose prepares reach the quorum. */
   const quorum = fixture.members.slice(0, fixture.quorum);
 
   let node: LocalEvmNode;
@@ -85,8 +103,10 @@ describeWithNode("Target ledger on a local EVM node", () => {
     await node.stop();
   });
 
-  /** Deploys a fresh escrow with the committee and the quorum of the fixture. */
-  async function deployEscrow(): Promise<JsonRpcTargetLedger> {
+  /** Deploys a fresh escrow with the committee and the quorum of the fixture, at a migration granularity. */
+  async function deployEscrow(
+    migrationGranularity: MigrationGranularity = "packed",
+  ): Promise<JsonRpcTargetLedger> {
     const deployed = await JsonRpcTargetLedger.deploy(
       {
         ledgerId: "evm-local",
@@ -96,6 +116,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
         quorum: fixture.quorum,
         signers,
         writer,
+        migrationGranularity,
       },
       escrowCreationCode(),
     );
@@ -120,10 +141,13 @@ describeWithNode("Target ledger on a local EVM node", () => {
 
   type Plan = (typeof fixture.cases)[number];
 
-  /** Arms the escrow with the plan, by the quorum of members, one arm each. */
-  async function armByQuorum(ledger: ITargetLedger, plan: Plan): Promise<void> {
+  /** Prepares the escrow with the plan, by the quorum of members, one prepare each. */
+  async function prepareByQuorum(
+    ledger: ITargetLedger,
+    plan: Plan,
+  ): Promise<void> {
     for (const member of quorum) {
-      await ledger.arm(
+      await ledger.prepare(
         member,
         plan.cStar,
         plan.dStar,
@@ -147,67 +171,95 @@ describeWithNode("Target ledger on a local EVM node", () => {
     throw new Error(`expected the port to refuse with ${violation}`);
   }
 
-  test("arming by the quorum: one member arms for nothing, the quorum arms, a wrong tuple counts for nothing", async () => {
+  /**
+   * A transaction as it is read: the entry point it called, and the status
+   * of its receipt as the ledger keeps it (`success`) or as it hands it over
+   * to the listeners (`mined`).
+   */
+  type Cost = readonly [entryPoint: string, status: string];
+
+  /**
+   * What the ledger counts as the cost of its transactions so far, in the
+   * order of the sends. Every transaction it sent is one, a reverted too:
+   * its gas is spent.
+   */
+  const costsOf = (ledger: JsonRpcTargetLedger): readonly Cost[] =>
+    ledger
+      .entryPointCosts()
+      .map((cost) => [cost.entryPoint, cost.receipt.status]);
+
+  /** The cost named, as many times as stated. */
+  const many = ([entryPoint, status]: Cost, times = 1): readonly Cost[] =>
+    Array.from({ length: times }, () => [entryPoint, status]);
+
+  /** A transaction to the escrow does more than pay for its own base cost, a reverted one too. */
+  function expectTheGasSpent(ledger: JsonRpcTargetLedger): void {
+    for (const cost of ledger.entryPointCosts()) {
+      expect(Number(cost.receipt.gasUsed)).toBeGreaterThan(21_000);
+    }
+  }
+
+  test("preparing by the quorum: one member prepares for nothing, the quorum prepares, a wrong tuple counts for nothing", async () => {
     const plan = fixture.cases[0] as Plan;
     const ledger = await deployEscrow();
     expect(ledger.ledgerId).toBe("evm-local");
     expect(await readEscrowSnapshot(ledger)).toMatchObject({
-      isArmed: false,
+      isPrepared: false,
       isCommitted: false,
       cStar: "",
       dStar: "",
       leafCount: 0,
       stagedCount: 0,
       fullyStaged: false,
-      arms: [],
+      preparers: [],
       approvals: [],
       commitRecord: null,
       finalState: null,
       stagedEntries: [],
     });
 
-    // An arm of another tuple is accepted and recorded, and arms nothing.
+    // An prepare of another tuple is accepted and recorded, and prepares nothing.
     const otherC = `0x${"cd".repeat(32)}`;
-    await ledger.arm(
+    await ledger.prepare(
       quorum[0] as string,
       otherC,
       plan.dStar,
       plan.leafCount,
       plan.depth,
     );
-    expect(await ledger.isArmed()).toBe(false);
-    expect(await ledger.armedPair()).toEqual({ cStar: "", dStar: "" });
+    expect(await ledger.isPrepared()).toBe(false);
+    expect(await ledger.preparedPair()).toEqual({ cStar: "", dStar: "" });
 
-    // The same member arming the same tuple twice is refused.
+    // The same member preparing the same tuple twice is refused.
     await expectRefusal(
-      ledger.arm(
+      ledger.prepare(
         quorum[0] as string,
         otherC,
         plan.dStar,
         plan.leafCount,
         plan.depth,
       ),
-      "already-armed",
+      "already-prepared",
     );
     // A member outside the committee holds no key on this target.
     await expectRefusal(
-      ledger.arm("w1", plan.cStar, plan.dStar, plan.leafCount, plan.depth),
+      ledger.prepare("w1", plan.cStar, plan.dStar, plan.leafCount, plan.depth),
       "not-a-member",
     );
 
-    // One arm of the endorsed tuple is one arm short of the quorum.
-    await ledger.arm(
+    // One prepare of the endorsed tuple is one prepare short of the quorum.
+    await ledger.prepare(
       quorum[0] as string,
       plan.cStar,
       plan.dStar,
       plan.leafCount,
       plan.depth,
     );
-    expect(await ledger.isArmed()).toBe(false);
-    expect(await ledger.armedPair()).toEqual({ cStar: "", dStar: "" });
+    expect(await ledger.isPrepared()).toBe(false);
+    expect(await ledger.preparedPair()).toEqual({ cStar: "", dStar: "" });
 
-    // The second arm of the endorsed tuple arms the escrow.
-    await ledger.arm(
+    // The second prepare of the endorsed tuple prepares the escrow.
+    await ledger.prepare(
       quorum[1] as string,
       plan.cStar,
       plan.dStar,
@@ -215,28 +267,28 @@ describeWithNode("Target ledger on a local EVM node", () => {
       plan.depth,
     );
     expect(await readEscrowSnapshot(ledger)).toMatchObject({
-      isArmed: true,
+      isPrepared: true,
       isCommitted: false,
       cStar: plan.cStar,
       dStar: plan.dStar,
       leafCount: plan.leafCount,
       depth: plan.depth,
-      arms: [...quorum],
+      preparers: [...quorum],
     });
     // Nothing is staged and nothing readable: an empty escrow.
     expect(await ledger.stagedEntries()).toEqual([]);
     expect(await ledger.finalState()).toBeNull();
   }, 60_000);
 
-  test("the port drives the escrow: arm, stage, approve, commit, and what the escrow then holds", async () => {
+  test("the port drives the escrow: prepare, stage, approve, commit, and what the escrow then holds", async () => {
     const plan = fixture.cases[2];
     if (plan === undefined) {
       throw new Error("fixture case missing");
     }
     const ledger = await deployEscrow();
-    await armByQuorum(ledger, plan);
+    await prepareByQuorum(ledger, plan);
     expect(await readEscrowSnapshot(ledger)).toMatchObject({
-      isArmed: true,
+      isPrepared: true,
       cStar: plan.cStar,
       dStar: plan.dStar,
       leafCount: plan.leafCount,
@@ -268,7 +320,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
 
     await ledger.commit();
     const committed = await readEscrowSnapshot(ledger);
-    expect(committed.isArmed).toBe(false);
+    expect(committed.isPrepared).toBe(false);
     expect(committed.isCommitted).toBe(true);
     expect(committed.activationCount).toBe(1);
     expect(committed.commitRecord).toEqual({
@@ -289,12 +341,12 @@ describeWithNode("Target ledger on a local EVM node", () => {
     }
     expect(committed.finalState).toEqual(expected);
 
-    // Every call of an entry point left a receipt with its cost: two arms,
+    // Every call of an entry point left a receipt with its cost: two prepares,
     // one stage per leaf, two approvals, one commit.
     const costs = ledger.entryPointCosts().map((cost) => cost.entryPoint);
     expect(costs).toEqual([
-      "arm",
-      "arm",
+      "prepare",
+      "prepare",
       ...Array(plan.leafCount).fill("stage"),
       "approve",
       "approve",
@@ -309,6 +361,151 @@ describeWithNode("Target ledger on a local EVM node", () => {
     }
   }, 60_000);
 
+  test("the ledger hands every transaction it took to the listeners of the port as it reads the receipt, and keeps each as a cost: a transaction that reverted too, as its gas is spent", async () => {
+    const plan = fixture.cases[1];
+    if (plan === undefined) {
+      throw new Error("fixture case missing");
+    }
+    const ledger = await deployEscrow();
+    const receipts: EscrowReceipt[] = [];
+    const heard: EscrowReceipt[] = [];
+    ledger.onReceipt((receipt) => {
+      receipts.push(receipt);
+    });
+    ledger.onReceipt((receipt) => {
+      heard.push(receipt);
+    });
+
+    // A stage is sent and not awaited: its receipt is read at the next
+    // awaited operation, the commit, and it reports the revert.
+    const tx = plan.transactions[0] as StagedPlanTransaction;
+    await ledger.stage(plan.cStar, plan.dStar, tx);
+    expect(receipts).toEqual([]);
+    await expectRefusal(ledger.commit(), "staging-before-prepared");
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      entryPoint: "stage",
+      status: "reverted",
+    });
+    expect(receipts[0]?.gasUsed).toBeGreaterThan(0);
+    expect(receipts[0]?.transactionHash).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(receipts[0]?.receiptMs).toBeGreaterThanOrEqual(0);
+    // The reverted stage is a cost too, the first: every transaction the ledger sent is one, kept as it was handed over.
+    expect(costsOf(ledger)).toEqual([["stage", "reverted"]]);
+    expect(ledger.entryPointCosts()[0]?.receipt.transactionHash).toBe(
+      receipts[0]?.transactionHash,
+    );
+    expect(Number(ledger.entryPointCosts()[0]?.receipt.gasUsed)).toBe(
+      receipts[0]?.gasUsed,
+    );
+
+    // What goes through is handed over as its receipt is read, and every
+    // transaction is what the ledger counts as the cost of the run, in the
+    // order of the sends.
+    await prepareByQuorum(ledger, plan);
+    for (const entry of plan.transactions) {
+      await ledger.stage(
+        plan.cStar,
+        plan.dStar,
+        entry as StagedPlanTransaction,
+      );
+    }
+    for (const member of quorum) {
+      await ledger.approve(member, plan.cStar, plan.dStar);
+    }
+    await ledger.commit();
+    expect(
+      receipts.map((receipt) => [receipt.entryPoint, receipt.status]),
+    ).toEqual([
+      ["stage", "reverted"],
+      ...Array(quorum.length).fill(["prepare", "mined"]),
+      ...Array(plan.leafCount).fill(["stage", "mined"]),
+      ...Array(quorum.length).fill(["approve", "mined"]),
+      ["commit", "mined"],
+    ]);
+    expect(
+      receipts.map((receipt) => [
+        receipt.entryPoint,
+        receipt.transactionHash,
+        receipt.gasUsed,
+      ]),
+    ).toEqual(
+      ledger
+        .entryPointCosts()
+        .map((cost) => [
+          cost.entryPoint,
+          cost.receipt.transactionHash,
+          Number(cost.receipt.gasUsed),
+        ]),
+    );
+    expectTheGasSpent(ledger);
+    // A second listener heard the same receipts, in the same order.
+    expect(heard).toEqual(receipts);
+  }, 60_000);
+
+  test("stages sent one after another with no receipt awaited, one refused among them: every receipt is a cost and reaches the listeners, in the order of the sends, and the call fails with the refusal", async () => {
+    // Five transactions, and the third stages a value outside the plan.
+    const plan = fixture.cases[3] as Plan;
+    const entries = plan.transactions.slice(0, 5);
+    expect(entries).toHaveLength(5);
+    const ledger = await deployEscrow();
+    const receipts: EscrowReceipt[] = [];
+    ledger.onReceipt((receipt) => {
+      receipts.push(receipt);
+    });
+    await prepareByQuorum(ledger, plan);
+    for (const [index, entry] of entries.entries()) {
+      await ledger.stage(
+        plan.cStar,
+        plan.dStar,
+        index === 2
+          ? { ...(entry as StagedPlanTransaction), value: "outside-the-plan" }
+          : (entry as StagedPlanTransaction),
+      );
+    }
+    // The two prepares were awaited, receipt by receipt; the five stages followed one another with none awaited.
+    expect(
+      receipts.map((receipt) => [receipt.entryPoint, receipt.status]),
+    ).toEqual([
+      ["prepare", "mined"],
+      ["prepare", "mined"],
+    ]);
+
+    // The read that follows fails with the refusal of the third stage, once every receipt has been dealt with: the two sent after it cost their gas all the same.
+    await expectRefusal(ledger.stagedCount(), "proof-invalid");
+    expect(
+      receipts.map((receipt) => [receipt.entryPoint, receipt.status]),
+    ).toEqual([
+      ...many(["prepare", "mined"], quorum.length),
+      ["stage", "mined"],
+      ["stage", "mined"],
+      ["stage", "reverted"],
+      ["stage", "mined"],
+      ["stage", "mined"],
+    ]);
+    expect(costsOf(ledger)).toEqual([
+      ...many(["prepare", "success"], quorum.length),
+      ["stage", "success"],
+      ["stage", "success"],
+      ["stage", "reverted"],
+      ["stage", "success"],
+      ["stage", "success"],
+    ]);
+    expect(
+      receipts.map((receipt) => [receipt.transactionHash, receipt.gasUsed]),
+    ).toEqual(
+      ledger
+        .entryPointCosts()
+        .map((cost) => [
+          cost.receipt.transactionHash,
+          Number(cost.receipt.gasUsed),
+        ]),
+    );
+    expectTheGasSpent(ledger);
+    // The escrow holds the four transactions of the plan, and the failure was that of one call.
+    expect(await ledger.stagedCount()).toBe(4);
+  }, 60_000);
+
   test("the port refuses what the contract refuses, with the name of the violation", async () => {
     const plan = fixture.cases[1];
     if (plan === undefined) {
@@ -319,9 +516,9 @@ describeWithNode("Target ledger on a local EVM node", () => {
     // A stage is sent and not awaited; its refusal surfaces at the next
     // awaited operation, here the commit.
     await ledger.stage(plan.cStar, plan.dStar, tx);
-    await expectRefusal(ledger.commit(), "staging-before-armed");
-    await expectRefusal(ledger.commit(), "commit-before-armed");
-    await armByQuorum(ledger, plan);
+    await expectRefusal(ledger.commit(), "staging-before-prepared");
+    await expectRefusal(ledger.commit(), "commit-before-prepared");
+    await prepareByQuorum(ledger, plan);
 
     const offPlan: StagedPlanTransaction = { ...tx, value: "off-plan" };
     await ledger.stage(plan.cStar, plan.dStar, offPlan);
@@ -351,16 +548,30 @@ describeWithNode("Target ledger on a local EVM node", () => {
     await ledger.stage(plan.cStar, plan.dStar, tx);
     await expectRefusal(ledger.stagedCount(), "staging-after-commit");
     await expectRefusal(ledger.commit(), "already-committed");
-    // Only the transactions that succeeded left a cost: two arms, one stage
-    // per leaf, two approvals, one commit; none of the refused calls.
-    expect(ledger.entryPointCosts().map((cost) => cost.entryPoint)).toEqual([
-      "arm",
-      "arm",
-      ...Array(plan.leafCount).fill("stage"),
-      "approve",
-      "approve",
-      "commit",
+    // Every transaction left a cost, in the order of the sends, the refused
+    // ones too: their gas is spent. A call the port refuses before it sends
+    // anything, as the approval of a member outside the committee, is none.
+    expect(costsOf(ledger)).toEqual([
+      // The stage before preparing, read back at the first commit: that commit was not sent.
+      ["stage", "reverted"],
+      ["commit", "reverted"],
+      ...many(["prepare", "success"], quorum.length),
+      // A value outside the plan, then a stage under other labels.
+      ["stage", "reverted"],
+      ["stage", "reverted"],
+      ...many(["stage", "success"], plan.leafCount),
+      ["commit", "reverted"],
+      ["approve", "success"],
+      // The approval of a member that approved already.
+      ["approve", "reverted"],
+      ["commit", "reverted"],
+      ["approve", "success"],
+      ["commit", "success"],
+      // A stage after the commit, and a second commit.
+      ["stage", "reverted"],
+      ["commit", "reverted"],
     ]);
+    expectTheGasSpent(ledger);
   }, 60_000);
 
   test("a quorum of approvals does not commit a plan that is not fully staged", async () => {
@@ -369,7 +580,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
       throw new Error("fixture case missing");
     }
     const ledger = await deployEscrow();
-    await armByQuorum(ledger, plan);
+    await prepareByQuorum(ledger, plan);
     for (const entry of plan.transactions.slice(1)) {
       await ledger.stage(
         plan.cStar,
@@ -457,19 +668,25 @@ describeWithNode("Target ledger on a local EVM node", () => {
       k2: "value-2",
     });
     expect(await deployed.activationCount()).toBe(1);
-    expect(await deployed.approvals()).toEqual([...fixture.members]);
-    // Every step of the migration is a transaction with a receipt: each
-    // member arms, the writer stages each transaction, each member approves,
-    // the writer commits.
+    // Changed on 2026-12-05: before, every member prepared and approved,
+    // after the quorum was in, and the escrow held the three approvals; now
+    // a round of the escrow ends once its quorum is in, and it holds the
+    // approvals of the quorum alone, the first members of the committee in
+    // its order.
+    const approvers = fixture.members.slice(0, fixture.quorum);
+    expect(await deployed.approvals()).toEqual(approvers);
+    // Every step of the migration is a transaction with a receipt: the
+    // quorum prepares, the writer stages each transaction, the quorum
+    // approves, the writer commits.
     const entryPoints = deployed
       .entryPointCosts()
       .map((cost) => cost.entryPoint);
-    expect(entryPoints.filter((name) => name === "arm")).toHaveLength(
-      fixture.members.length,
+    expect(entryPoints.filter((name) => name === "prepare")).toHaveLength(
+      fixture.quorum,
     );
     expect(entryPoints.filter((name) => name === "stage")).toHaveLength(2);
     expect(entryPoints.filter((name) => name === "approve")).toHaveLength(
-      fixture.members.length,
+      fixture.quorum,
     );
     expect(entryPoints.filter((name) => name === "commit")).toHaveLength(1);
     expect(entryPoints.indexOf("commit")).toBe(entryPoints.length - 1);
@@ -485,11 +702,432 @@ describeWithNode("Target ledger on a local EVM node", () => {
       isCommitted: true,
       activationCount: 1,
       commitRecord: {
-        approvers: [...fixture.members],
+        approvers,
         transactionCount: 2,
       },
     });
   }, 120_000);
+
+  /** The block of a plan as the writer carries it at a granularity: the body of each entry at digest, its root and proof only at packed digest. */
+  function batchOf(
+    plan: Plan,
+    batch: Plan["batches"][number],
+    granularity: "digest" | "packed-digest",
+  ): StagedPlanBatch {
+    const entries = plan.transactions.filter(
+      (tx) =>
+        tx.index >= batch.firstIndex &&
+        tx.index < batch.firstIndex + batch.blockSize,
+    );
+    return {
+      firstIndex: batch.firstIndex,
+      blockSize: batch.blockSize,
+      blockRoot: batch.blockRoot,
+      entries:
+        granularity === "digest" ? entries.map((tx) => planBodyHex(tx)) : [],
+      proof: batch.proof,
+    };
+  }
+
+  test("at digest, the port stages the plan in blocks, and the final state holds the digest that commits to each value", async () => {
+    // Five transactions: one block of four and one of one.
+    const plan = fixture.cases[3] as Plan;
+    const ledger = await deployEscrow("digest");
+    await prepareByQuorum(ledger, plan);
+    expect(await ledger.migrationGranularity()).toBe("digest");
+    // A single entry is not the form at this level: the refusal of the
+    // transaction surfaces at the next awaited operation.
+    await ledger.stage(
+      plan.cStar,
+      plan.dStar,
+      plan.transactions[0] as StagedPlanTransaction,
+    );
+    await expectRefusal(ledger.stagedCount(), "stage-form-not-allowed");
+    for (const batch of plan.batches) {
+      await ledger.stageBatch(
+        plan.cStar,
+        plan.dStar,
+        batchOf(plan, batch, "digest"),
+      );
+    }
+    const staged = await readEscrowSnapshot(ledger);
+    expect(staged.migrationGranularity).toBe("digest");
+    expect(staged.stagedCount).toBe(plan.leafCount);
+    expect(staged.fullyStaged).toBe(true);
+    // The layer is bound by the proof and is not recorded at digest: an
+    // entry holds zero.
+    expect(staged.stagedEntries).toEqual(
+      plan.transactions.map((tx) => ({
+        layer: 0,
+        key: tx.key,
+        value: tx.leaf,
+      })),
+    );
+    for (const member of quorum) {
+      await ledger.approve(member as string, plan.cStar, plan.dStar);
+    }
+    await ledger.commit();
+    // The escrow could verify the digests only: the values are the users' to read.
+    const committed = await readEscrowSnapshot(ledger);
+    expect(committed.isCommitted).toBe(true);
+    expect(committed.finalState).toEqual(
+      new Map(plan.transactions.map((tx) => [tx.key, tx.leaf])),
+    );
+    expect(await ledger.claimedCount()).toBe(0);
+    // Every transaction left a cost, in the order of the sends: two prepares,
+    // the single entry the escrow refused at this level, two blocks, two
+    // approvals and the commit. The refused stage cost its gas all the same.
+    expect(costsOf(ledger)).toEqual([
+      ...many(["prepare", "success"], quorum.length),
+      ["stage", "reverted"],
+      ...many(["stageBatch", "success"], plan.batches.length),
+      ...many(["approve", "success"], quorum.length),
+      ["commit", "success"],
+    ]);
+    expectTheGasSpent(ledger);
+  }, 60_000);
+
+  test("at packed digest, the port stages the plan as bits, and the final state is what the users claim", async () => {
+    const plan = fixture.cases[3] as Plan;
+    const ledger = await deployEscrow("packed-digest");
+    expect(await ledger.migrationGranularity()).toBe("packed-digest");
+    await prepareByQuorum(ledger, plan);
+    const first = plan.transactions[0] as StagedPlanTransaction;
+    for (const batch of plan.batches) {
+      await ledger.stageBatch(
+        plan.cStar,
+        plan.dStar,
+        batchOf(plan, batch, "packed-digest"),
+      );
+    }
+    const staged = await readEscrowSnapshot(ledger);
+    expect(staged.migrationGranularity).toBe("packed-digest");
+    // The plan is staged, as bits: the escrow holds no entry yet.
+    expect(staged.stagedCount).toBe(plan.leafCount);
+    expect(staged.fullyStaged).toBe(true);
+    expect(staged.stagedEntries).toEqual([]);
+    expect(await ledger.claimedCount()).toBe(0);
+    await expectRefusal(
+      ledger.claim(plan.cStar, plan.dStar, first),
+      "claim-before-commit",
+    );
+    for (const member of quorum) {
+      await ledger.approve(member as string, plan.cStar, plan.dStar);
+    }
+    await ledger.commit();
+    // The commit delivers nothing by itself at this level.
+    expect((await readEscrowSnapshot(ledger)).finalState).toEqual(new Map());
+    // A claim of a value that is not in the tree is refused, as a stage would be.
+    await expectRefusal(
+      ledger.claim(plan.cStar, plan.dStar, { ...first, value: "off-plan" }),
+      "proof-invalid",
+    );
+    // The users claim their entries after the commit, in any order.
+    for (const entry of [...plan.transactions].reverse()) {
+      await ledger.claim(
+        plan.cStar,
+        plan.dStar,
+        entry as StagedPlanTransaction,
+      );
+    }
+    expect(await ledger.claimedCount()).toBe(plan.leafCount);
+    expect(await ledger.isClaimed(first.index)).toBe(true);
+    const delivered = await readEscrowSnapshot(ledger);
+    expect(delivered.finalState).toEqual(
+      new Map(plan.transactions.map((tx) => [tx.key, tx.value])),
+    );
+    // What the escrow holds is enumerated by leaf, whatever the order of the claims.
+    expect(delivered.stagedEntries).toEqual(
+      plan.transactions.map((tx) => ({
+        layer: tx.layer,
+        key: tx.key,
+        value: tx.value,
+      })),
+    );
+    // Every transaction left a cost, in the order of the sends: two prepares,
+    // two blocks, a claim before the commit, two approvals, the commit, a
+    // claim outside the plan, and the claims of the users. The refused claims
+    // cost their gas all the same.
+    expect(costsOf(ledger)).toEqual([
+      ...many(["prepare", "success"], quorum.length),
+      ...many(["stageBatch", "success"], plan.batches.length),
+      ["claim", "reverted"],
+      ...many(["approve", "success"], quorum.length),
+      ["commit", "success"],
+      ["claim", "reverted"],
+      ...many(["claim", "success"], plan.leafCount),
+    ]);
+    expectTheGasSpent(ledger);
+  }, 60_000);
+
+  test.each(["packed", "digest", "packed-digest"] as const)(
+    "a whole run of the protocol over the port at %s: the escrow on the node is committed and the verifier's verdict is clean",
+    async (migrationGranularity) => {
+      const protocol = protocolOver(signers);
+      const deployed = await deployEscrow(migrationGranularity);
+      const outcome = await new AresMigrationRun({
+        config: makeConfig({
+          memberIds: [...fixture.members],
+          quorumSize: fixture.quorum,
+          adversaryModel: "crash",
+          maxFaults: 1,
+          migrationGranularity,
+        }),
+        members: protocol.members,
+        pubKeyring: protocol.pubKeyring,
+        sourceAnchor: protocol.ledger,
+        targetLedger: deployed,
+        invariantObserver: (state) => checkInvariants(state),
+      }).execute();
+      if (outcome.status !== "committed") {
+        throw new Error(`expected a committed run, got ${outcome.reason}`);
+      }
+      expect(await deployed.migrationGranularity()).toBe(migrationGranularity);
+      expect(await deployed.activationCount()).toBe(1);
+      expect(await readEscrowSnapshot(deployed)).toMatchObject({
+        isCommitted: true,
+        commitRecord: { transactionCount: 2 },
+      });
+      // The verifier's verdict over the evidence of the run is clean at each level.
+      expect(judgeVerifies(outcome.evidence, protocol.pubKeyring)).toBe(true);
+      // At packed each transaction is its own staging unit; at the other
+      // levels the two transactions of the plan form one block.
+      const entryPoints = deployed
+        .entryPointCosts()
+        .map((cost) => cost.entryPoint);
+      const blocks = migrationGranularity === "packed" ? 0 : 1;
+      expect(entryPoints.filter((name) => name === "stage")).toHaveLength(
+        migrationGranularity === "packed" ? 2 : 0,
+      );
+      expect(entryPoints.filter((name) => name === "stageBatch")).toHaveLength(
+        blocks,
+      );
+      expect(entryPoints.filter((name) => name === "claim")).toHaveLength(0);
+      for (const cost of deployed.entryPointCosts()) {
+        expect(cost.receipt.status).toBe("success");
+      }
+      // What the escrow delivered is the plan, as the level delivers it.
+      const delivered = Object.fromEntries(
+        (await deployed.finalState())?.entries() ?? [],
+      );
+      if (migrationGranularity === "packed-digest") {
+        // The claims lie outside the run: nothing is delivered until the users claim.
+        expect(delivered).toEqual({});
+      } else {
+        // At digest the escrow holds the leaf of the body of each entry of
+        // the plan, which carries the digest of the value in its place.
+        // The plan has one layer per key, in the order of the keys.
+        expect(delivered).toEqual(
+          Object.fromEntries(
+            [
+              ["k1", "value-1"],
+              ["k2", "value-2"],
+            ].map(([key, value], layer) => [
+              key,
+              deliveredValueOf({ layer, key, value }, migrationGranularity),
+            ]),
+          ),
+        );
+      }
+    },
+    120_000,
+  );
+
+  /** How many JSON-RPC requests each body the node took carried. */
+  const carriedOf = (bodies: readonly string[]): number[] =>
+    bodies.map((body) => {
+      const parsed = JSON.parse(body) as unknown;
+      return Array.isArray(parsed) ? parsed.length : 1;
+    });
+
+  /**
+   * A fresh escrow at a granularity, told `how`, whose every request is
+   * kept: the bodies it sent over the global fetch, and those it sent over
+   * the connections the http module keeps when it was told to keep them.
+   */
+  async function deployEscrowKeepingItsRequests(
+    migrationGranularity: MigrationGranularity,
+    how: Pick<JsonRpcTargetLedgerOptions, "readBatchSize" | "transport"> = {},
+  ): Promise<{
+    readonly ledger: JsonRpcTargetLedger;
+    readonly bodies: string[];
+  }> {
+    const bodies: string[] = [];
+    const globalFetch = globalThis.fetch;
+    jest
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(
+        async (url: RequestInfo | URL, init?: RequestInit) => {
+          bodies.push(init?.body as string);
+          return globalFetch(url, init);
+        },
+      );
+    const carried = httpTransport.httpTransportOf;
+    jest.spyOn(httpTransport, "httpTransportOf").mockImplementation((url) => {
+      const transport = carried(url);
+      return transport === null
+        ? null
+        : async (request) => {
+            bodies.push(request.body);
+            return transport(request);
+          };
+    });
+    const deployed = await JsonRpcTargetLedger.deploy(
+      {
+        ledgerId: "evm-local",
+        url: node.url,
+        chainId: LOCAL_CHAIN_ID,
+        committee: fixture.members,
+        quorum: fixture.quorum,
+        signers,
+        writer,
+        migrationGranularity,
+        ...how,
+      },
+      escrowCreationCode(),
+    );
+    expect(deployed.receipt.status).toBe("success");
+    return { ledger: deployed.ledger, bodies };
+  }
+
+  /** Brings an escrow to hold its plan staged: prepared by the quorum, and staged as its level asks. */
+  async function stageThePlan(
+    ledger: JsonRpcTargetLedger,
+    plan: Plan,
+    level: MigrationGranularity,
+  ): Promise<void> {
+    await prepareByQuorum(ledger, plan);
+    for (const tx of level === "packed" ? plan.transactions : []) {
+      await ledger.stage(plan.cStar, plan.dStar, tx as StagedPlanTransaction);
+    }
+    for (const batch of level === "packed" ? [] : plan.batches) {
+      await ledger.stageBatch(
+        plan.cStar,
+        plan.dStar,
+        // The level is one of the two that stage in blocks here: "packed" was staged entry by entry.
+        batchOf(plan, batch, level === "digest" ? "digest" : "packed-digest"),
+      );
+    }
+  }
+
+  /** Brings a staged escrow to hold its plan delivered: approved by the quorum, committed, and claimed by the users at packed digest. */
+  async function deliverThePlan(
+    ledger: JsonRpcTargetLedger,
+    plan: Plan,
+    level: MigrationGranularity,
+  ): Promise<void> {
+    for (const member of quorum) {
+      await ledger.approve(member as string, plan.cStar, plan.dStar);
+    }
+    await ledger.commit();
+    if (level === "packed-digest") {
+      for (const tx of [...plan.transactions].reverse()) {
+        await ledger.claim(plan.cStar, plan.dStar, tx as StagedPlanTransaction);
+      }
+    }
+  }
+
+  test.each(LEVELS_ON_NODE)(
+    "at %s, the final state read by a reader outside a run is the state the run reads, in a fraction of the requests, and so are the entries it holds",
+    async (level) => {
+      // Five transactions: one block of four and one of one.
+      const plan = fixture.cases[3] as Plan;
+      const expected =
+        level === "digest"
+          ? new Map(plan.transactions.map((tx) => [tx.key, tx.leaf]))
+          : new Map(plan.transactions.map((tx) => [tx.key, tx.value]));
+      const { ledger, bodies } = await deployEscrowKeepingItsRequests(level);
+      const batched = new JsonRpcTargetLedger({
+        ledgerId: "evm-local",
+        url: node.url,
+        chainId: LOCAL_CHAIN_ID,
+        escrowAddress: ledger.escrowAddress(),
+        committee: fixture.members,
+        quorum: fixture.quorum,
+        signers,
+        writer,
+        migrationGranularity: level,
+        readBatchSize: 100,
+      });
+      try {
+        await stageThePlan(ledger, plan, level);
+        // Nothing is final before the commit, for either reading.
+        expect(await ledger.finalState()).toBeNull();
+        expect(await ledger.settledFinalState()).toBeNull();
+        // The entries the escrow holds: a view a request for the run, the
+        // tuple and the granularity, then whether each leaf is held and an
+        // entry for each one that is; several to a request for a ledger told
+        // to batch them; and the same entries.
+        bodies.length = 0;
+        const entriesOfTheRun = await ledger.stagedEntries();
+        expect(carriedOf(bodies)).toEqual(
+          Array(2 + plan.leafCount + entriesOfTheRun.length).fill(1),
+        );
+        bodies.length = 0;
+        expect(await batched.stagedEntries()).toEqual(entriesOfTheRun);
+        // No entry held, as at packed digest before the claims: no third request.
+        expect(carriedOf(bodies)).toEqual([
+          2,
+          plan.leafCount,
+          ...(entriesOfTheRun.length === 0 ? [] : [entriesOfTheRun.length]),
+        ]);
+
+        await deliverThePlan(ledger, plan, level);
+        // The reading of the run: the committed flag, the granularity and the
+        // count, then a key and a value an entry, a request a view.
+        bodies.length = 0;
+        const ofTheRun = await ledger.finalState();
+        expect(ofTheRun).toEqual(expected);
+        expect(carriedOf(bodies)).toEqual(
+          Array(3 + 2 * plan.leafCount).fill(1),
+        );
+        // The reading of a reader outside a run: the committed flag, the
+        // granularity with the count, the keys, the values.
+        bodies.length = 0;
+        expect(await ledger.settledFinalState()).toEqual(ofTheRun);
+        expect(carriedOf(bodies)).toEqual([
+          1,
+          2,
+          plan.leafCount,
+          plan.leafCount,
+        ]);
+        // The views of one request read one block.
+        const tags = new Set(
+          (JSON.parse(bodies[2] ?? "[]") as { params: unknown[] }[]).map(
+            (request) => request.params[1],
+          ),
+        );
+        expect(tags.size).toBe(1);
+        // A ledger told to batch its reads reads the same final state in its turn.
+        expect(await batched.finalState()).toEqual(ofTheRun);
+        expect(await batched.settledFinalState()).toEqual(ofTheRun);
+      } finally {
+        jest.restoreAllMocks();
+      }
+    },
+    60_000,
+  );
+
+  test("over the connections the http module keeps, the escrow is driven and read as it is over the global fetch", async () => {
+    const plan = fixture.cases[3] as Plan;
+    const { ledger, bodies } = await deployEscrowKeepingItsRequests("packed", {
+      transport: "http",
+    });
+    try {
+      await stageThePlan(ledger, plan, "packed");
+      await deliverThePlan(ledger, plan, "packed");
+      const expected = new Map(
+        plan.transactions.map((tx) => [tx.key, tx.value]),
+      );
+      bodies.length = 0;
+      expect(await ledger.finalState()).toEqual(expected);
+      expect(await ledger.settledFinalState()).toEqual(expected);
+      // Every request the ledger made went over the kept connections.
+      expect(bodies.length).toBe(3 + 2 * plan.leafCount + 4);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  }, 60_000);
 
   test("the single-operator baseline on the node: one transaction per key, no escrow", async () => {
     const protocol = protocolOver(signers);

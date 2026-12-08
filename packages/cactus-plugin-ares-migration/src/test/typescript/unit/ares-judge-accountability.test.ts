@@ -12,11 +12,15 @@
  *    it is the member's (approval-without-endorsement);
  *  - a decision record resolves a conflict only with a quorum that
  *    re-verifies over its own digest;
- *  - a checkpoint is one per layer index: a duplicate is its signer's, and
- *    a gap fails integrity;
+ *  - a checkpoint is one per layer index, each the digest of the one before
+ *    it and of its batch: a duplicate is its signer's, one on another link
+ *    is its signer's too, and a gap fails integrity and is named against
+ *    nobody;
  *  - an unreproducible c* is the endorsers' doing only when a conflict
  *    stayed unresolved; truncated evidence binds nobody;
  *  - missing evidence (no delivered state, no escrow record) is not sound;
+ *  - at digest the delivered state is read under the names the plan gives:
+ *    digests exchanged between two keys are not sound and blame nobody;
  *  - the self-check of a committed run reads the delivered state against
  *    the consolidated view under the identity map, and needs a clean verdict.
  */
@@ -24,10 +28,13 @@
 import {
   AresInvariantViolationError,
   AresMigrationRun,
+  CheckpointRecord,
   Endorsement,
   EscrowSnapshot,
   EvidenceBundle,
   MemberStateMachine,
+  MigrationGranularity,
+  agreementRecordDigest,
   approvalDigest,
   buildPlanWithDigest,
   checkpointRecordDigest,
@@ -36,6 +43,7 @@ import {
   endorsementDigest,
   judgeReport,
   judgeVerifies,
+  keccak256Hex,
   readEscrowSnapshot,
   signDigestHex,
   targetKeyOf,
@@ -75,9 +83,15 @@ function configOf(overrides: Partial<ReturnType<typeof makeConfig>> = {}) {
   };
 }
 
-/** A 3-member committee over a source of two public keys. */
-function publicFixture(): CommitteeFixture {
-  const fixture = makeCommittee({ memberIds: MEMBER_IDS, quorumSize: 2 });
+/** A 3-member committee over a source of two public keys, its escrow deployed for the level given. */
+function publicFixture(
+  migrationGranularity?: MigrationGranularity,
+): CommitteeFixture {
+  const fixture = makeCommittee({
+    memberIds: MEMBER_IDS,
+    quorumSize: 2,
+    ...(migrationGranularity === undefined ? {} : { migrationGranularity }),
+  });
   seedPublicState(fixture.ledger, { k1: "value-1", k2: "value-2" });
   return fixture;
 }
@@ -132,9 +146,72 @@ function committedState(): Promise<CommittedState> {
   return committedStateOver(publicFixture());
 }
 
+/** The state of a committed run over the public source, at digest: the target holds the digest of each entry. */
+function committedDigestState(): Promise<CommittedState> {
+  return committedStateOver(
+    publicFixture("digest"),
+    configOf({ migrationGranularity: "digest" }),
+  );
+}
+
 /** The state of a committed run over the conflicted source. */
 function conflictedState(): Promise<CommittedState> {
   return committedStateOver(conflictedFixture());
+}
+
+/** The state of a committed run over a source of `count` public keys: at packed, one batch a key. */
+async function committedStateOfKeys(count: number): Promise<CommittedState> {
+  const keys = Array.from(
+    { length: count },
+    (_, index) => `k${String(index).padStart(2, "0")}`,
+  );
+  const fixture = makeCommittee({ memberIds: MEMBER_IDS, quorumSize: 2 });
+  seedPublicState(
+    fixture.ledger,
+    Object.fromEntries(keys.map((key, index) => [key, `value-${index}`])),
+  );
+  return committedStateOver(fixture, configOf({ scope: keys }));
+}
+
+/** A committed run over four keys, and its checkpoints in the order of their batches. */
+async function committedOfFour(): Promise<{
+  readonly state: CommittedState;
+  readonly chain: readonly [
+    CheckpointRecord,
+    CheckpointRecord,
+    CheckpointRecord,
+    CheckpointRecord,
+  ];
+}> {
+  const state = await committedStateOfKeys(4);
+  const [first, second, third, fourth] = state.evidence.checkpoints;
+  if (
+    first === undefined ||
+    second === undefined ||
+    third === undefined ||
+    fourth === undefined
+  ) {
+    throw new Error("fixture error: four checkpoints expected");
+  }
+  return { state, chain: [first, second, third, fourth] };
+}
+
+/**
+ * The evidence with the checkpoints of the batches the records name
+ * replaced by them.
+ */
+function replacing(
+  evidence: EvidenceBundle,
+  ...records: readonly CheckpointRecord[]
+): EvidenceBundle {
+  const replaced = new Set(records.map((record) => record.index));
+  return {
+    ...evidence,
+    checkpoints: [
+      ...evidence.checkpoints.filter((record) => !replaced.has(record.index)),
+      ...records,
+    ],
+  };
 }
 
 /** The endorsement of `digest` that the key of `memberId` signs, in the run of the state. */
@@ -193,10 +270,37 @@ function findingsOf(
   state: CommittedState,
   evidence: EvidenceBundle,
 ): readonly string[] {
-  return judgeReport(
-    evidence,
-    state.fixture.pubKeyring,
-  ).unattributedFindings.map((finding) => finding.violation);
+  // Changed on 2026-12-05: the verifier reports the members still pending
+  // when a round ended as findings against nobody too. On three members with
+  // a quorum of two the third is pending in both rounds of the escrow, so
+  // every evidence of the suite carries two such findings; they are the
+  // attendance, read by a test of their own, and left out here.
+  return judgeReport(evidence, state.fixture.pubKeyring)
+    .unattributedFindings.map((finding) => finding.violation)
+    .filter(
+      (violation) =>
+        violation !== "member-pending" && violation !== "member-absent",
+    );
+}
+
+/**
+ * The evidence with M3 recorded among the approvers of the escrow's commit.
+ *
+ * Changed on 2026-12-05. The approval round ends at its quorum now, and on
+ * three members with a quorum of two the third member is never called: it
+ * approves nothing, and the escrow's record holds two approvers. The tests
+ * of the judge over an approval of the third member put its name on the
+ * record themselves, as a tampering with the record would.
+ */
+function withM3AnApprover(evidence: EvidenceBundle): EvidenceBundle {
+  const held = evidence.escrowCommitRecord;
+  if (held === null) {
+    throw new Error("fixture error: the evidence holds no escrow record");
+  }
+  return {
+    ...evidence,
+    escrowCommitRecord: { ...held, approvers: [...held.approvers, "M3"] },
+  };
 }
 
 /** The violations a failing invariant check reports (typed, in order). */
@@ -225,6 +329,36 @@ function check(
     stateMachines: state.stateMachines,
   });
 }
+
+describe("The attendance of the rounds is reported against nobody", () => {
+  test("the third member of a committee whose quorum is two is pending in both rounds of the escrow: a finding against nobody each time, and no blame", async () => {
+    const state = await committedState();
+    const report = judgeReport(state.evidence, state.fixture.pubKeyring);
+    // Changed on 2026-12-05: an honest run reported no finding against
+    // nobody before. The rounds of the escrow end at their quorum now, and
+    // the members they do not reach are on the record of the run; the
+    // verifier reports them, without blame, and the verdict stays clean.
+    expect(report.unattributedFindings).toEqual([
+      {
+        violation: "member-pending",
+        detail:
+          "M3 was still pending when the prepare round ended at its quorum: it was not called",
+      },
+      {
+        violation: "member-pending",
+        detail:
+          "M3 was still pending when the approval round ended at its quorum: it was not called",
+      },
+    ]);
+    expect(report.attendance).toEqual([
+      { round: "extraction", ended: "members", absent: [], pending: [] },
+      { round: "prepare", ended: "quorum", absent: [], pending: ["M3"] },
+      { round: "approval", ended: "quorum", absent: [], pending: ["M3"] },
+    ]);
+    expect(blamedOf(state, state.evidence)).toEqual([]);
+    expect(judgeVerifies(state.evidence, state.fixture.pubKeyring)).toBe(true);
+  });
+});
 
 describe("V1: a double endorsement is the intersection of the signers", () => {
   test("only the members whose signatures verify over every distinct record are blamed, exactly them", async () => {
@@ -369,10 +503,11 @@ describe("V2: an approval is attributed by its signature", () => {
   test("every approval of the honest run verifies over the approval digest of its run, and over nothing else", async () => {
     const state = await committedState();
     const { evidence } = state;
+    // Changed on 2026-12-05: M3 approved before. The approval round ends at
+    // its quorum now, two of three, and the third member is not called.
     expect(evidence.approvals.map((approval) => approval.memberId)).toEqual([
       "M1",
       "M2",
-      "M3",
     ]);
     const { cfgDigest, cStarDigest, dStarDigest } = evidence;
     if (cStarDigest === null || dStarDigest === null) {
@@ -408,10 +543,11 @@ describe("V2: an approval is attributed by its signature", () => {
 
   test("a name in the approver list without an approval signature is a finding against nobody", async () => {
     const state = await committedState();
-    const tampered = withApprovals(
-      state,
-      state.evidence.approvals.filter((approval) => approval.memberId !== "M3"),
-    );
+    // Changed on 2026-12-05: M3 approved before, and its signature was
+    // dropped here. The round ends at its quorum now, and M3 is never
+    // called: it holds no approval to drop. Its name is put on the record
+    // of the escrow instead, where no signature of it stands for it.
+    const tampered = withM3AnApprover(state.evidence);
     expect(findingsOf(state, tampered)).toEqual(["approval-unattributed"]);
     expect(
       judgeReport(tampered, state.fixture.pubKeyring).unattributedFindings[0]
@@ -428,8 +564,8 @@ describe("V2: an approval is attributed by its signature", () => {
   test("without any approval signature the quorum is not proven: the commit is a finding against the escrow", async () => {
     const state = await committedState();
     const tampered = withApprovals(state, []);
+    // Changed on 2026-12-05: three approvers before; the two the quorum needs now.
     expect(findingsOf(state, tampered)).toEqual([
-      "approval-unattributed",
       "approval-unattributed",
       "approval-unattributed",
     ]);
@@ -450,11 +586,10 @@ describe("V2: an approval is attributed by its signature", () => {
         (offer) => offer.memberId !== "M3",
       ),
     };
-    // M3's approval signature is gone too: nothing attributes anything to M3.
-    const tampered = withApprovals(
-      state,
-      state.evidence.approvals.filter((approval) => approval.memberId !== "M3"),
-    );
+    // M3's approval signature is gone too: nothing attributes anything to
+    // M3. Changed on 2026-12-05: M3 holds no approval now, the round ending
+    // at its quorum before it; its name is on the record of the escrow.
+    const tampered = withM3AnApprover(state.evidence);
     const report = judgeReport(
       {
         ...tampered,
@@ -475,12 +610,15 @@ describe("V2: an approval is attributed by its signature", () => {
 
   test("with the signature and without the endorsement, the approver and only it is blamed", async () => {
     const state = await committedState();
-    const tampered: EvidenceBundle = {
+    // Changed on 2026-12-05: M3's approval is signed here and its name put
+    // on the record of the escrow, since the round no longer calls it.
+    const tampered: EvidenceBundle = withM3AnApprover({
       ...state.evidence,
+      approvals: [...state.evidence.approvals, approvalOf(state, "M3")],
       cStarEndorsements: state.evidence.cStarEndorsements.filter(
         (offer) => offer.memberId !== "M3",
       ),
-    };
+    });
     expect(blameOf(state, tampered)).toEqual([
       "M3: approval-without-endorsement",
     ]);
@@ -493,12 +631,15 @@ describe("V2: an approval is attributed by its signature", () => {
 
   test("an approval signed for another run, or over the bare digests, attributes nothing", async () => {
     const state = await committedState();
-    const otherRun = withApprovals(state, [
-      ...state.evidence.approvals.filter(
-        (approval) => approval.memberId !== "M3",
-      ),
-      approvalOf(state, "M3", "99".repeat(32)),
-    ]);
+    // Changed on 2026-12-05: M3's name is on the record of the escrow in both, the round no longer calling it.
+    const otherRun = withM3AnApprover(
+      withApprovals(state, [
+        ...state.evidence.approvals.filter(
+          (approval) => approval.memberId !== "M3",
+        ),
+        approvalOf(state, "M3", "99".repeat(32)),
+      ]),
+    );
     expect(findingsOf(state, otherRun)).toEqual(["approval-unattributed"]);
     expect(blamedOf(state, otherRun)).toEqual([]);
     const { cStarDigest, dStarDigest } = state.evidence;
@@ -506,15 +647,17 @@ describe("V2: an approval is attributed by its signature", () => {
     if (cStarDigest === null || dStarDigest === null || keyPair === undefined) {
       throw new Error("fixture error");
     }
-    const bare = withApprovals(state, [
-      ...state.evidence.approvals.filter(
-        (approval) => approval.memberId !== "M3",
-      ),
-      {
-        memberId: "M3",
-        signature: signDigestHex(dStarDigest, keyPair.privateKey),
-      },
-    ]);
+    const bare = withM3AnApprover(
+      withApprovals(state, [
+        ...state.evidence.approvals.filter(
+          (approval) => approval.memberId !== "M3",
+        ),
+        {
+          memberId: "M3",
+          signature: signDigestHex(dStarDigest, keyPair.privateKey),
+        },
+      ]),
+    );
     expect(findingsOf(state, bare)).toEqual(["approval-unattributed"]);
   });
 });
@@ -650,6 +793,7 @@ function signedCheckpoint(
     readonly index: number;
     readonly layerDigest: string;
     readonly processedPrefixDigest: string;
+    readonly dStar: string;
   },
   memberId: string,
 ) {
@@ -691,6 +835,7 @@ describe("V5: one checkpoint per layer index, contiguous from the first layer", 
         index: second.index,
         layerDigest: second.layerDigest,
         processedPrefixDigest: "cd".repeat(32),
+        dStar: second.dStar,
       },
       "M2",
     );
@@ -700,14 +845,18 @@ describe("V5: one checkpoint per layer index, contiguous from the first layer", 
     };
     const report = judgeReport(tampered, state.fixture.pubKeyring);
     expect(report.predicates.checkpointIntegrity).toBe(false);
-    expect(blameOf(state, tampered)).toEqual(["M2: duplicate-checkpoint"]);
+    // The second checkpoint for the index is M2's; and a checkpoint is the
+    // leader's, so that one fails under its name a second time.
+    expect(blameOf(state, tampered)).toEqual([
+      "M2: duplicate-checkpoint, checkpoint-not-signed-by-leader",
+    ]);
     expect(judgeVerifies(tampered, state.fixture.pubKeyring)).toBe(false);
     expect(violationsOf(() => check(state, { evidence: tampered }))).toContain(
       "JUDGE: the verdict over the committed run is not clean (checkpointIntegrity failed)",
     );
   });
 
-  test("a gap fails integrity: with the checkpoint of the first layer missing", async () => {
+  test("a gap fails integrity and is named against nobody: with the checkpoint of the first layer missing", async () => {
     const state = await committedState();
     const tampered: EvidenceBundle = {
       ...state.evidence,
@@ -715,8 +864,173 @@ describe("V5: one checkpoint per layer index, contiguous from the first layer", 
     };
     const report = judgeReport(tampered, state.fixture.pubKeyring);
     expect(report.predicates.checkpointIntegrity).toBe(false);
-    // A missing checkpoint is nobody's: nothing signed is false.
+    // A missing checkpoint is nobody's: nothing signed is false. The chain
+    // cannot be followed from the first batch, and the verifier names that.
     expect(blamedOf(state, tampered)).toEqual([]);
+    expect(report.unattributedFindings).toContainEqual({
+      violation: "checkpoint-gap",
+      detail:
+        "no checkpoint closes batch 0 while one closes batch 1 after it: the chain from c* is broken at that batch and cannot be followed across the gap",
+    });
+    expect(judgeVerifies(tampered, state.fixture.pubKeyring)).toBe(false);
+  });
+
+  test("the checkpoints after a gap are held to the chain of the plan: the gap is named, and a false checkpoint after it with it", async () => {
+    const { state, chain } = await committedOfFour();
+    const [first, , third] = chain;
+    // The second is missing, and the third is replaced by one that skips a
+    // link: the digest of the first checkpoint and of the third batch.
+    const unlinked = signedCheckpoint(
+      state,
+      {
+        ...third,
+        processedPrefixDigest: keccak256Hex({
+          previous: first.processedPrefixDigest,
+          batch: third.layerDigest,
+        }),
+      },
+      "M1",
+    );
+    const withoutSecond: EvidenceBundle = {
+      ...state.evidence,
+      checkpoints: state.evidence.checkpoints.filter(
+        (record) => record.index !== 1,
+      ),
+    };
+    const tampered = replacing(withoutSecond, unlinked);
+    const report = judgeReport(tampered, state.fixture.pubKeyring);
+    expect(report.predicates.checkpointIntegrity).toBe(false);
+    expect(findingsOf(state, tampered)).toEqual(["checkpoint-gap"]);
+    expect(report.unattributedFindings).toContainEqual({
+      violation: "checkpoint-gap",
+      detail:
+        "no checkpoint closes batch 1 while one closes batch 3 after it: the chain from c* is broken at that batch and cannot be followed across the gap",
+    });
+    // The checkpoint after the gap is still checked against the chain the
+    // plan gives, and its recorder is named for it.
+    expect(blameOf(state, tampered)).toEqual(["M1: invalid-checkpoint"]);
+    expect(judgeVerifies(tampered, state.fixture.pubKeyring)).toBe(false);
+  });
+
+  test("a checkpoint chained from a link other than the checkpoint before it is invalid, under the key that signed it", async () => {
+    const { state, chain } = await committedOfFour();
+    const [first, second, third] = chain;
+    /** The evidence with the third checkpoint replaced by one chained from `previous`, that M1 signs. */
+    const chainedFrom = (previous: string): EvidenceBundle =>
+      replacing(
+        state.evidence,
+        signedCheckpoint(
+          state,
+          {
+            ...third,
+            processedPrefixDigest: keccak256Hex({
+              previous,
+              batch: third.layerDigest,
+            }),
+          },
+          "M1",
+        ),
+      );
+    // Chained from the checkpoint before it, the third is the honest one:
+    // its index and its batch are right, and so is its digest.
+    const honest = chainedFrom(second.processedPrefixDigest);
+    expect(blameOf(state, honest)).toEqual([]);
+    expect(judgeVerifies(honest, state.fixture.pubKeyring)).toBe(true);
+    // Chained from the checkpoint of another batch, a link back: its index
+    // and its batch are still right, and its digest is not the one the chain
+    // gives. The recorder signed it, and is named for it.
+    expect(blameOf(state, chainedFrom(first.processedPrefixDigest))).toEqual([
+      "M1: invalid-checkpoint",
+    ]);
+    // Chained from a link that is no checkpoint of the run.
+    const onNoLink = chainedFrom("ab".repeat(32));
+    expect(blameOf(state, onNoLink)).toEqual(["M1: invalid-checkpoint"]);
+    expect(judgeVerifies(onNoLink, state.fixture.pubKeyring)).toBe(false);
+  });
+
+  test("a checkpoint that chains the digest of another batch is named for its layer and for its digest", async () => {
+    const { state, chain } = await committedOfFour();
+    const [first, second] = chain;
+    const cStar = state.evidence.cStarDigest;
+    if (cStar === null) {
+      throw new Error("fixture error: a committed run carries its c*");
+    }
+    /** The evidence with the first checkpoint replaced by the digest of `batch` after c*, that M1 signs. */
+    const firstChainedFromCStar = (batch: string): EvidenceBundle =>
+      replacing(
+        state.evidence,
+        signedCheckpoint(
+          state,
+          {
+            ...first,
+            processedPrefixDigest: keccak256Hex({ previous: cStar, batch }),
+          },
+          "M1",
+        ),
+      );
+    // Chained from c* and from the digest of its own batch, the first is the
+    // honest one: the verifier names nothing.
+    const honest = firstChainedFromCStar(first.layerDigest);
+    expect(blameOf(state, honest)).toEqual([]);
+    expect(judgeVerifies(honest, state.fixture.pubKeyring)).toBe(true);
+    // The record of the first batch carries the digest of the second batch
+    // as the first link of the chain: the layer it names is not the batch it
+    // closes, and its digest is not the first link.
+    const swapped = signedCheckpoint(
+      state,
+      {
+        ...first,
+        layerDigest: second.layerDigest,
+        processedPrefixDigest: keccak256Hex({
+          previous: cStar,
+          batch: second.layerDigest,
+        }),
+      },
+      "M1",
+    );
+    const tampered = replacing(state.evidence, swapped);
+    const report = judgeReport(tampered, state.fixture.pubKeyring);
+    expect(report.predicates.checkpointIntegrity).toBe(false);
+    expect(blameOf(state, tampered)).toEqual([
+      "M1: checkpoint-layer-mismatch, invalid-checkpoint",
+    ]);
+    expect(judgeVerifies(tampered, state.fixture.pubKeyring)).toBe(false);
+  });
+
+  test("a checkpoint computed as the digest of every batch confirmed so far, the rule before the chain, is invalid: evidence recorded under that rule does not verify", async () => {
+    const state = await committedStateOfKeys(4);
+    const cStar = state.evidence.cStarDigest;
+    if (cStar === null) {
+      throw new Error("fixture error: a committed run carries its c*");
+    }
+    // Changed on 2026-12-06: before, a checkpoint was the digest of c* and
+    // of the digests of all the batches confirmed so far. The same records,
+    // signed by the leader as the run signed them, under that rule.
+    const confirmed: string[] = [];
+    const before: CheckpointRecord[] = state.evidence.checkpoints.map(
+      (checkpoint) => {
+        confirmed.push(checkpoint.layerDigest);
+        return signedCheckpoint(
+          state,
+          {
+            ...checkpoint,
+            processedPrefixDigest: keccak256Hex({
+              processedPrefix: [...confirmed],
+              cStar,
+            }),
+          },
+          "M1",
+        );
+      },
+    );
+    const tampered: EvidenceBundle = {
+      ...state.evidence,
+      checkpoints: before,
+    };
+    const report = judgeReport(tampered, state.fixture.pubKeyring);
+    expect(report.predicates.checkpointIntegrity).toBe(false);
+    expect(blameOf(state, tampered)).toEqual(["M1: invalid-checkpoint"]);
+    expect(judgeVerifies(tampered, state.fixture.pubKeyring)).toBe(false);
   });
 
   test("an index that does not start at the first layer fails integrity, even where no plan can be recomputed", async () => {
@@ -856,6 +1170,64 @@ describe("The identity map: the plan writes each value under the key the map nam
   });
 });
 
+describe("At digest the delivered state is read under the names the plan gives", () => {
+  test("a committed run delivers the digest of each entry under its key, and verifies", async () => {
+    const state = await committedDigestState();
+    const delivered = state.evidence.finalTargetState;
+    if (delivered === null) {
+      throw new Error("fixture error: a committed run delivers its state");
+    }
+    expect(Object.keys(delivered).sort()).toEqual(["k1", "k2"]);
+    for (const value of Object.values(delivered)) {
+      expect(value).toMatch(/^0x[0-9a-f]{64}$/);
+    }
+    expect(judgeVerifies(state.evidence, state.fixture.pubKeyring)).toBe(true);
+    expect(() => check(state)).not.toThrow();
+  });
+
+  test("the digests of two keys exchanged are not sound and blame nobody: the evidence says what each key holds, not who wrote a name", async () => {
+    const state = await committedDigestState();
+    const delivered = state.evidence.finalTargetState;
+    const { k1, k2 } = delivered ?? {};
+    if (k1 === undefined || k2 === undefined) {
+      throw new Error("fixture error: the delivered state holds k1 and k2");
+    }
+    const exchanged: EvidenceBundle = {
+      ...state.evidence,
+      finalTargetState: { k1: k2, k2: k1 },
+    };
+    expect(
+      judgeReport(exchanged, state.fixture.pubKeyring).predicates,
+    ).toMatchObject({ soundness: false });
+    expect(judgeVerifies(exchanged, state.fixture.pubKeyring)).toBe(false);
+    expect(blamedOf(state, exchanged)).toEqual([]);
+    // The self-check names each key that holds the digest of another.
+    expect(violationsOf(() => check(state, { evidence: exchanged }))).toEqual([
+      "STATE: the delivered state the evidence carries holds another value than the consolidated view for k1",
+      "STATE: the delivered state the evidence carries holds another value than the consolidated view for k2",
+      "JUDGE: the verdict over the committed run is not clean (soundness failed)",
+    ]);
+  });
+
+  test("a digest under a name the plan does not hold is not sound nor fair", async () => {
+    const state = await committedDigestState();
+    const delivered = state.evidence.finalTargetState;
+    if (delivered === null) {
+      throw new Error("fixture error: a committed run delivers its state");
+    }
+    // The digest of k1 under another name, and nothing under k1.
+    const { k1: moved, ...rest } = delivered;
+    const stray: EvidenceBundle = {
+      ...state.evidence,
+      finalTargetState: { ...rest, stray: moved },
+    };
+    expect(
+      judgeReport(stray, state.fixture.pubKeyring).predicates,
+    ).toMatchObject({ soundness: false, fairness: false });
+    expect(judgeVerifies(stray, state.fixture.pubKeyring)).toBe(false);
+  });
+});
+
 describe("V7: the self-check reads the delivered state against the consolidated view", () => {
   test("a tampered value, a dropped key and an extra key are each named, from the evidence and from the escrow", async () => {
     const state = await committedState();
@@ -913,17 +1285,160 @@ describe("V7: the self-check reads the delivered state against the consolidated 
 
   test("the verdict over a committed run must be clean", async () => {
     const state = await committedState();
-    // M3's endorsement of c* is gone from the evidence while its approval stays.
-    const tampered: EvidenceBundle = {
+    // M3's endorsement of c* is gone from the evidence while its prepare and
+    // its approval stay. Changed on 2026-12-05: the rounds of the escrow
+    // called every member before, so M3 had prepared and approved; they end
+    // at the quorum now, two of three, and M3 is not called. Its prepare and
+    // its approval are put on the record of the escrow here: a tampering
+    // with the evidence has its counterpart on the escrow.
+    const tampered: EvidenceBundle = withM3AnApprover({
       ...state.evidence,
       cStarEndorsements: state.evidence.cStarEndorsements.filter(
         (offer) => offer.memberId !== "M3",
       ),
+    });
+    const withM3 = [...state.escrow.approvals, "M3"];
+    const escrow = {
+      ...state.escrow,
+      preparers: [...state.escrow.preparers, "M3"],
+      approvals: withM3,
+      commitRecord:
+        state.escrow.commitRecord === null
+          ? null
+          : { ...state.escrow.commitRecord, approvers: withM3 },
     };
-    expect(violationsOf(() => check(state, { evidence: tampered }))).toEqual([
-      "INV4: M3 armed the escrow with (c*, d*) without a valid endorsement of both digests",
+    expect(
+      violationsOf(() => check(state, { evidence: tampered, escrow })),
+    ).toEqual([
+      "INV4: M3 prepared the escrow with (c*, d*) without a valid endorsement of both digests",
       "INV4: M3 approved (c*, d*) on the escrow without a valid endorsement of both digests",
       "JUDGE: the verdict over the committed run is not clean (agreement, endorsementDiscipline failed)",
     ]);
+  });
+});
+
+describe("The leader's signature: on the agreement record, and on every checkpoint", () => {
+  const NOBODY = "<unattributable>";
+
+  test("the honest run carries the leader's signature on its agreement record, over digest(cfg) and the endorsements P", async () => {
+    const state = await committedState();
+    const agreement = state.evidence.agreement;
+    const leaderKey = state.fixture.pubKeyring.M1;
+    if (
+      agreement === undefined ||
+      agreement === null ||
+      leaderKey === undefined
+    ) {
+      throw new Error("fixture error: no agreement record, or no key for M1");
+    }
+    expect(agreement.leaderId).toBe("M1");
+    expect(
+      verifyDigestHex(
+        agreementRecordDigest(
+          state.evidence.cfgDigest,
+          state.evidence.configEndorsements,
+        ),
+        agreement.signature,
+        leaderKey,
+      ),
+    ).toBe(true);
+    expect(judgeVerifies(state.evidence, state.fixture.pubKeyring)).toBe(true);
+  });
+
+  test("without the signature on the agreement record, a committed run does not verify; nobody is blamed for a signature that is not there", async () => {
+    const state = await committedState();
+    const unsigned: EvidenceBundle = { ...state.evidence, agreement: null };
+    const report = judgeReport(unsigned, state.fixture.pubKeyring);
+    expect(report.predicates.agreement).toBe(false);
+    expect(blameOf(state, unsigned)).toEqual([
+      `${NOBODY}: agreement-record-not-signed`,
+    ]);
+    expect(judgeVerifies(unsigned, state.fixture.pubKeyring)).toBe(false);
+  });
+
+  test("an agreement record that another member signs is that member's doing; a signature no key verifies is nobody's", async () => {
+    const state = await committedState();
+    const digest = agreementRecordDigest(
+      state.evidence.cfgDigest,
+      state.evidence.configEndorsements,
+    );
+    const m2 = state.fixture.keyPairs.M2;
+    if (m2 === undefined) {
+      throw new Error("fixture error: no key for M2");
+    }
+    const byAnother: EvidenceBundle = {
+      ...state.evidence,
+      agreement: {
+        leaderId: "M2",
+        signature: signDigestHex(digest, m2.privateKey),
+      },
+    };
+    expect(
+      judgeReport(byAnother, state.fixture.pubKeyring).predicates.agreement,
+    ).toBe(false);
+    expect(blameOf(state, byAnother)).toEqual([
+      "M2: agreement-record-not-signed-by-leader",
+    ]);
+    // The leader named, and a signature that is not its key's.
+    const forged: EvidenceBundle = {
+      ...state.evidence,
+      agreement: { leaderId: "M1", signature: new Uint8Array(64) },
+    };
+    expect(blameOf(state, forged)).toEqual([
+      `${NOBODY}: agreement-record-signature-invalid`,
+    ]);
+  });
+
+  test("the signature binds the endorsements: the leader's signature over another list of them verifies nothing", async () => {
+    const state = await committedState();
+    const withoutOne: EvidenceBundle = {
+      ...state.evidence,
+      configEndorsements: state.evidence.configEndorsements.slice(1),
+    };
+    expect(blameOf(state, withoutOne)).toContain(
+      `${NOBODY}: agreement-record-signature-invalid`,
+    );
+  });
+
+  test("a checkpoint is the leader's: one that another member signs fails under its name, its content being right", async () => {
+    const state = await committedState();
+    const first = state.evidence.checkpoints[0];
+    if (first === undefined) {
+      throw new Error("fixture error: the run recorded a checkpoint");
+    }
+    const byAnother: EvidenceBundle = {
+      ...state.evidence,
+      checkpoints: [
+        signedCheckpoint(state, first, "M2"),
+        ...state.evidence.checkpoints.slice(1),
+      ],
+    };
+    const report = judgeReport(byAnother, state.fixture.pubKeyring);
+    expect(report.predicates.checkpointIntegrity).toBe(false);
+    expect(blameOf(state, byAnother)).toEqual([
+      "M2: checkpoint-not-signed-by-leader",
+    ]);
+    expect(judgeVerifies(byAnother, state.fixture.pubKeyring)).toBe(false);
+  });
+
+  test("a checkpoint counts the plan the run endorsed: one of another plan fails under the leader's name", async () => {
+    const state = await committedState();
+    const first = state.evidence.checkpoints[0];
+    if (first === undefined) {
+      throw new Error("fixture error: the run recorded a checkpoint");
+    }
+    const ofAnotherPlan: EvidenceBundle = {
+      ...state.evidence,
+      checkpoints: [
+        signedCheckpoint(state, { ...first, dStar: "ab".repeat(32) }, "M1"),
+        ...state.evidence.checkpoints.slice(1),
+      ],
+    };
+    const report = judgeReport(ofAnotherPlan, state.fixture.pubKeyring);
+    expect(report.predicates.checkpointIntegrity).toBe(false);
+    expect(blameOf(state, ofAnotherPlan)).toEqual([
+      "M1: checkpoint-plan-mismatch",
+    ]);
+    expect(judgeVerifies(ofAnotherPlan, state.fixture.pubKeyring)).toBe(false);
   });
 });

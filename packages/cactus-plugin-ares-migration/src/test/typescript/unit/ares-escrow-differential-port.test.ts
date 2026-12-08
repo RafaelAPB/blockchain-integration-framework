@@ -49,10 +49,10 @@ function asStaged(transaction: FixtureTransaction): StagedPlanTransaction {
 }
 
 /**
- * An escrow deployed as the fixture's, armed for one of the fixture's plans
+ * An escrow deployed as the fixture's, prepared for one of the fixture's plans
  * by the quorum of its members.
  */
-async function armedEscrowFor(
+async function preparedEscrowFor(
   plan: FixtureCase,
 ): Promise<InMemoryTargetLedger> {
   const target = new InMemoryTargetLedger({
@@ -60,18 +60,18 @@ async function armedEscrowFor(
     committee: FIXTURE_MEMBERS,
     quorum: FIXTURE_QUORUM,
   });
-  await armUpTo(target, plan, FIXTURE_QUORUM);
+  await prepareUpTo(target, plan, FIXTURE_QUORUM);
   return target;
 }
 
-/** The first `count` members of the fixture arm the escrow with the plan's tuple. */
-async function armUpTo(
+/** The first `count` members of the fixture prepare the escrow with the plan's tuple. */
+async function prepareUpTo(
   target: InMemoryTargetLedger,
   plan: FixtureCase,
   count: number,
 ): Promise<void> {
   for (const memberId of FIXTURE_MEMBERS.slice(0, count)) {
-    await target.arm(
+    await target.prepare(
       memberId,
       plan.cStar,
       plan.dStar,
@@ -110,7 +110,7 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
   "The core's escrow over the fixture plan %s",
   (_name, plan) => {
     test("takes every transaction of the plan in any order, and delivers the committed state on the quorum", async () => {
-      const target = await armedEscrowFor(plan);
+      const target = await preparedEscrowFor(plan);
       const staged = plan.transactions.map(asStaged).reverse();
       expect(staged.length).toBe(plan.leafCount);
       for (const transaction of staged) {
@@ -128,7 +128,7 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
       for (const transaction of staged) {
         expect(await target.isStaged(transaction.index)).toBe(true);
       }
-      expect(await target.isArmed()).toBe(true);
+      expect(await target.isPrepared()).toBe(true);
       expect(await target.finalState()).toBeNull();
 
       // Below the quorum the commit is refused, and the refusal is inert.
@@ -163,11 +163,11 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
         transactionCount: plan.leafCount,
       });
       expect(await target.activationCount()).toBe(1);
-      expect(await target.isArmed()).toBe(false);
+      expect(await target.isPrepared()).toBe(false);
     });
 
     test("refuses the calls the rules refuse, by name, and stays as it was", async () => {
-      const target = await armedEscrowFor(plan);
+      const target = await preparedEscrowFor(plan);
       const firstFixture = plan.transactions[0];
       if (firstFixture === undefined) {
         throw new Error("fixture error: a plan with no transaction");
@@ -197,7 +197,7 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
           ? "proof-invalid"
           : "index-out-of-range",
       );
-      // Other labels than the pair the escrow is armed with.
+      // Other labels than the pair the escrow is prepared with.
       expect(
         await refusalOf(() =>
           target.stage(plan.cStar, `0x${"99".repeat(32)}`, first),
@@ -218,10 +218,10 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
           target.approve("Outsider", plan.cStar, plan.dStar),
         ),
       ).toBe("not-a-member");
-      // Nothing before arming: another arming, a commit before the quorum.
+      // Nothing before preparing: another preparing, a commit before the quorum.
       expect(
         await refusalOf(() =>
-          target.arm(
+          target.prepare(
             FIXTURE_MEMBERS[0] ?? "",
             plan.cStar,
             plan.dStar,
@@ -229,11 +229,11 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
             plan.depth,
           ),
         ),
-      ).toBe("already-armed");
-      // A member outside the committee cannot arm.
+      ).toBe("already-prepared");
+      // A member outside the committee cannot prepare.
       expect(
         await refusalOf(() =>
-          target.arm(
+          target.prepare(
             "Outsider",
             plan.cStar,
             plan.dStar,
@@ -260,7 +260,7 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
     });
 
     test("one transaction short of the plan: the commit is refused even with the quorum of approvals", async () => {
-      const target = await armedEscrowFor(plan);
+      const target = await preparedEscrowFor(plan);
       const first = plan.transactions[0];
       if (first === undefined) {
         throw new Error("fixture error: a plan with no transaction");
@@ -296,7 +296,7 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
       expect(await target.activationCount()).toBe(1);
     });
 
-    test("arm needs the depth of a tree with that many leaves", async () => {
+    test("prepare needs the depth of a tree with that many leaves", async () => {
       const target = new InMemoryTargetLedger({
         ledgerId: `fixture:${plan.name}:depth`,
         committee: FIXTURE_MEMBERS,
@@ -304,7 +304,7 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
       });
       expect(
         await refusalOf(() =>
-          target.arm(
+          target.prepare(
             FIXTURE_MEMBERS[0] ?? "",
             plan.cStar,
             plan.dStar,
@@ -312,9 +312,9 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
             plan.depth + 1,
           ),
         ),
-      ).toBe("invalid-arm");
-      expect(await target.isArmed()).toBe(false);
-      expect(await target.armedPair()).toEqual({ cStar: "", dStar: "" });
+      ).toBe("invalid-prepare");
+      expect(await target.isPrepared()).toBe(false);
+      expect(await target.preparedPair()).toEqual({ cStar: "", dStar: "" });
     });
 
     test("the fixture is what the core computes: d*, the leaf indices and the proofs", () => {
@@ -363,7 +363,7 @@ describe("The core's escrow over the duplicate-key plan of the fixture", () => {
       committee: FIXTURE_MEMBERS,
       quorum: FIXTURE_QUORUM,
     });
-    await armUpTo(target, plan, FIXTURE_QUORUM);
+    await prepareUpTo(target, plan, FIXTURE_QUORUM);
     const [first, second] = [...plan.transactions].sort(
       (left, right) => left.index - right.index,
     );

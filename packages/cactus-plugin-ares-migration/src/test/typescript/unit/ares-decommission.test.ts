@@ -140,21 +140,25 @@ function putThroughSource(
     throw new Error(`no KV deployment for namespace ${namespace}`);
   }
   const facade = scenario.source.facade;
-  return facade.kind === "fabric"
-    ? facade.fabric.transact({
-        channelName: deployment.channelName ?? "mychannel",
-        contractName: deployment.contractId,
-        invocationType: "SEND",
-        methodName: "Put",
-        params: [key, value],
-      })
-    : facade.besu.invokeContract({
-        contractName: deployment.contractId,
-        contractAddress: deployment.address ?? "",
-        invocationType: "SEND",
-        methodName: "put",
-        params: [key, value],
-      });
+  if (facade.kind === "fabric") {
+    return facade.fabric.transact({
+      channelName: deployment.channelName ?? "mychannel",
+      contractName: deployment.contractId,
+      invocationType: "SEND",
+      methodName: "Put",
+      params: [key, value],
+    });
+  }
+  if (facade.kind !== "besu") {
+    throw new Error("expected a simulated source ledger");
+  }
+  return facade.besu.invokeContract({
+    contractName: deployment.contractId,
+    contractAddress: deployment.address ?? "",
+    invocationType: "SEND",
+    methodName: "put",
+    params: [key, value],
+  });
 }
 
 describe("Decommissioning is the last step of Migration", () => {
@@ -213,11 +217,11 @@ describe("Decommissioning is the last step of Migration", () => {
     expect(fixture.ledger.currentHeight).toBe(heightBefore + 1);
   });
 
-  test("an abort inside Migration, after the escrow was armed, still leaves the source live", async () => {
+  test("an abort inside Migration, after the escrow was prepared, still leaves the source live", async () => {
     const { config, fixture } = conflictedCommittee();
     // The writer leaves one transaction of the plan out: the staged-set
     // root the escrow exposes never equals d*, and the run aborts in
-    // Migration after the escrow was armed.
+    // Migration after the escrow was prepared.
     const aborting = new AresMigrationRun({
       config,
       members: fixture.members,
@@ -232,7 +236,7 @@ describe("Decommissioning is the last step of Migration", () => {
 
     expect(outcome.phase).toBe("migration");
     expect(outcome.reason).toBe("plan-not-fully-staged");
-    expect(await fixture.target.isArmed()).toBe(true);
+    expect(await fixture.target.isPrepared()).toBe(true);
     expect(await fixture.target.isCommitted()).toBe(false);
     expect(fixture.ledger.isFrozen).toBe(false);
   });

@@ -22,20 +22,31 @@ export interface MerkleLeaf {
   readonly value: string;
 }
 
+/**
+ * keccak-256 of the UTF-8 bytes of a text, as Node writes them. A key or a
+ * value may carry an unpaired surrogate: Node writes the replacement
+ * character for it, and the encoder of a hash library may write something
+ * else, so the bytes are made here and the library digests bytes only. The
+ * core does the same (its merkle.ts), and the two roots stay one.
+ */
+function hashText(text: string): string {
+  return keccak256(Buffer.from(text, "utf8"));
+}
+
 function hashPair(left: string, right: string): string {
-  return keccak256(`${left}|${right}`);
+  return hashText(`${left}|${right}`);
 }
 
 export function merkleValueHash(value: string): string {
-  return keccak256(`value|${value}`);
+  return hashText(`value|${value}`);
 }
 
 export function merkleLeafHash(key: string, valueHash: string): string {
-  return keccak256(`leaf|${key}|${valueHash}`);
+  return hashText(`leaf|${key}|${valueHash}`);
 }
 
 export function emptyMerkleRoot(): string {
-  return keccak256("leaf|empty");
+  return hashText("leaf|empty");
 }
 
 /**

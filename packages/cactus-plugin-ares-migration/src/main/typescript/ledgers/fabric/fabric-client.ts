@@ -16,7 +16,7 @@
  * invariant self-check) stay synchronous and work on plain values.
  */
 
-import { EscrowState } from "../../escrow-rules";
+import { ESCROW_GRANULARITIES, EscrowState } from "../../escrow-rules";
 import { parseKvGetAllOutput } from "../kv-view";
 
 /** Invocation types, mirroring FabricContractInvocationType. */
@@ -30,7 +30,7 @@ export interface FabricTransactRequest {
   readonly params: readonly string[];
   /**
    * The committee member whose identity submits a SEND transaction (the
-   * connector's signUserId). The escrow takes Arm and Approve from a member
+   * connector's signUserId). The escrow takes Prepare and Approve from a member
    * only.
    */
   readonly signer?: string;
@@ -80,14 +80,23 @@ export function parseFabricEscrowState(output: string): EscrowState {
     !Array.isArray((parsed as EscrowState).approvals) ||
     typeof (parsed as EscrowState).staged !== "object" ||
     (parsed as EscrowState).staged === null ||
-    typeof (parsed as EscrowState).arms !== "object" ||
-    (parsed as EscrowState).arms === null ||
+    typeof (parsed as EscrowState).preparers !== "object" ||
+    (parsed as EscrowState).preparers === null ||
     typeof (parsed as EscrowState).keyLeaf !== "object" ||
-    (parsed as EscrowState).keyLeaf === null
+    (parsed as EscrowState).keyLeaf === null ||
+    !(ESCROW_GRANULARITIES as readonly string[]).includes(
+      (parsed as EscrowState).migrationGranularity,
+    )
   ) {
     throw new Error(
       `parseFabricEscrowState: malformed escrow state: ${output.slice(0, 120)}`,
     );
   }
-  return parsed as EscrowState;
+  // A state that holds no bit per leaf and no claim yet carries neither map.
+  const state = parsed as EscrowState;
+  return {
+    ...state,
+    stagedLeaves: state.stagedLeaves ?? {},
+    claimed: state.claimed ?? {},
+  };
 }

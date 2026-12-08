@@ -5,11 +5,13 @@
  *
  * The types are the ones the escrow and the key-value store use: uintN,
  * bool, bytes32, address, bytes and string (encoded alike), and arrays of
- * the static ones (address[]). Arguments are encoded
- * as the ABI specifies: every argument has a 32-byte word in the head, the
- * static ones hold their value, the dynamic ones (bytes, arrays) hold the
- * offset of their data, and the data follows the head in the order of the
- * arguments.
+ * any of them (address[], bytes32[], bytes[]). Arguments are encoded as the
+ * ABI specifies: every argument has a 32-byte word in the head, the static
+ * ones hold their value, the dynamic ones (bytes, arrays) hold the offset
+ * of their data, and the data follows the head in the order of the
+ * arguments. An array of a dynamic type (bytes[]) holds its length, then
+ * the offset of each element from the start of its offset words, then the
+ * data of the elements.
  */
 
 import { keccak256Hashing } from "../../hashing";
@@ -36,7 +38,7 @@ export type AbiValue =
 
 const WORD = 32;
 
-/** Parses a parameter such as "uint32", "bytes32[]", "address" or "bytes". */
+/** Parses a parameter such as "uint32", "bytes32[]", "address", "bytes" or "bytes[]". */
 export function parseAbiParameter(text: string): AbiParameter {
   // A string is encoded like bytes: its UTF-8 bytes, given as a Uint8Array.
   const match = /^(uint(\d*)|bool|bytes32|address|bytes|string)(\[\])?$/.exec(
@@ -59,9 +61,6 @@ export function parseAbiParameter(text: string): AbiParameter {
     base === "uint"
       ? "uint"
       : (base as "bool" | "bytes32" | "address" | "bytes");
-  if (type === "bytes" && match[3] !== undefined) {
-    throw new Error(`abi: arrays of dynamic types are not supported (${text})`);
-  }
   return { type, bits, isArray: match[3] !== undefined };
 }
 
@@ -185,30 +184,51 @@ export function encodeArguments(
     // A dynamic argument: its word in the head holds the offset of its data.
     const offset = WORD * parameters.length + totalLength(tail);
     head.push(bigIntOf(BigInt(offset), 256, "offset"));
-    if (parameter.isArray) {
-      if (!Array.isArray(value)) {
-        throw new Error("abi: an array argument is a list");
-      }
-      const element = { ...parameter, isArray: false };
-      tail.push(
-        concatBytes([
-          bigIntOf(BigInt(value.length), 256, "length"),
-          ...value.map((item) => encodeStatic(element, item)),
-        ]),
-      );
-    } else {
-      if (!(value instanceof Uint8Array)) {
-        throw new Error("abi: a bytes argument holds bytes");
-      }
-      tail.push(
-        concatBytes([
-          bigIntOf(BigInt(value.length), 256, "length"),
-          padded(value),
-        ]),
-      );
-    }
+    tail.push(encodeDynamic(parameter, value));
   });
   return concatBytes([...head, ...tail]);
+}
+
+/**
+ * The data of a dynamic argument: bytes hold their length and their padded
+ * bytes; an array holds its length and one word per element when the
+ * elements are static; an array of bytes holds its length, the offset of
+ * each element from the start of its offset words, and the data of the
+ * elements.
+ */
+function encodeDynamic(parameter: AbiParameter, value: AbiValue): Uint8Array {
+  if (!parameter.isArray) {
+    if (!(value instanceof Uint8Array)) {
+      throw new Error("abi: a bytes argument holds bytes");
+    }
+    return concatBytes([
+      bigIntOf(BigInt(value.length), 256, "length"),
+      padded(value),
+    ]);
+  }
+  if (!Array.isArray(value)) {
+    throw new Error("abi: an array argument is a list");
+  }
+  const element: AbiParameter = { ...parameter, isArray: false };
+  const length = bigIntOf(BigInt(value.length), 256, "length");
+  if (element.type === "bytes") {
+    // The offsets are relative to the first of them: the first element
+    // follows the offset words of the array.
+    const offsets: Uint8Array[] = [];
+    const data: Uint8Array[] = [];
+    let offset = value.length * WORD;
+    for (const item of value) {
+      offsets.push(bigIntOf(BigInt(offset), 256, "offset"));
+      const encoded = encodeDynamic(element, item);
+      data.push(encoded);
+      offset += encoded.length;
+    }
+    return concatBytes([length, ...offsets, ...data]);
+  }
+  return concatBytes([
+    length,
+    ...value.map((item) => encodeStatic(element, item)),
+  ]);
 }
 
 function totalLength(parts: readonly Uint8Array[]): number {
@@ -231,6 +251,15 @@ function bigIntFromWord(bytes: Uint8Array): bigint {
     value = (value << 8n) | BigInt(byte);
   }
   return value;
+}
+
+/** The word of `data` at `at`, as an integer; an error when the word lies outside the data. */
+function wordAt(data: Uint8Array, at: number, what: string): bigint {
+  const bytes = data.subarray(at, at + WORD);
+  if (at < 0 || bytes.length !== WORD) {
+    throw new Error(`abi: ${what} outside the data`);
+  }
+  return bigIntFromWord(bytes);
 }
 
 function decodeStatic(parameter: AbiParameter, bytes: Uint8Array): AbiValue {
@@ -277,21 +306,45 @@ export function decodeOutput(outputs: string, data: Uint8Array): AbiValue[] {
     if (start > data.length - WORD) {
       throw new Error("abi: offset of a dynamic output outside the data");
     }
-    const length = Number(bigIntFromWord(data.subarray(start, start + WORD)));
-    const width = parameter.type === "bytes" ? 1 : WORD;
-    if (start + WORD + length * width > data.length) {
-      throw new Error("abi: length of a dynamic output outside the data");
-    }
-    if (parameter.isArray) {
-      const element = { ...parameter, isArray: false };
-      return Array.from({ length }, (_, i) =>
-        decodeStatic(
-          element,
-          data.subarray(start + WORD + i * WORD, start + WORD + (i + 1) * WORD),
-        ),
-      );
-    }
-    return data.slice(start + WORD, start + WORD + length);
+    return decodeDynamic(parameter, data, start);
   });
   return values;
+}
+
+/**
+ * A dynamic output, at the offset its word names: bytes, an array of
+ * static values (one word each), or an array of bytes (each at the offset
+ * it names from the first of the offset words).
+ */
+function decodeDynamic(
+  parameter: AbiParameter,
+  data: Uint8Array,
+  start: number,
+): AbiValue {
+  const length = Number(wordAt(data, start, "length of a dynamic output"));
+  // Bytes follow their length word by byte; the elements of an array, static
+  // values or offsets, take a word each.
+  const width = parameter.isArray ? WORD : 1;
+  if (start + WORD + length * width > data.length) {
+    throw new Error("abi: length of a dynamic output outside the data");
+  }
+  if (!parameter.isArray) {
+    return data.slice(start + WORD, start + WORD + length);
+  }
+  const element: AbiParameter = { ...parameter, isArray: false };
+  if (element.type === "bytes") {
+    // The offsets are relative to the first of them.
+    return Array.from({ length }, (_, i) => {
+      const offset = Number(
+        wordAt(data, start + WORD + i * WORD, "offset of an element"),
+      );
+      return decodeDynamic(element, data, start + WORD + offset);
+    });
+  }
+  return Array.from({ length }, (_, i) =>
+    decodeStatic(
+      element,
+      data.subarray(start + WORD + i * WORD, start + WORD + (i + 1) * WORD),
+    ),
+  );
 }

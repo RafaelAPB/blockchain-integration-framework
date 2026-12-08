@@ -1,25 +1,33 @@
 /*
  * FabricEscrowTarget: ITargetLedger over the ares-kv chaincode's escrow
- * role (Arm, Stage, Approve and Commit SEND transactions with the
- * chaincode's params; its views as CALLs). The discipline is the
- * chaincode's own, the same rules the protocol core applies: a rejection
- * reaches the core as an EscrowDisciplineError, so its fail-closed
- * migration path stays exact. Every method awaits the facade it fronts,
- * asynchronous like the port it implements.
+ * role (Prepare, Stage, StageBatch, Claim, Approve and Commit SEND
+ * transactions with the chaincode's params; its views as CALLs). The
+ * discipline is the chaincode's own, the same rules the protocol core
+ * applies: a rejection reaches the core as an EscrowDisciplineError, so
+ * its fail-closed migration path stays exact. Every method awaits the
+ * facade it fronts, asynchronous like the port it implements.
  *
- * Arm and Approve are submitted in the name of the member that arms or
- * approves (the request carries its id as the signer); Commit takes no
- * argument, since the chaincode verifies nothing it cannot read itself.
+ * Prepare and Approve are submitted in the name of the member that prepares
+ * or approves (the request carries its id as the signer); Commit takes no
+ * argument, since the chaincode verifies nothing it cannot read itself;
+ * Claim is the user's, after the commit.
  */
 
-import { ArmedPair, ITargetLedger } from "../../target-ledger";
+import {
+  EscrowEntryPoint,
+  EscrowReceipt,
+  ITargetLedger,
+  PreparedPair,
+  StagedCall,
+} from "../../target-ledger";
 import {
   EscrowCommitRecord,
   EscrowEntry,
+  EscrowGranularity,
   EscrowState,
+  StagedPlanBatch,
   stagedInDeliveryOrder,
 } from "../../escrow-rules";
-import { StagedPlanTransaction } from "../../plan-digest";
 import { KvContractDeployment } from "../adapter-registry";
 import { IFabricLedgerFacade, parseFabricEscrowState } from "./fabric-client";
 
@@ -28,11 +36,23 @@ export interface FabricEscrowTargetOptions {
   readonly deployment: KvContractDeployment;
 }
 
+/** The entry point of the port that each function of the chaincode's escrow submits for. */
+const ENTRY_POINTS = {
+  Prepare: "prepare",
+  Stage: "stage",
+  StageBatch: "stageBatch",
+  Claim: "claim",
+  Approve: "approve",
+  Commit: "commit",
+} as const satisfies Readonly<Record<string, EscrowEntryPoint>>;
+
 export class FabricEscrowTarget implements ITargetLedger {
   public readonly ledgerId: string;
   private readonly facade: IFabricLedgerFacade;
   private readonly deployment: KvContractDeployment;
   private lastCommitTxId: string | null = null;
+  /** The listeners of the run's operation log: one report per transaction the facade answers for. */
+  private readonly receiptListeners: ((receipt: EscrowReceipt) => void)[] = [];
 
   constructor(options: FabricEscrowTargetOptions) {
     this.facade = options.facade;
@@ -40,8 +60,8 @@ export class FabricEscrowTarget implements ITargetLedger {
     this.ledgerId = options.facade.ledgerId;
   }
 
-  /** Arm(c*, d*, leafCount, depth), in the name of the member that arms. */
-  public async arm(
+  /** Prepare(c*, d*, leafCount, depth), in the name of the member that prepares. */
+  public async prepare(
     memberId: string,
     cStar: string,
     dStar: string,
@@ -49,7 +69,7 @@ export class FabricEscrowTarget implements ITargetLedger {
     depth: number,
   ): Promise<void> {
     await this.send(
-      "Arm",
+      "Prepare",
       [cStar, dStar, String(leafCount), String(depth)],
       memberId,
     );
@@ -59,9 +79,43 @@ export class FabricEscrowTarget implements ITargetLedger {
   public async stage(
     cStar: string,
     dStar: string,
-    transaction: StagedPlanTransaction,
+    transaction: StagedCall,
   ): Promise<void> {
     await this.send("Stage", [
+      cStar,
+      dStar,
+      String(transaction.index),
+      String(transaction.layer),
+      transaction.key,
+      transaction.value,
+      JSON.stringify(transaction.proof),
+    ]);
+  }
+
+  /** StageBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof), by anyone: one block of entries with one proof. */
+  public async stageBatch(
+    cStar: string,
+    dStar: string,
+    batch: StagedPlanBatch,
+  ): Promise<void> {
+    await this.send("StageBatch", [
+      cStar,
+      dStar,
+      String(batch.firstIndex),
+      String(batch.blockSize),
+      batch.blockRoot,
+      JSON.stringify(batch.entries),
+      JSON.stringify(batch.proof),
+    ]);
+  }
+
+  /** Claim(c*, d*, leafIndex, layer, key, value, proof), by the user of the entry, after the commit. */
+  public async claim(
+    cStar: string,
+    dStar: string,
+    transaction: StagedCall,
+  ): Promise<void> {
+    await this.send("Claim", [
       cStar,
       dStar,
       String(transaction.index),
@@ -89,14 +143,22 @@ export class FabricEscrowTarget implements ITargetLedger {
     await this.send("Commit", []);
   }
 
-  /** The members that armed the tuple, in order. */
-  public async arms(
+  /**
+   * Hands over every transaction sent to the escrow as the facade answers
+   * for it, told by its transaction id.
+   */
+  public onReceipt(listener: (receipt: EscrowReceipt) => void): void {
+    this.receiptListeners.push(listener);
+  }
+
+  /** The members that prepared the tuple, in order. */
+  public async preparers(
     cStar: string,
     dStar: string,
     leafCount: number,
     depth: number,
   ): Promise<readonly string[]> {
-    const output = await this.call("Arms", [
+    const output = await this.call("Preparers", [
       cStar,
       dStar,
       String(leafCount),
@@ -105,7 +167,7 @@ export class FabricEscrowTarget implements ITargetLedger {
     return JSON.parse(output) as readonly string[];
   }
 
-  public async armedPair(): Promise<ArmedPair> {
+  public async preparedPair(): Promise<PreparedPair> {
     const state = await this.state();
     return { cStar: state.cStar, dStar: state.dStar };
   }
@@ -124,6 +186,19 @@ export class FabricEscrowTarget implements ITargetLedger {
 
   public async isStaged(leafIndex: number): Promise<boolean> {
     return (await this.call("IsStaged", [String(leafIndex)])) === "true";
+  }
+
+  /** What the escrow stores for each entry, as the chaincode holds it. */
+  public async migrationGranularity(): Promise<EscrowGranularity> {
+    return (await this.state()).migrationGranularity;
+  }
+
+  public async claimedCount(): Promise<number> {
+    return this.readCount(await this.call("ClaimedCount"), "ClaimedCount");
+  }
+
+  public async isClaimed(leafIndex: number): Promise<boolean> {
+    return (await this.call("IsClaimed", [String(leafIndex)])) === "true";
   }
 
   public async fullyStaged(): Promise<boolean> {
@@ -160,8 +235,8 @@ export class FabricEscrowTarget implements ITargetLedger {
     return stagedInDeliveryOrder(await this.state());
   }
 
-  public async isArmed(): Promise<boolean> {
-    return (await this.call("IsArmed")) === "true";
+  public async isPrepared(): Promise<boolean> {
+    return (await this.call("IsPrepared")) === "true";
   }
 
   public async isCommitted(): Promise<boolean> {
@@ -193,7 +268,7 @@ export class FabricEscrowTarget implements ITargetLedger {
    * the connector, not of the discipline: it surfaces as it is.
    */
   private async send(
-    method: string,
+    method: keyof typeof ENTRY_POINTS,
     params: readonly string[],
     signer?: string,
   ): Promise<void> {
@@ -207,6 +282,16 @@ export class FabricEscrowTarget implements ITargetLedger {
     });
     if (method === "Commit") {
       this.lastCommitTxId = response.transactionId;
+    }
+    // Fabric meters no gas: the receipt tells the transaction by its id. A
+    // transaction of a simulated ledger settles at once.
+    const receipt: EscrowReceipt = {
+      entryPoint: ENTRY_POINTS[method],
+      transactionHash: response.transactionId,
+      status: "mined",
+    };
+    for (const listener of this.receiptListeners) {
+      listener(receipt);
     }
   }
 

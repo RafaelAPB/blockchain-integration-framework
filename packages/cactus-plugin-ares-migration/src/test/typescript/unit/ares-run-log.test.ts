@@ -1,7 +1,7 @@
 /*
- * The run's log: one publication per artifact. The agreement record opens
- * it, and it then holds exactly one signed view header per member of that
- * record - the first one published. Publishing the same header again
+ * The run's log: one publication per artifact. The agreement record, signed
+ * by the leader, opens it, and it then holds exactly one signed view header
+ * per member of that record - the first one published. Publishing the same header again
  * changes nothing; a second, different header of a member is kept as
  * evidence of equivocation without replacing the first; a view the member's
  * key does not sign is no publication of that member and is refused, and so
@@ -10,8 +10,11 @@
  */
 
 import {
+  AgreementRecord,
+  Endorsement,
   RunLog,
   SignedView,
+  agreementRecordDigest,
   digestConfig,
   endorsementDigest,
   signDigestHex,
@@ -38,6 +41,32 @@ function config(): ReturnType<typeof makeConfig> {
   });
 }
 
+/** The leader of the committee: its first member. */
+const LEADER = "M1";
+
+/** The agreement record as the run publishes it: signed by the leader. */
+function signedByTheLeader(
+  fixture: CommitteeFixture,
+  record: {
+    readonly config: ReturnType<typeof config>;
+    readonly cfgDigest: string;
+    readonly endorsements: readonly Endorsement[];
+  },
+): AgreementRecord {
+  const keyPair = fixture.keyPairs[LEADER];
+  if (keyPair === undefined) {
+    throw new Error(`fixture error: no key for ${LEADER}`);
+  }
+  return {
+    ...record,
+    leaderId: LEADER,
+    signature: signDigestHex(
+      agreementRecordDigest(record.cfgDigest, record.endorsements),
+      keyPair.privateKey,
+    ),
+  };
+}
+
 /** A 3-member committee over a seeded source, with each member's view. */
 async function viewsOfCommittee(): Promise<{
   readonly fixture: CommitteeFixture;
@@ -60,30 +89,20 @@ async function viewsOfCommittee(): Promise<{
 function agreementOf(
   fixture: CommitteeFixture,
   members: readonly string[] = MEMBER_IDS,
-): {
-  readonly config: ReturnType<typeof config>;
-  readonly cfgDigest: string;
-  readonly endorsements: readonly {
-    readonly memberId: string;
-    readonly signature: Uint8Array;
-  }[];
-} {
+): AgreementRecord {
   const cfg = config();
   const cfgDigest = digestConfig(cfg);
-  return {
-    config: cfg,
-    cfgDigest,
-    endorsements: members.map((memberId) => {
-      const keyPair = fixture.keyPairs[memberId];
-      if (keyPair === undefined) {
-        throw new Error(`fixture error: no key for ${memberId}`);
-      }
-      return {
-        memberId,
-        signature: signEndorsement(cfgDigest, cfgDigest, keyPair.privateKey),
-      };
-    }),
-  };
+  const endorsements = members.map((memberId) => {
+    const keyPair = fixture.keyPairs[memberId];
+    if (keyPair === undefined) {
+      throw new Error(`fixture error: no key for ${memberId}`);
+    }
+    return {
+      memberId,
+      signature: signEndorsement(cfgDigest, cfgDigest, keyPair.privateKey),
+    };
+  });
+  return signedByTheLeader(fixture, { config: cfg, cfgDigest, endorsements });
 }
 
 /** A run's log opened by the agreement of `members` on the configuration. */
@@ -121,14 +140,49 @@ describe("The run's log", () => {
     const { fixture } = await viewsOfCommittee();
     const log = new RunLog(fixture.pubKeyring);
     expect(log.agreement).toBeNull();
-    const record = {
+    const record = signedByTheLeader(fixture, {
       config: config(),
       cfgDigest: digestConfig(config()),
       endorsements: [],
-    };
+    });
     log.publishAgreement(record);
     expect(log.agreement).toBe(record);
     expect(() => log.publishAgreement(record)).toThrow(/published once/);
+  });
+
+  test("the log refuses an agreement record that the leader did not sign, and then holds nothing", async () => {
+    const { fixture } = await viewsOfCommittee();
+    const record = agreementOf(fixture);
+    const [leader, other] = [fixture.keyPairs.M1, fixture.keyPairs.M2];
+    if (leader === undefined || other === undefined) {
+      throw new Error("fixture error: no keys for M1 and M2");
+    }
+    const log = new RunLog(fixture.pubKeyring);
+    // Signed by another member: the record is not the leader's.
+    const digest = agreementRecordDigest(record.cfgDigest, record.endorsements);
+    expect(() =>
+      log.publishAgreement({
+        ...record,
+        signature: signDigestHex(digest, other.privateKey),
+      }),
+    ).toThrow(/not signed by the leader M1/);
+    // Signed by the leader, over the endorsements of another record.
+    expect(() =>
+      log.publishAgreement({
+        ...record,
+        endorsements: record.endorsements.slice(1),
+      }),
+    ).toThrow(/not signed by the leader M1/);
+    // Naming a member that is not the first of the committee.
+    expect(() =>
+      log.publishAgreement({
+        ...record,
+        leaderId: "M2",
+        signature: signDigestHex(digest, other.privateKey),
+      }),
+    ).toThrow(/not signed by the leader M1/);
+    expect(log.agreement).toBeNull();
+    expect(log.agreedMembers()).toEqual([]);
   });
 
   test("the first view a member publishes is the one the log holds; publishing it again changes nothing", async () => {
@@ -244,38 +298,29 @@ describe("The run's log", () => {
     }
     const log = new RunLog(fixture.pubKeyring);
     expect(log.agreedMembers()).toEqual([]);
-    log.publishAgreement({
-      config: config(),
-      cfgDigest,
-      endorsements: [
-        // M1 and M2 sign the configuration of the run...
-        {
-          memberId: "M1",
-          signature: signEndorsement(
-            cfgDigest,
-            cfgDigest,
-            m1.keyPair.privateKey,
-          ),
-        },
-        {
-          memberId: "M2",
-          signature: signEndorsement(
-            cfgDigest,
-            cfgDigest,
-            m2.keyPair.privateKey,
-          ),
-        },
-        // ... M3 signs another digest, under the same key.
-        {
-          memberId: "M3",
-          signature: signEndorsement(
-            cfgDigest,
-            "cd".repeat(32),
-            m3.keyPair.privateKey,
-          ),
-        },
-      ],
-    });
+    const endorsements = [
+      // M1 and M2 sign the configuration of the run...
+      {
+        memberId: "M1",
+        signature: signEndorsement(cfgDigest, cfgDigest, m1.keyPair.privateKey),
+      },
+      {
+        memberId: "M2",
+        signature: signEndorsement(cfgDigest, cfgDigest, m2.keyPair.privateKey),
+      },
+      // ... M3 signs another digest, under the same key.
+      {
+        memberId: "M3",
+        signature: signEndorsement(
+          cfgDigest,
+          "cd".repeat(32),
+          m3.keyPair.privateKey,
+        ),
+      },
+    ];
+    log.publishAgreement(
+      signedByTheLeader(fixture, { config: config(), cfgDigest, endorsements }),
+    );
     expect(log.agreedMembers()).toEqual(["M1", "M2"]);
     // The log takes the views of M1 and M2...
     const [v1, v2, v3] = await Promise.all(

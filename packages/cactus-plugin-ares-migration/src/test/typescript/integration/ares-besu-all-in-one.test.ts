@@ -7,11 +7,11 @@
  * stopped by it. Nothing of the ledger is simulated: every transaction is
  * signed, mined by Besu into a block, and read back from its receipt.
  *
- * Three things are shown on that node. The discipline of the escrow: arm by
+ * Three things are shown on that node. The discipline of the escrow: prepare by
  * the quorum, stage every entry, approve by the quorum, commit, and what the
  * node then holds. A whole run of the protocol (AresMigrationRun) from an
  * in-memory source to the escrow, the invariants checked at every transition
- * and the verifier's verdict clean. And one refusal: a stage before arming,
+ * and the verifier's verdict clean. And one refusal: a stage before preparing,
  * with the name of the violation read back from the node.
  *
  * The suite prints what Besu measured - the gas of each entry point as its
@@ -156,7 +156,7 @@ const RECEIPT_ATTEMPTS = 1200;
 const RECEIPT_PAUSE_MS = 50;
 
 const ENTRY_POINTS: readonly EntryPointCost["entryPoint"][] = [
-  "arm",
+  "prepare",
   "stage",
   "approve",
   "commit",
@@ -315,7 +315,7 @@ describeWithNode(
     /** The committee, as the core and the escrow know its members. */
     const members: readonly string[] = fixture.members;
     const quorum: number = fixture.quorum;
-    /** The members whose arms reach the quorum, and whose approvals let a commit through. */
+    /** The members whose prepares reach the quorum, and whose approvals let a commit through. */
     const quorumMembers: readonly string[] = members.slice(0, quorum);
 
     let node: BesuAllInOneNode | undefined;
@@ -422,13 +422,13 @@ describeWithNode(
       return deployed.ledger;
     }
 
-    /** Arms the escrow with the plan, by the quorum of members, one arm each. */
-    async function armByQuorum(
+    /** Prepares the escrow with the plan, by the quorum of members, one prepare each. */
+    async function prepareByQuorum(
       ledger: ITargetLedger,
       plan: FixtureCase,
     ): Promise<void> {
       for (const member of quorumMembers) {
-        await ledger.arm(
+        await ledger.prepare(
           member as string,
           plan.cStar,
           plan.dStar,
@@ -455,7 +455,7 @@ describeWithNode(
     }
 
     test(
-      "the discipline of the escrow on Besu: arm by the quorum, stage every entry, approve by the quorum, commit",
+      "the discipline of the escrow on Besu: prepare by the quorum, stage every entry, approve by the quorum, commit",
       async () => {
         const plan = fixture.cases[2];
         if (plan === undefined) {
@@ -464,14 +464,14 @@ describeWithNode(
         const ledger = await deployEscrow("discipline");
         expect(ledger.ledgerId).toBe("besu-dev");
         expect(await readEscrowSnapshot(ledger)).toMatchObject({
-          isArmed: false,
+          isPrepared: false,
           isCommitted: false,
           cStar: "",
           dStar: "",
           leafCount: 0,
           stagedCount: 0,
           fullyStaged: false,
-          arms: [],
+          preparers: [],
           approvals: [],
           commitRecord: null,
           finalState: null,
@@ -493,8 +493,8 @@ describeWithNode(
         };
 
         for (const [index, member] of quorumMembers.entries()) {
-          await transact("arm", () =>
-            ledger.arm(
+          await transact("prepare", () =>
+            ledger.prepare(
               member as string,
               plan.cStar,
               plan.dStar,
@@ -502,13 +502,13 @@ describeWithNode(
               plan.depth,
             ),
           );
-          // One arm is one short of the quorum; the quorum arms.
-          expect(await ledger.isArmed()).toBe(
+          // One prepare is one short of the quorum; the quorum prepares.
+          expect(await ledger.isPrepared()).toBe(
             index === quorumMembers.length - 1,
           );
         }
         expect(await readEscrowSnapshot(ledger)).toMatchObject({
-          isArmed: true,
+          isPrepared: true,
           isCommitted: false,
           cStar: plan.cStar,
           dStar: plan.dStar,
@@ -552,7 +552,7 @@ describeWithNode(
 
         // What the node holds: the final state and the commit record.
         const committed = await readEscrowSnapshot(ledger);
-        expect(committed.isArmed).toBe(false);
+        expect(committed.isPrepared).toBe(false);
         expect(committed.isCommitted).toBe(true);
         expect(committed.activationCount).toBe(1);
         expect(committed.commitRecord).toEqual({
@@ -582,13 +582,13 @@ describeWithNode(
           ).toBe(tx.value);
         }
 
-        // Every call left a receipt with its cost: two arms, one stage per
+        // Every call left a receipt with its cost: two prepares, one stage per
         // entry, two approvals, one commit; each as successful as the node
         // reports it.
         const costs = ledger.entryPointCosts();
         expect(costs.map((cost) => cost.entryPoint)).toEqual([
-          "arm",
-          "arm",
+          "prepare",
+          "prepare",
           ...Array(plan.leafCount).fill("stage"),
           "approve",
           "approve",
@@ -695,30 +695,35 @@ describeWithNode(
           ).toBe(value);
         }
         expect(await deployed.activationCount()).toBe(1);
-        expect(await deployed.approvals()).toEqual([...members]);
+        // Changed on 2026-12-05: before, every member prepared and approved,
+        // after the quorum was in, and the escrow held the three approvals;
+        // now a round of the escrow ends once its quorum is in, and it holds
+        // the approvals of the quorum alone, the first members of the
+        // committee in its order.
+        expect(await deployed.approvals()).toEqual([...quorumMembers]);
         expect(await readEscrowSnapshot(deployed)).toMatchObject({
           isCommitted: true,
           activationCount: 1,
           commitRecord: {
-            approvers: [...members],
+            approvers: [...quorumMembers],
             transactionCount: Object.keys(sourceState).length,
           },
         });
 
-        // Every step of the migration is a transaction with a receipt: each
-        // member arms, the writer stages each entry, each member approves, the
-        // writer commits; the commit is the last.
+        // Every step of the migration is a transaction with a receipt: the
+        // quorum prepares, the writer stages each entry, the quorum approves,
+        // the writer commits; the commit is the last.
         const entryPoints = deployed
           .entryPointCosts()
           .map((cost) => cost.entryPoint);
         const countOf = (name: EntryPointCost["entryPoint"]): number =>
           entryPoints.filter((entryPoint) => entryPoint === name).length;
-        expect(countOf("arm")).toBe(members.length);
+        expect(countOf("prepare")).toBe(quorum);
         expect(countOf("stage")).toBe(Object.keys(sourceState).length);
-        expect(countOf("approve")).toBe(members.length);
+        expect(countOf("approve")).toBe(quorum);
         expect(countOf("commit")).toBe(1);
         expect(entryPoints).toHaveLength(
-          members.length * 2 + Object.keys(sourceState).length + 1,
+          quorum * 2 + Object.keys(sourceState).length + 1,
         );
         expect(entryPoints.indexOf("commit")).toBe(entryPoints.length - 1);
         for (const cost of deployed.entryPointCosts()) {
@@ -740,7 +745,7 @@ describeWithNode(
     );
 
     test(
-      "a stage before arming is refused on Besu, with the name of the violation read back from the node",
+      "a stage before preparing is refused on Besu, with the name of the violation read back from the node",
       async () => {
         const plan = fixture.cases[0];
         if (plan === undefined) {
@@ -753,7 +758,7 @@ describeWithNode(
         await ledger.stage(plan.cStar, plan.dStar, entry);
         const refusal = await refused(
           ledger.stagedCount(),
-          "staging-before-armed",
+          "staging-before-prepared",
         );
 
         // The refusal is the node's: the receipt of the transaction says that
@@ -780,20 +785,27 @@ describeWithNode(
         );
         expect(replay).toEqual({
           kind: "violation",
-          violation: "staging-before-armed",
-          reason: "staging-before-armed",
+          violation: "staging-before-prepared",
+          reason: "staging-before-prepared",
         });
 
-        // The refused stage staged nothing, and left no cost: only calls that
-        // succeed have a receipt kept.
+        // The refused stage staged nothing, and is a cost all the same, the
+        // only one so far: its gas is spent, and the ledger keeps the receipt
+        // of every transaction it sent, a reverted one included.
         expect(await ledger.stagedCount()).toBe(0);
-        expect(ledger.entryPointCosts()).toEqual([]);
-        // Armed by the quorum, the same entry stages.
-        await armByQuorum(ledger, plan);
+        const costs = ledger.entryPointCosts();
+        expect(costs).toHaveLength(1);
+        expect(costs[0]).toMatchObject({
+          entryPoint: "stage",
+          receipt: { status: "reverted", transactionHash: hash },
+        });
+        expect(Number(costs[0]?.receipt.gasUsed)).toBe(Number(wasted));
+        // Prepared by the quorum, the same entry stages.
+        await prepareByQuorum(ledger, plan);
         await ledger.stage(plan.cStar, plan.dStar, entry);
         expect(await ledger.stagedCount()).toBe(1);
         console.log(
-          `${PREFIX} refusal | a stage before arming | violation=${refusal.violation} | transaction=${String(hash)} status=0x0 gasUsed=${wasted} | replayed at the node with eth_call: ${replay.reason}`,
+          `${PREFIX} refusal | a stage before preparing | violation=${refusal.violation} | transaction=${String(hash)} status=0x0 gasUsed=${wasted} | replayed at the node with eth_call: ${replay.reason}`,
         );
       },
       10 * 60_000,

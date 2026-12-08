@@ -23,7 +23,7 @@
 
 import { readFileSync } from "node:fs";
 
-import { Keccak } from "sha3";
+import { keccak256 } from "js-sha3";
 
 import { keccak256Hex } from "../canonical";
 import type { BuiltEvalScenario } from "./eval-scenario";
@@ -58,11 +58,10 @@ export function oracleNamespaceNames(count: number): string[] {
  * keccak256 of the UTF-8 bytes of `data`, 0x-prefixed hex: exactly the
  * contract's `keccak256(abi.encodePacked(data))` id scheme for a string
  * (encodePacked of a string is its unpadded UTF-8 bytes). Uses the same
- * `sha3` Keccak primitive the protocol core already digests with - no new
- * dependency.
+ * `js-sha3` keccak-256 the protocol core digests with - no new dependency.
  */
 export function keccak256Utf8(data: string): string {
-  return `0x${new Keccak(256).update(data, "utf8").digest("hex")}`;
+  return `0x${keccak256(Buffer.from(data, "utf8"))}`;
 }
 
 /** Record id of an oracle observation: keccak256(abi.encodePacked(data)). */
@@ -222,7 +221,7 @@ export interface OracleLivenessOptions {
 }
 
 /** Deterministic, strictly increasing sample indices spread over `count`. */
-function sampleIndices(count: number, sampleSize: number): number[] {
+export function sampleIndicesOf(count: number, sampleSize: number): number[] {
   if (count <= sampleSize) {
     return Array.from({ length: count }, (_, i) => i);
   }
@@ -249,7 +248,10 @@ export async function checkOracleLiveness(
   const servedAt = (key: string): string | undefined =>
     finalState === null ? undefined : finalState.get(key);
 
-  const indices = sampleIndices(scenario.oracle.recordKeys.length, sampleSize);
+  const indices = sampleIndicesOf(
+    scenario.oracle.recordKeys.length,
+    sampleSize,
+  );
   const sampledRecords: OracleRecordProbe[] = indices.map((index) => {
     const key = scenario.oracle.recordKeys[index];
     const expected = scenario.expectedFinalState[key];

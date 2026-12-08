@@ -14,6 +14,7 @@ import {
   buildMerkleTree,
   emptyMerkleRoot,
   merkleLeafHash,
+  merkleRootOf,
   merkleValueHash,
   verifyMerkleInclusion,
 } from "../../../main/typescript/index";
@@ -219,6 +220,98 @@ describe("Merkle trees (hardened)", () => {
       const rebuilt = buildMerkleTree(random.shuffle(entries));
       expect(rebuilt.root).toBe(tree.root);
       expect(rebuilt.proofs).toEqual(tree.proofs);
+    }
+  });
+
+  test("the root without the proofs is the root of the tree, the empty tree included", () => {
+    const random = new SeededRandom(0x7ee5);
+    // No leaf, one, the sizes where nodes are paired with themselves, and
+    // large trees at and off a power of two.
+    for (const count of [0, 1, 2, 3, 100, 1000, 1024]) {
+      const entries = Array.from({ length: count }, (_, index) => ({
+        key: `${index}/${random.string(random.int(1, 12))}`,
+        value: random.string(random.int(0, 64)),
+      }));
+      const root = buildMerkleTree(entries).root;
+      expect(merkleRootOf(entries)).toBe(root);
+      // Whichever order the entries come in.
+      expect(merkleRootOf(random.shuffle(entries))).toBe(root);
+    }
+    expect(merkleRootOf([])).toBe(emptyMerkleRoot());
+    // Keys the tree must not read through a prototype, and one key twice.
+    const awkward = [
+      { key: "__proto__", value: "v" },
+      { key: "constructor", value: "c" },
+      { key: "k", value: "v" },
+      { key: "k", value: "v" },
+      { key: "hasOwnProperty", value: "h" },
+      { key: "z", value: "w" },
+    ];
+    expect(merkleRootOf(awkward)).toBe(buildMerkleTree(awkward).root);
+    expect(merkleRootOf(random.shuffle(awkward))).toBe(
+      buildMerkleTree(awkward).root,
+    );
+  });
+
+  test("a tree gives its keys by position and its levels, and every proof names the node beside its leaf on every level", () => {
+    // A tree of no entry has the empty leaf level alone, and one of a single
+    // leaf that level alone too: the leaf is its own root.
+    const empty = buildMerkleTree([]);
+    expect(empty.levels).toEqual([[]]);
+    expect(empty.keys).toEqual([]);
+    const single = buildMerkleTree([{ key: "k", value: "v" }]);
+    expect(single.levels).toEqual([[single.root]]);
+    expect(single.keys).toEqual(["k"]);
+    expect(single.proofs.k.path).toEqual([]);
+
+    // Keys that read as numbers are ordered as strings compare them, "10"
+    // before "9": not the order the keys of a record come in, so the tree
+    // says itself where every key stands.
+    const numbered = buildMerkleTree(
+      ["9", "10", "a", "2"].map((key) => ({ key, value: key })),
+    );
+    expect(numbered.keys).toEqual(["10", "2", "9", "a"]);
+    expect(Object.keys(numbered.proofs)).toEqual(["2", "9", "10", "a"]);
+
+    const random = new SeededRandom(0x1e9e);
+    for (const count of [2, 3, 5, 8, 9, 17, 100]) {
+      const entries = Array.from({ length: count }, (_, index) => ({
+        key: `key-${String(index).padStart(4, "0")}`,
+        value: random.string(random.int(0, 32)),
+      }));
+      const tree = buildMerkleTree(random.shuffle(entries));
+      const { levels } = tree;
+      expect(tree.keys).toEqual(entries.map((entry) => entry.key));
+      // The leaves in sorted key order, then a level for every two nodes
+      // below, up to the root alone.
+      expect(levels[0]).toEqual(
+        entries.map((entry) =>
+          merkleLeafHash(entry.key, merkleValueHash(entry.value)),
+        ),
+      );
+      expect(levels[levels.length - 1]).toEqual([tree.root]);
+      for (let depth = 0; depth + 1 < levels.length; depth++) {
+        expect(levels[depth + 1]).toHaveLength(
+          Math.ceil(levels[depth].length / 2),
+        );
+      }
+      // Each proof names, on every level, the node beside the position of
+      // its leaf, on the side that node lies on; the last node of an odd
+      // level is beside itself, on the right.
+      entries.forEach((entry, leafIndex) => {
+        const proof = tree.proofs[entry.key];
+        expect(proof.path).toHaveLength(levels.length - 1);
+        let index = leafIndex;
+        proof.path.forEach((node, depth) => {
+          const level = levels[depth];
+          const beside = index % 2 === 0 ? index + 1 : index - 1;
+          expect(node.siblingHash).toBe(
+            level[Math.min(beside, level.length - 1)],
+          );
+          expect(node.siblingOnLeft).toBe(beside < index);
+          index = Math.floor(index / 2);
+        });
+      });
     }
   });
 });

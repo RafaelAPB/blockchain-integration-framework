@@ -386,7 +386,7 @@ describe("Typed run events: the work inside the phases", () => {
     expectInsidePhase(events, endorsed[0], "plan-endorsement");
   });
 
-  test("arming, staging, checkpoint, approval and commit events mirror the plan and the escrow", async () => {
+  test("preparing, staging, checkpoint, approval and commit events mirror the plan and the escrow", async () => {
     const fixture = seededCommittee();
     const config = seededConfig();
     const { outcome, events } = await commitObserved(
@@ -408,33 +408,35 @@ describe("Typed run events: the work inside the phases", () => {
     }
     const migration = events.filter(
       (event) =>
-        event.type === "member-armed" ||
-        event.type === "escrow-armed" ||
+        event.type === "member-prepared" ||
+        event.type === "escrow-prepared" ||
         event.type === "layer-staged" ||
         event.type === "checkpoint-recorded" ||
         event.type === "member-approved" ||
         event.type === "commit-recorded",
     );
-    // Arming is an act of the quorum: one event per arm, and the arming
-    // of the escrow once the second arm (Q_e = 2) is recorded.
+    // Preparing is an act of the quorum: one event per prepare, and the preparing
+    // of the escrow once the second prepare (Q_e = 2) is recorded.
+    // Changed on 2026-12-05: before, every member of the committee was asked to
+    // prepare and to approve, after the quorum was in, so the third member had
+    // a prepare of count 3 and an approval of count 3 here; now a round of the
+    // escrow ends once its quorum is in, and the third member is not called.
     expect(migration).toEqual([
-      { type: "member-armed", memberId: "M1", armCount: 1 },
-      { type: "member-armed", memberId: "M2", armCount: 2 },
+      { type: "member-prepared", memberId: "M1", prepareCount: 1 },
+      { type: "member-prepared", memberId: "M2", prepareCount: 2 },
       {
-        type: "escrow-armed",
+        type: "escrow-prepared",
         cStarDigest: outcome.cStarDigest,
         dStarDigest: outcome.dStarDigest,
         leafCount: plan.tree.leafCount,
         depth: plan.tree.depth,
       },
-      { type: "member-armed", memberId: "M3", armCount: 3 },
       ...plan.layers.flatMap((layer, index) => [
         { type: "layer-staged", layer },
         { type: "checkpoint-recorded", checkpoint: checkpoints[index] },
       ]),
       { type: "member-approved", memberId: "M1", approvalCount: 1 },
       { type: "member-approved", memberId: "M2", approvalCount: 2 },
-      { type: "member-approved", memberId: "M3", approvalCount: 3 },
       { type: "commit-recorded", commitRecord },
     ]);
     // Every event of Migration sits inside the migration phase, the commit
@@ -446,8 +448,8 @@ describe("Typed run events: the work inside the phases", () => {
       type: "commit-recorded",
       commitRecord,
     });
-    // The approvals the events count are the ones the escrow holds.
-    expect(await fixture.target.approvals()).toEqual(["M1", "M2", "M3"]);
+    // The approvals the events count are the ones the escrow holds: the quorum.
+    expect(await fixture.target.approvals()).toEqual(["M1", "M2"]);
   });
 });
 
@@ -539,7 +541,7 @@ describe("Typed run events: aborts", () => {
     const fixture = seededCommittee();
     const collected = collector();
     const run = new AresMigrationRun({
-      config: { ...seededConfig(), fidelityLevel: "hist" },
+      config: { ...seededConfig(), migrationGranularity: "full" },
       members: fixture.members,
       pubKeyring: fixture.pubKeyring,
       sourceAnchor: fixture.ledger,
@@ -561,7 +563,7 @@ describe("Typed run events: aborts", () => {
       collected.events.some(
         (event) =>
           event.type === "plan-endorsed" ||
-          event.type === "escrow-armed" ||
+          event.type === "escrow-prepared" ||
           event.type === "layer-staged" ||
           event.type === "checkpoint-recorded" ||
           event.type === "commit-recorded",
@@ -571,15 +573,15 @@ describe("Typed run events: aborts", () => {
       type: "aborted",
       phase: "consolidation",
       reason: "plan-failed",
-      detail: expect.stringContaining("hist"),
+      detail: expect.stringContaining("full"),
       keys: [],
       members: [],
     });
     expect(outcome.evidence.dStarDigest).toBeNull();
-    expect(await fixture.target.isArmed()).toBe(false);
+    expect(await fixture.target.isPrepared()).toBe(false);
   });
 
-  test("a refused arming aborts in migration: nothing is staged and the phase never finishes", async () => {
+  test("a refused preparing aborts in migration: nothing is staged and the phase never finishes", async () => {
     const fixture = seededCommittee();
     const collected = collector();
     const run = new AresMigrationRun({
@@ -589,10 +591,10 @@ describe("Typed run events: aborts", () => {
       sourceAnchor: fixture.ledger,
       targetLedger: fixture.target,
       observer: collected.observer,
-      // M1 arms a tuple that is no plan's: no transactions, no depth. The
-      // escrow refuses the arm.
+      // M1 prepares a tuple that is no plan's: no transactions, no depth. The
+      // escrow refuses the prepare.
       rounds: {
-        armingTuples: {
+        preparingTuples: {
           M1: {
             cStar: escrowLabelOf("11".repeat(32)),
             dStar: escrowLabelOf("22".repeat(32)),
@@ -614,24 +616,24 @@ describe("Typed run events: aborts", () => {
     expect(
       collected.events.some(
         (event) =>
-          event.type === "escrow-armed" ||
+          event.type === "escrow-prepared" ||
           event.type === "layer-staged" ||
           event.type === "checkpoint-recorded" ||
           event.type === "member-approved" ||
           event.type === "commit-recorded",
       ),
     ).toBe(false);
-    // No arm was recorded: the refused one counts for nothing.
+    // No prepare was recorded: the refused one counts for nothing.
     expect(
-      collected.events.some((event) => event.type === "member-armed"),
+      collected.events.some((event) => event.type === "member-prepared"),
     ).toBe(false);
     expect(collected.events[collected.events.length - 1]).toEqual({
       type: "aborted",
       phase: "migration",
-      reason: "arm-refused:invalid-arm",
-      detail: expect.stringContaining("invalid-arm"),
+      reason: "prepare-refused:invalid-prepare",
+      detail: expect.stringContaining("invalid-prepare"),
       keys: [],
-      // The member whose arm was refused.
+      // The member whose prepare was refused.
       members: ["M1"],
     });
     expect(fixture.ledger.isFrozen).toBe(false);

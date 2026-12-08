@@ -219,11 +219,17 @@ describe("The judge recomputes d* and checks the plan's endorsement", () => {
     const report = judgeReport(tampered, state.fixture.pubKeyring);
     // d* recomputes from view* and the configuration, and is not that digest.
     expect(report.recompute.expectedDStar).toBe(state.evidence.dStarDigest);
+    // The leader's checkpoints count the batches of the plan that was
+    // staged, not the digest the records name: they say so under its name.
     expect(report.blame).toEqual([
-      { memberId: "M1", violations: ["plan-digest-mismatch"] },
+      {
+        memberId: "M1",
+        violations: ["plan-digest-mismatch", "checkpoint-plan-mismatch"],
+      },
       { memberId: "M2", violations: ["plan-digest-mismatch"] },
       { memberId: "M3", violations: ["plan-digest-mismatch"] },
     ]);
+    expect(report.predicates.checkpointIntegrity).toBe(false);
     expect(report.predicates.agreement).toBe(false);
     expect(report.predicates.endorsementDiscipline).toBe(false);
     expect(judgeVerifies(tampered, state.fixture.pubKeyring)).toBe(false);
@@ -307,22 +313,27 @@ describe("The judge checks every approval on the escrow", () => {
   test("approval-without-endorsement: an approver without a valid endorsement of both digests", async () => {
     const state = await committedState();
     const { submitted } = recordsOf(state);
-    // M3 approved the pair, but its endorsement of d* is not in the evidence.
+    // Changed on 2026-12-05: before, the third member approved too, and it was
+    // the approver whose endorsement of a digest was taken away; now the
+    // approval round ends once the quorum is in, the third member is not an
+    // approver, and the second member is the one whose endorsement is taken
+    // away: it approved the pair, but its endorsement of d* is not in the
+    // evidence.
     const withoutDStar: EvidenceBundle = {
       ...state.evidence,
       dStarEndorsements: state.evidence.dStarEndorsements.filter(
-        (offer) => offer.memberId !== "M3",
+        (offer) => offer.memberId !== "M2",
       ),
       commitRecord: {
         ...submitted,
         dStarEndorsements: submitted.dStarEndorsements.filter(
-          (offer) => offer.memberId !== "M3",
+          (offer) => offer.memberId !== "M2",
         ),
       },
     };
     const report = judgeReport(withoutDStar, state.fixture.pubKeyring);
     expect(report.blame).toEqual([
-      { memberId: "M3", violations: ["approval-without-endorsement"] },
+      { memberId: "M2", violations: ["approval-without-endorsement"] },
     ]);
     expect(report.predicates.endorsementDiscipline).toBe(false);
     expect(judgeVerifies(withoutDStar, state.fixture.pubKeyring)).toBe(false);
@@ -331,17 +342,17 @@ describe("The judge checks every approval on the escrow", () => {
     const withoutCStar: EvidenceBundle = {
       ...state.evidence,
       cStarEndorsements: state.evidence.cStarEndorsements.filter(
-        (offer) => offer.memberId !== "M3",
+        (offer) => offer.memberId !== "M2",
       ),
       commitRecord: {
         ...submitted,
         cStarEndorsements: submitted.cStarEndorsements.filter(
-          (offer) => offer.memberId !== "M3",
+          (offer) => offer.memberId !== "M2",
         ),
       },
     };
     expect(judgeReport(withoutCStar, state.fixture.pubKeyring).blame).toEqual([
-      { memberId: "M3", violations: ["approval-without-endorsement"] },
+      { memberId: "M2", violations: ["approval-without-endorsement"] },
     ]);
   });
 });
@@ -412,7 +423,10 @@ describe("A commit the escrow had to refuse is a finding against the escrow", ()
     [
       "commit-without-quorum",
       ["M1"],
-      "the escrow executed the commit on 1 approvals a member's key signed, quorum 2",
+      // Changed on 2026-12-05: before, the detail counted the approvals "a
+      // member's key signed"; now the quorum is counted over the members of
+      // the agreement record, and the detail says so.
+      "the escrow executed the commit on 1 approvals of members of the agreement record that their keys signed, quorum 2",
     ],
     [
       "not-a-member",
@@ -612,13 +626,13 @@ describe("The invariant self-check reads the escrow's own snapshot", () => {
     );
   });
 
-  test("the armed pair is the endorsed (c*, d*)", async () => {
+  test("the prepared pair is the endorsed (c*, d*)", async () => {
     const state = await committedState();
     expect(violationsUnder(state, { dStar: FOREIGN_LABEL })).toContain(
-      "ESCROW: the escrow is armed with a pair that is not the endorsed (c*, d*)",
+      "ESCROW: the escrow is prepared with a pair that is not the endorsed (c*, d*)",
     );
     expect(violationsUnder(state, { cStar: FOREIGN_LABEL })).toContain(
-      "ESCROW: the escrow is armed with a pair that is not the endorsed (c*, d*)",
+      "ESCROW: the escrow is prepared with a pair that is not the endorsed (c*, d*)",
     );
   });
 
@@ -630,7 +644,7 @@ describe("The invariant self-check reads the escrow's own snapshot", () => {
         commitRecord: { ...held, dStar: FOREIGN_LABEL },
       }),
     ).toContain(
-      "ESCROW: the commit record the escrow holds names a pair other than the one it is armed with",
+      "ESCROW: the commit record the escrow holds names a pair other than the one it is prepared with",
     );
     expect(
       violationsUnder(state, {

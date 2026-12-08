@@ -1,7 +1,7 @@
 /*
  * The decentralized escrow, end to end through the run (Protocols
  * Initialization and Migration): the plan is derived from view*, its digest
- * d* endorsed before anything reaches the escrow, the escrow armed with
+ * d* endorsed before anything reaches the escrow, the escrow prepared with
  * (c*, d*) and the size of the plan, the transactions staged layer by layer
  * with their index and proof, every correct member approving once the
  * escrow holds the whole plan, and the single commit delivering it with the
@@ -126,7 +126,7 @@ function expectNonNull<T>(value: T | null | undefined, label: string): T {
 }
 
 /**
- * The events of Migration, in order: the arms, the arming, the staging,
+ * The events of Migration, in order: the prepares, the preparing, the staging,
  * the checkpoints, the approvals, the commit.
  */
 function migrationEvents(
@@ -134,8 +134,8 @@ function migrationEvents(
 ): readonly AresRunEvent[] {
   return events.filter(
     (event) =>
-      event.type === "member-armed" ||
-      event.type === "escrow-armed" ||
+      event.type === "member-prepared" ||
+      event.type === "escrow-prepared" ||
       event.type === "layer-staged" ||
       event.type === "checkpoint-recorded" ||
       event.type === "member-approved" ||
@@ -156,12 +156,20 @@ function violationsOf(check: () => void): readonly string[] {
   throw new Error("expected the invariant check to fail");
 }
 
-/** digest of the processed plan prefix concatenated with c* (Invariant 5). */
+/**
+ * The checkpoint after the last layer of the plan: each checkpoint is the
+ * digest of the one before it and of its layer, the first of c* alone
+ * (Invariant 5).
+ */
 function finalCheckpointOf(plan: Plan, cStarDigest: string): string {
-  return checkpointDigest(
-    plan.layers.map((layer) => layer.layerDigest),
-    cStarDigest,
-  );
+  let previousCheckpoint = cStarDigest;
+  for (const layer of plan.layers) {
+    previousCheckpoint = checkpointDigest(
+      previousCheckpoint,
+      layer.layerDigest,
+    );
+  }
+  return previousCheckpoint;
 }
 
 /**
@@ -202,7 +210,7 @@ function expectNothingOnEscrow(
 }
 
 describe("The escrow commits the endorsed plan on the members' approvals", () => {
-  test("happy path: armed, staged, approved by every member that endorsed both digests, committed with the record", async () => {
+  test("happy path: prepared, staged, approved by every member that endorsed both digests, committed with the record", async () => {
     const fixture = seededCommittee();
     const { outcome, events } = await runOver(fixture);
     const run = committed(outcome);
@@ -216,22 +224,26 @@ describe("The escrow commits the endorsed plan on the members' approvals", () =>
       "M3",
     ]);
 
-    // Migration, in the order of the protocol: the escrow is armed with the
+    // Migration, in the order of the protocol: the escrow is prepared with the
     // endorsed pair and the size of the plan; every layer is staged with a
     // checkpoint; the members approve; the commit is recorded.
-    // Arming is an act of the quorum: one event per arm, and the arming of
-    // the escrow once the second arm (Q_e = 2) is recorded.
+    // Preparing is an act of the quorum: one event per prepare, and the preparing of
+    // the escrow once the second prepare (Q_e = 2) is recorded.
+    // Changed on 2026-12-05: before, every member that endorsed both digests
+    // was asked to prepare and to approve, after the quorum was in, so the
+    // third member had a prepare of count 3 and an approval of count 3 here;
+    // now a round of the escrow ends once its quorum is in, and the third
+    // member is not called.
     expect(migrationEvents(events)).toEqual([
-      { type: "member-armed", memberId: "M1", armCount: 1 },
-      { type: "member-armed", memberId: "M2", armCount: 2 },
+      { type: "member-prepared", memberId: "M1", prepareCount: 1 },
+      { type: "member-prepared", memberId: "M2", prepareCount: 2 },
       {
-        type: "escrow-armed",
+        type: "escrow-prepared",
         cStarDigest: run.cStarDigest,
         dStarDigest: run.dStarDigest,
         leafCount: plan.tree.leafCount,
         depth: plan.tree.depth,
       },
-      { type: "member-armed", memberId: "M3", armCount: 3 },
       ...plan.layers.flatMap((layer, index) => [
         { type: "layer-staged", layer },
         {
@@ -241,22 +253,21 @@ describe("The escrow commits the endorsed plan on the members' approvals", () =>
       ]),
       { type: "member-approved", memberId: "M1", approvalCount: 1 },
       { type: "member-approved", memberId: "M2", approvalCount: 2 },
-      { type: "member-approved", memberId: "M3", approvalCount: 3 },
       { type: "commit-recorded", commitRecord: evidence.commitRecord },
     ]);
 
-    // The escrow: armed for the plan, approved by the three members,
-    // committed exactly once, and no longer armed.
+    // The escrow: prepared for the plan, approved by a quorum of the members,
+    // committed exactly once, and no longer prepared.
     const { target } = fixture;
-    expect(await target.armedPair()).toEqual({
+    expect(await target.preparedPair()).toEqual({
       cStar: escrowLabelOf(run.cStarDigest),
       dStar: escrowLabelOf(run.dStarDigest),
     });
     expect(await target.leafCount()).toBe(plan.tree.leafCount);
     expect(await target.depth()).toBe(plan.tree.depth);
-    expect(await target.approvals()).toEqual(["M1", "M2", "M3"]);
+    expect(await target.approvals()).toEqual(["M1", "M2"]);
     expect(await target.isCommitted()).toBe(true);
-    expect(await target.isArmed()).toBe(false);
+    expect(await target.isPrepared()).toBe(false);
     expect(await target.activationCount()).toBe(1);
     expect(await target.fullyStaged()).toBe(false);
     expect(await target.stagedEntries()).toEqual(
@@ -293,12 +304,12 @@ describe("The escrow commits the endorsed plan on the members' approvals", () =>
     expect(held).toEqual({
       cStar: record.cStar,
       dStar: record.dStar,
-      approvers: ["M1", "M2", "M3"],
+      approvers: ["M1", "M2"],
       transactionCount: plan.tree.leafCount,
     });
 
-    // The members terminate in Committed, each after migrating; each
-    // approved in its own name.
+    // The members terminate in Committed, each after migrating; the two the
+    // approval round reached approved in their own names.
     for (const machine of outcome.stateMachines) {
       expect(machine.phase).toBe(MemberPhase.Committed);
       expect(
@@ -310,7 +321,7 @@ describe("The escrow commits the endorsed plan on the members' approvals", () =>
       ).toBe(true);
     }
     const approvals = evidence.trace.filter((event) => event.act === "approve");
-    expect(approvals.map((event) => event.proc)).toEqual(["M1", "M2", "M3"]);
+    expect(approvals.map((event) => event.proc)).toEqual(["M1", "M2"]);
 
     // The judge re-verifies the run from the evidence alone; nobody is
     // blamed; the source was decommissioned as the last step.
@@ -320,7 +331,7 @@ describe("The escrow commits the endorsed plan on the members' approvals", () =>
     expect(fixture.ledger.isFrozen).toBe(true);
   });
 
-  test("the d* the run endorses and arms the escrow with is the root buildPlanTree computes", async () => {
+  test("the d* the run endorses and prepares the escrow with is the root buildPlanTree computes", async () => {
     const fixture = seededCommittee();
     const { outcome } = await runOver(fixture);
     const run = committed(outcome);
@@ -336,7 +347,7 @@ describe("The escrow commits the endorsed plan on the members' approvals", () =>
     ).toBe(tree.root);
     expect(tree.root).toBe(escrowLabelOf(run.dStarDigest));
     expect(tree.root).toBe(escrowLabelOf(outcome.evidence.dStarDigest ?? ""));
-    // ... and so are the size and the depth the escrow was armed with.
+    // ... and so are the size and the depth the escrow was prepared with.
     expect(await fixture.target.leafCount()).toBe(tree.leafCount);
     expect(await fixture.target.depth()).toBe(tree.depth);
   });
@@ -350,9 +361,11 @@ describe("The escrow commits the endorsed plan on the members' approvals", () =>
     const endorsedAt = events.findIndex(
       (event) => event.type === "plan-endorsed",
     );
-    const armedAt = events.findIndex((event) => event.type === "escrow-armed");
+    const preparedAt = events.findIndex(
+      (event) => event.type === "escrow-prepared",
+    );
     expect(endorsedAt).toBeGreaterThan(0);
-    expect(endorsedAt).toBeLessThan(armedAt);
+    expect(endorsedAt).toBeLessThan(preparedAt);
     for (const memberId of MEMBER_IDS) {
       const machine = expectNonNull(
         outcome.stateMachines.find(
@@ -400,7 +413,7 @@ describe("A commit the escrow's rules refuse never happens", () => {
     expect(await target.stagedCount()).toBe(2);
     expect(await target.fullyStaged()).toBe(true);
     expect(await target.approvals()).toEqual(["M1"]);
-    expect(await target.isArmed()).toBe(true);
+    expect(await target.isPrepared()).toBe(true);
     expect(await target.isCommitted()).toBe(false);
     expect(await target.activationCount()).toBe(0);
     expect(await target.finalState()).toBeNull();
@@ -471,11 +484,11 @@ describe("A commit the escrow's rules refuse never happens", () => {
 
       // The off-plan transaction was the first the writer staged: nothing is
       // on the escrow, nothing approved, nothing committed. The escrow stays
-      // armed for the plan.
+      // prepared for the plan.
       const { target } = fixture;
       expect(await target.stagedEntries()).toEqual([]);
       expect(await target.stagedCount()).toBe(0);
-      expect(await target.isArmed()).toBe(true);
+      expect(await target.isPrepared()).toBe(true);
       expect(await target.approvals()).toEqual([]);
       expect(await target.isCommitted()).toBe(false);
       expect(await target.activationCount()).toBe(0);
@@ -659,7 +672,7 @@ describe("Nothing reaches the escrow before the plan is endorsed", () => {
       run.evidence.dStarEndorsements.map((offer) => offer.memberId),
     ).toEqual(["M1"]);
     // ... but it is not endorsed: nothing reached the escrow.
-    expect(await fixture.target.isArmed()).toBe(false);
+    expect(await fixture.target.isPrepared()).toBe(false);
     expect(await fixture.target.leafCount()).toBe(0);
     expect(await fixture.target.stagedCount()).toBe(0);
     expect(await fixture.target.approvals()).toEqual([]);
@@ -724,24 +737,28 @@ describe("Deviations the escrow cannot see are named by the judge", () => {
 
   test("an approval without the endorsement is blamed on the approver, and breaks Invariant 4", async () => {
     const fixture = seededCommittee();
-    // M3 withholds its endorsement of c* and approves anyway. The escrow
+    // M2 withholds its endorsement of c* and approves anyway. The escrow
     // cannot tell, so the commit executes - no invariant guardrail here.
+    // Changed on 2026-12-05: before, the member was the third, which the
+    // approval round asked after the quorum was in; now the round ends once
+    // the quorum is in, so the member is the second, which the round reaches
+    // before its quorum.
     const outcome = await new AresMigrationRun({
       config: config(),
       members: fixture.members,
       pubKeyring: fixture.pubKeyring,
       sourceAnchor: fixture.ledger,
       targetLedger: fixture.target,
-      rounds: { cStarEndorsers: ["M1", "M2"], approvers: ["M1", "M2", "M3"] },
+      rounds: { cStarEndorsers: ["M1", "M3"], approvers: ["M1", "M2", "M3"] },
     }).execute();
     const run = committed(outcome);
-    expect(await fixture.target.approvals()).toEqual(["M1", "M2", "M3"]);
+    expect(await fixture.target.approvals()).toEqual(["M1", "M2"]);
 
-    // The judge reads it off the evidence: M3 approved (c*, d*) without a
+    // The judge reads it off the evidence: M2 approved (c*, d*) without a
     // valid endorsement of c*.
     const report = judgeReport(run.evidence, fixture.pubKeyring);
     expect(report.blame).toEqual([
-      { memberId: "M3", violations: ["approval-without-endorsement"] },
+      { memberId: "M2", violations: ["approval-without-endorsement"] },
     ]);
     expect(report.predicates.endorsementDiscipline).toBe(false);
     expect(judgeVerifies(run.evidence, fixture.pubKeyring)).toBe(false);
@@ -759,7 +776,7 @@ describe("Deviations the escrow cannot see are named by the judge", () => {
         }),
       ),
     ).toEqual([
-      "INV4: M3 approved (c*, d*) on the escrow without a valid endorsement of both digests",
+      "INV4: M2 approved (c*, d*) on the escrow without a valid endorsement of both digests",
       "JUDGE: the verdict over the committed run is not clean (endorsementDiscipline failed)",
     ]);
   });
@@ -822,8 +839,8 @@ describe("Deviations the escrow cannot see are named by the judge", () => {
   });
 });
 
-describe("Arming is an act of the quorum", () => {
-  /** A valid tuple with another d*: what a member arms instead of the endorsed one. */
+describe("Preparing is an act of the quorum", () => {
+  /** A valid tuple with another d*: what a member prepares instead of the endorsed one. */
   const WRONG_TUPLE = {
     cStar: `0x${"11".repeat(32)}`,
     dStar: `0x${"22".repeat(32)}`,
@@ -831,9 +848,14 @@ describe("Arming is an act of the quorum", () => {
     depth: 1,
   };
 
-  test("a member that arms a wrong tuple counts for nothing: the quorum of correct arms arms the escrow, and the run commits", async () => {
+  test("a member that prepares a wrong tuple counts for nothing: the quorum of correct prepares prepares the escrow, and the run commits", async () => {
     const fixture = seededCommittee();
     const collected: AresRunEvent[] = [];
+    // Changed on 2026-12-05: before, the member was the third, which the
+    // prepare round asked after the quorum was in; now the round ends once
+    // the quorum is in, so the member is the second, which the round reaches
+    // before its quorum, and the third member's prepare completes the quorum.
+    // M2 prepares another tuple.
     const outcome = await new AresMigrationRun({
       config: config(),
       members: fixture.members,
@@ -844,44 +866,53 @@ describe("Arming is an act of the quorum", () => {
       observer: (event) => {
         collected.push(event);
       },
-      // M3 arms another tuple.
-      rounds: { armingTuples: { M3: WRONG_TUPLE } },
+      rounds: { preparingTuples: { M2: WRONG_TUPLE } },
     }).execute();
     const run = committed(outcome);
     expect(await fixture.target.isCommitted()).toBe(true);
-    // The escrow was armed with the endorsed tuple, by the two correct arms.
+    // The escrow was prepared with the endorsed tuple, by the two correct prepares.
     const cStar = escrowLabelOf(run.cStarDigest);
     const dStar = escrowLabelOf(run.dStarDigest);
-    expect(await fixture.target.armedPair()).toEqual({ cStar, dStar });
-    expect(await fixture.target.arms(cStar, dStar, 2, 1)).toEqual(["M1", "M2"]);
-    // M3's arm is recorded under its own tuple only.
-    expect(
-      await fixture.target.arms(WRONG_TUPLE.cStar, WRONG_TUPLE.dStar, 2, 1),
-    ).toEqual(["M3"]);
-    // One event per arm. The count is of the endorsed tuple's arms: M3's
-    // arm is reported, and adds nothing to the count.
-    expect(collected.filter((event) => event.type === "member-armed")).toEqual([
-      { type: "member-armed", memberId: "M1", armCount: 1 },
-      { type: "member-armed", memberId: "M2", armCount: 2 },
-      { type: "member-armed", memberId: "M3", armCount: 2 },
+    expect(await fixture.target.preparedPair()).toEqual({ cStar, dStar });
+    expect(await fixture.target.preparers(cStar, dStar, 2, 1)).toEqual([
+      "M1",
+      "M3",
     ]);
-    const armedAt = collected.findIndex(
-      (event) => event.type === "escrow-armed",
+    // M2's prepare is recorded under its own tuple only.
+    expect(
+      await fixture.target.preparers(
+        WRONG_TUPLE.cStar,
+        WRONG_TUPLE.dStar,
+        2,
+        1,
+      ),
+    ).toEqual(["M2"]);
+    // One event per prepare. The count is of the endorsed tuple's prepares: M2's
+    // prepare is reported, and adds nothing to the count.
+    expect(
+      collected.filter((event) => event.type === "member-prepared"),
+    ).toEqual([
+      { type: "member-prepared", memberId: "M1", prepareCount: 1 },
+      { type: "member-prepared", memberId: "M2", prepareCount: 1 },
+      { type: "member-prepared", memberId: "M3", prepareCount: 2 },
+    ]);
+    const preparedAt = collected.findIndex(
+      (event) => event.type === "escrow-prepared",
     );
-    expect(armedAt).toBeGreaterThan(-1);
+    expect(preparedAt).toBeGreaterThan(-1);
     expect(
       collected
-        .slice(0, armedAt)
-        .filter((event) => event.type === "member-armed"),
-    ).toHaveLength(2);
+        .slice(0, preparedAt)
+        .filter((event) => event.type === "member-prepared"),
+    ).toHaveLength(3);
     expect(judgeVerifies(run.evidence, fixture.pubKeyring)).toBe(true);
   });
 
-  test("a quorum of wrong tuples arms the escrow with that tuple: the run aborts naming the members whose arm of the plan is missing", async () => {
+  test("a quorum of wrong tuples prepares the escrow with that tuple: the run aborts naming the members whose prepare of the plan is missing", async () => {
     const fixture = seededCommittee();
     const events: AresRunEvent[] = [];
-    // Beyond what the protocol tolerates (a quorum of members arming another
-    // tuple), so no invariant guardrail here: the escrow ends up armed with
+    // Beyond what the protocol tolerates (a quorum of members preparing another
+    // tuple), so no invariant guardrail here: the escrow ends up prepared with
     // a pair that was never endorsed, which the self-check reports below.
     const outcome = await new AresMigrationRun({
       config: config(),
@@ -892,18 +923,18 @@ describe("Arming is an act of the quorum", () => {
       observer: (event) => {
         events.push(event);
       },
-      // M2 and M3 arm the same wrong tuple; M1 alone arms the endorsed one.
+      // M2 and M3 prepare the same wrong tuple; M1 alone prepares the endorsed one.
       rounds: {
-        armingTuples: { M2: WRONG_TUPLE, M3: WRONG_TUPLE },
+        preparingTuples: { M2: WRONG_TUPLE, M3: WRONG_TUPLE },
       },
     }).execute();
     const run = aborted(outcome);
     expect(run.phase).toBe("migration");
-    expect(run.reason).toBe("escrow-not-armed");
+    expect(run.reason).toBe("escrow-not-prepared");
     expect(run.members).toEqual(["M2", "M3"]);
     expect(run.detail).toBe(
-      "1 distinct members armed the escrow with the endorsed tuple, quorum Q_e = 2; " +
-        `the escrow is armed with another pair (${WRONG_TUPLE.cStar}, ${WRONG_TUPLE.dStar})`,
+      "1 distinct members prepared the escrow with the endorsed tuple, quorum Q_e = 2; " +
+        `the escrow is prepared with another pair (${WRONG_TUPLE.cStar}, ${WRONG_TUPLE.dStar})`,
     );
     // The self-check names the state for what it is.
     const escrow = await readEscrowSnapshot(fixture.target);
@@ -918,7 +949,7 @@ describe("Arming is an act of the quorum", () => {
         }),
       ),
     ).toContain(
-      "ESCROW: the escrow is armed with a pair that is not the endorsed (c*, d*)",
+      "ESCROW: the escrow is prepared with a pair that is not the endorsed (c*, d*)",
     );
     // Nothing of the plan was staged, approved or committed.
     expect(await fixture.target.stagedCount()).toBe(0);

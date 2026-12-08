@@ -58,7 +58,7 @@ contract CallProbe {
  * The anatomy of the gas of a stage call: what the call costs, by cause.
  *
  * Each measured call is the first call into its contract in a transaction.
- * The contracts are deployed and armed, and given the staged entry or the
+ * The contracts are deployed and prepared, and given the staged entry or the
  * put that precedes the measured one, by the setUp, which Foundry runs as a
  * transaction of its own. In the test, every slot is then cold and holds
  * the value a transaction starts with, as on a node where every stage is a
@@ -169,17 +169,17 @@ contract AresEscrowGasTest is Test {
         for (uint256 s = 0; s < shapes.length; s++) {
             Plan memory plan = _plan(shapes[s]);
             // Nothing staged: the escrow of the first entry.
-            firstOf.push(_armed(plan));
+            firstOf.push(_prepared(plan));
             // The first entry is staged where the test stages one after it:
             // the count of the staged entries is then 1, as at the second
             // transaction. Element i - 1 is the escrow of entry i.
             for (uint256 i = 1; i < plan.leafCount; i++) {
-                AresEscrow next = _armed(plan);
+                AresEscrow next = _prepared(plan);
                 _stageAsWriter(next, plan, plan.txs[0]);
                 nextOf[s].push(next);
             }
             // The second entry is staged where the test stages it again.
-            AresEscrow again = _armed(plan);
+            AresEscrow again = _prepared(plan);
             _stageAsWriter(again, plan, plan.txs[1]);
             againOf.push(again);
         }
@@ -384,10 +384,10 @@ contract AresEscrowGasTest is Test {
         _assertPrepared(s, plan);
     }
 
-    /** After the measurements the escrows may be read: they were armed with the plan built here, and hold what the setUp and the test staged. */
+    /** After the measurements the escrows may be read: they were prepared with the plan built here, and hold what the setUp and the test staged. */
     function _assertPrepared(uint256 s, Plan memory plan) private view {
         AresEscrow escrow = AresEscrow(address(firstOf[s]));
-        (bytes32 c, bytes32 d, uint256 leafCount, uint256 depth) = escrow.armedTuple();
+        (bytes32 c, bytes32 d, uint256 leafCount, uint256 depth) = escrow.preparedTuple();
         assertEq(c, plan.cStar);
         assertEq(d, plan.dStar);
         assertEq(leafCount, plan.leafCount);
@@ -607,14 +607,14 @@ contract AresEscrowGasTest is Test {
         return keccak256(abi.encodePacked(left, right));
     }
 
-    /** A new escrow for the committee, armed with the plan's tuple by the quorum. */
-    function _armed(Plan memory plan) private returns (AresEscrow escrow) {
-        escrow = new AresEscrow(members, QUORUM);
+    /** A new escrow for the committee, prepared with the plan's tuple by the quorum. */
+    function _prepared(Plan memory plan) private returns (AresEscrow escrow) {
+        escrow = new AresEscrow(members, QUORUM, uint8(AresEscrow.Granularity.Packed));
         for (uint256 i = 0; i < QUORUM; i++) {
             vm.prank(members[i]);
-            escrow.arm(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
+            escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
         }
-        assertTrue(escrow.isArmed());
+        assertTrue(escrow.isPrepared());
     }
 
     function _stageAsWriter(AresEscrow escrow, Plan memory plan, Entry memory entry) private {

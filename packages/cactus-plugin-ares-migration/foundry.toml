@@ -18,7 +18,11 @@ out = "dist/foundry/out"
 cache_path = "dist/foundry/cache"
 libs = []
 solc = "0.8.20"
-evm_version = "shanghai"
+# Paris, not a later EVM: from Shanghai on, the compiler emits PUSH0, and the
+# Besu all-in-one test ledger of Hyperledger Cacti stops at London, so its
+# EVM rejects the bytecode. Paris adds no opcode to London, and the escrow
+# uses nothing that a later EVM introduced.
+evm_version = "paris"
 optimizer = true
 optimizer_runs = 200
 verbosity = 3

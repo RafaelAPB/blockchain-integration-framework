@@ -3,9 +3,9 @@
  * per-member state machine of Figure fig:stages.
  *
  * Escrow: the protocol core's escrow applies the rules of escrow-rules.ts
- * through the port's four entry points (arm, stage, approve, commit). Every
+ * through the port's four entry points (prepare, stage, approve, commit). Every
  * refusal is typed and carries the name of the violation, a refusal leaves
- * the escrow untouched, and what the escrow reports (armed pair, sizes,
+ * the escrow untouched, and what the escrow reports (prepared pair, sizes,
  * staged set, approvals, commit record) is what it holds.
  *
  * State machine: the legal transition table is driven exhaustively - every
@@ -31,8 +31,8 @@ import {
   ESCROW_QUORUM,
   EscrowFixture,
   approveQuorum,
-  armedEscrow,
-  armedEscrowFor,
+  preparedEscrow,
+  preparedEscrowFor,
   commitRecordFor,
   readyToCommit,
   stageAll,
@@ -90,7 +90,7 @@ function driveTo(target: MemberPhase): MemberStateMachine {
 
 // ---- Escrow TCB discipline ------------------------------------------------------
 
-/** A bytes32 label none of these escrows is armed with. */
+/** A bytes32 label none of these escrows is prepared with. */
 const FOREIGN_LABEL = `0x${"99".repeat(32)}`;
 
 /** The refusal of an escrow call: typed, and named after the rule it broke. */
@@ -118,8 +118,8 @@ function asStaged(
 }
 
 describe("Escrow TCB discipline (hardened)", () => {
-  test("nothing is staged, approved or committed before the escrow is armed", async () => {
-    const plan = await armedEscrow(2);
+  test("nothing is staged, approved or committed before the escrow is prepared", async () => {
+    const plan = await preparedEscrow(2);
     const target = new InMemoryTargetLedger({
       ledgerId: "mock-target",
       committee: ESCROW_COMMITTEE,
@@ -132,71 +132,73 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(
       (await refusalOf(() => target.stage(plan.cStar, plan.dStar, first)))
         .violation,
-    ).toBe("staging-before-armed");
+    ).toBe("staging-before-prepared");
     expect(
       (await refusalOf(() => target.approve("M1", plan.cStar, plan.dStar)))
         .violation,
-    ).toBe("staging-before-armed");
+    ).toBe("staging-before-prepared");
     expect(
       (await refusalOf(() => target.commit(commitRecordFor(plan)))).violation,
-    ).toBe("commit-before-armed");
+    ).toBe("commit-before-prepared");
     expect(await target.stagedCount()).toBe(0);
     expect(await target.approvals()).toEqual([]);
     expect(await target.activationCount()).toBe(0);
   });
 
-  test("arm needs bytes32 labels, at least one transaction and the depth of a tree of that many leaves", async () => {
-    const plan = await armedEscrow(4);
+  test("prepare needs bytes32 labels, at least one transaction and the depth of a tree of that many leaves", async () => {
+    const plan = await preparedEscrow(4);
     const target = new InMemoryTargetLedger({
       ledgerId: "mock-target",
       committee: ESCROW_COMMITTEE,
       quorum: ESCROW_QUORUM,
     });
-    const arm = (cStar: string, leafCount: number, depth: number) =>
-      refusalOf(() => target.arm("M1", cStar, plan.dStar, leafCount, depth));
-    expect((await arm("c*", 4, 2)).violation).toBe("invalid-arm");
-    expect((await arm(plan.cStar, 0, 0)).violation).toBe("invalid-arm");
-    expect((await arm(plan.cStar, 4, 1)).violation).toBe("invalid-arm");
-    expect((await arm(plan.cStar, 4, 3)).violation).toBe("invalid-arm");
-    expect(await target.isArmed()).toBe(false);
-    expect(await target.armedPair()).toEqual({ cStar: "", dStar: "" });
-    expect(await target.arms(plan.cStar, plan.dStar, 4, 2)).toEqual([]);
-    // Four leaves make a tree of two levels; the quorum arms it.
-    await target.arm("M1", plan.cStar, plan.dStar, 4, 2);
-    expect(await target.isArmed()).toBe(false);
-    await target.arm("M2", plan.cStar, plan.dStar, 4, 2);
-    expect(await target.isArmed()).toBe(true);
-    expect(await target.armedPair()).toEqual({
+    const prepare = (cStar: string, leafCount: number, depth: number) =>
+      refusalOf(() =>
+        target.prepare("M1", cStar, plan.dStar, leafCount, depth),
+      );
+    expect((await prepare("c*", 4, 2)).violation).toBe("invalid-prepare");
+    expect((await prepare(plan.cStar, 0, 0)).violation).toBe("invalid-prepare");
+    expect((await prepare(plan.cStar, 4, 1)).violation).toBe("invalid-prepare");
+    expect((await prepare(plan.cStar, 4, 3)).violation).toBe("invalid-prepare");
+    expect(await target.isPrepared()).toBe(false);
+    expect(await target.preparedPair()).toEqual({ cStar: "", dStar: "" });
+    expect(await target.preparers(plan.cStar, plan.dStar, 4, 2)).toEqual([]);
+    // Four leaves make a tree of two levels; the quorum prepares it.
+    await target.prepare("M1", plan.cStar, plan.dStar, 4, 2);
+    expect(await target.isPrepared()).toBe(false);
+    await target.prepare("M2", plan.cStar, plan.dStar, 4, 2);
+    expect(await target.isPrepared()).toBe(true);
+    expect(await target.preparedPair()).toEqual({
       cStar: plan.cStar,
       dStar: plan.dStar,
     });
     expect(await target.leafCount()).toBe(4);
     expect(await target.depth()).toBe(2);
-    expect(await target.isArmed()).toBe(true);
+    expect(await target.isPrepared()).toBe(true);
   });
 
-  test("a member arms a tuple once, another tuple counts for nothing, and nothing arms after the commit", async () => {
+  test("a member prepares a tuple once, another tuple counts for nothing, and nothing prepares after the commit", async () => {
     const fixture = await readyToCommit(2);
     const { target } = fixture;
-    // M1 armed the plan's tuple already (the fixture's quorum).
+    // M1 prepared the plan's tuple already (the fixture's quorum).
     expect(
       (
         await refusalOf(() =>
-          target.arm("M1", fixture.cStar, fixture.dStar, 2, 1),
+          target.prepare("M1", fixture.cStar, fixture.dStar, 2, 1),
         )
       ).violation,
-    ).toBe("already-armed");
-    // M3 arms another tuple: it is recorded, and it changes nothing the
-    // escrow is armed with.
-    await target.arm("M3", fixture.cStar, FOREIGN_LABEL, 2, 1);
-    expect(await target.armedPair()).toEqual({
+    ).toBe("already-prepared");
+    // M3 prepares another tuple: it is recorded, and it changes nothing the
+    // escrow is prepared with.
+    await target.prepare("M3", fixture.cStar, FOREIGN_LABEL, 2, 1);
+    expect(await target.preparedPair()).toEqual({
       cStar: fixture.cStar,
       dStar: fixture.dStar,
     });
-    expect(await target.arms(fixture.cStar, FOREIGN_LABEL, 2, 1)).toEqual([
+    expect(await target.preparers(fixture.cStar, FOREIGN_LABEL, 2, 1)).toEqual([
       "M3",
     ]);
-    expect(await target.arms(fixture.cStar, fixture.dStar, 2, 1)).toEqual([
+    expect(await target.preparers(fixture.cStar, fixture.dStar, 2, 1)).toEqual([
       "M1",
       "M2",
     ]);
@@ -204,22 +206,22 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(
       (
         await refusalOf(() =>
-          target.arm("M3", fixture.cStar, fixture.dStar, 2, 1),
+          target.prepare("M3", fixture.cStar, fixture.dStar, 2, 1),
         )
       ).violation,
     ).toBe("staging-after-commit");
   });
 
-  test("one member cannot arm the escrow: the quorum of distinct members arms it", async () => {
-    const plan = await armedEscrow(2);
+  test("one member cannot prepare the escrow: the quorum of distinct members prepares it", async () => {
+    const plan = await preparedEscrow(2);
     const target = new InMemoryTargetLedger({
       ledgerId: "mock-target",
       committee: ESCROW_COMMITTEE,
       quorum: ESCROW_QUORUM,
     });
-    await target.arm("M1", plan.cStar, plan.dStar, 2, 1);
-    expect(await target.isArmed()).toBe(false);
-    expect(await target.armedPair()).toEqual({ cStar: "", dStar: "" });
+    await target.prepare("M1", plan.cStar, plan.dStar, 2, 1);
+    expect(await target.isPrepared()).toBe(false);
+    expect(await target.preparedPair()).toEqual({ cStar: "", dStar: "" });
     const first = plan.transactions[0];
     if (first === undefined) {
       throw new Error("fixture error: the plan has no transaction");
@@ -227,38 +229,38 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(
       (await refusalOf(() => target.stage(plan.cStar, plan.dStar, first)))
         .violation,
-    ).toBe("staging-before-armed");
+    ).toBe("staging-before-prepared");
     expect(
       (
         await refusalOf(() =>
-          target.arm("Outsider", plan.cStar, plan.dStar, 2, 1),
+          target.prepare("Outsider", plan.cStar, plan.dStar, 2, 1),
         )
       ).violation,
     ).toBe("not-a-member");
-    // The second member arms: the quorum arms the escrow.
-    await target.arm("M2", plan.cStar, plan.dStar, 2, 1);
-    expect(await target.isArmed()).toBe(true);
-    expect(await target.armedPair()).toEqual({
+    // The second member prepares: the quorum prepares the escrow.
+    await target.prepare("M2", plan.cStar, plan.dStar, 2, 1);
+    expect(await target.isPrepared()).toBe(true);
+    expect(await target.preparedPair()).toEqual({
       cStar: plan.cStar,
       dStar: plan.dStar,
     });
-    expect(await target.arms(plan.cStar, plan.dStar, 2, 1)).toEqual([
+    expect(await target.preparers(plan.cStar, plan.dStar, 2, 1)).toEqual([
       "M1",
       "M2",
     ]);
-    // A member outside the committee never armed anything.
-    expect(await target.arms(plan.cStar, plan.dStar, 2, 1)).not.toContain(
+    // A member outside the committee never prepared anything.
+    expect(await target.preparers(plan.cStar, plan.dStar, 2, 1)).not.toContain(
       "Outsider",
     );
   });
 
   test("staged state is never readable as final state before the commit", async () => {
-    const fixture = await armedEscrow(3);
+    const fixture = await preparedEscrow(3);
     await stageAll(fixture);
     const { target } = fixture;
     expect(await target.finalState()).toBeNull();
     expect(await target.commitRecord()).toBeNull();
-    expect(await target.isArmed()).toBe(true);
+    expect(await target.isPrepared()).toBe(true);
     expect(await target.isCommitted()).toBe(false);
     expect(await target.stagedEntries()).toEqual(
       asStaged(fixture.transactions),
@@ -281,7 +283,7 @@ describe("Escrow TCB discipline (hardened)", () => {
   });
 
   test("a transaction outside the plan is refused, whatever its index or proof", async () => {
-    const fixture = await armedEscrow(3);
+    const fixture = await preparedEscrow(3);
     const { target } = fixture;
     const [first, second] = fixture.transactions;
     if (first === undefined || second === undefined) {
@@ -356,7 +358,7 @@ describe("Escrow TCB discipline (hardened)", () => {
   });
 
   test("a resubmission changes nothing; another transaction at a staged index is refused", async () => {
-    const fixture = await armedEscrow(2);
+    const fixture = await preparedEscrow(2);
     const { target } = fixture;
     const [first] = fixture.transactions;
     if (first === undefined) {
@@ -381,7 +383,7 @@ describe("Escrow TCB discipline (hardened)", () => {
   });
 
   test("the plan may be staged in any order: every leaf is held at its index once it is the plan", async () => {
-    const fixture = await armedEscrow(5);
+    const fixture = await preparedEscrow(5);
     const { target } = fixture;
     const reversed = [...fixture.transactions].reverse();
     for (const [position, transaction] of reversed.entries()) {
@@ -399,7 +401,7 @@ describe("Escrow TCB discipline (hardened)", () => {
   });
 
   test("a commit needs the quorum of distinct approvals, one per member", async () => {
-    const fixture = await armedEscrow(2);
+    const fixture = await preparedEscrow(2);
     await stageAll(fixture);
     const { target, cStar, dStar } = fixture;
     const record = commitRecordFor(fixture);
@@ -433,7 +435,7 @@ describe("Escrow TCB discipline (hardened)", () => {
   });
 
   test("a commit needs every transaction of the plan, even with the quorum of approvals", async () => {
-    const fixture = await armedEscrow(3);
+    const fixture = await preparedEscrow(3);
     const { target } = fixture;
     const [first, second, third] = fixture.transactions;
     if (first === undefined || second === undefined || third === undefined) {
@@ -479,12 +481,12 @@ describe("Escrow TCB discipline (hardened)", () => {
     const { target } = fixture;
     const record = commitRecordFor(fixture);
     await target.commit(record);
-    // As the contract reports itself: committed, and no longer armed.
+    // As the contract reports itself: committed, and no longer prepared.
     expect(await target.isCommitted()).toBe(true);
-    expect(await target.isArmed()).toBe(false);
+    expect(await target.isPrepared()).toBe(false);
     expect(await target.activationCount()).toBe(1);
     expect(await target.fullyStaged()).toBe(false);
-    expect(await target.armedPair()).toEqual({
+    expect(await target.preparedPair()).toEqual({
       cStar: fixture.cStar,
       dStar: fixture.dStar,
     });
@@ -521,7 +523,7 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(await target.stagedCount()).toBe(2);
   });
 
-  test("the commit record must name the armed pair; the rest of it is the core's, not the escrow's", async () => {
+  test("the commit record must name the prepared pair; the rest of it is the core's, not the escrow's", async () => {
     const fixture = await readyToCommit(2);
     const { target } = fixture;
     const record = commitRecordFor(fixture);
@@ -574,7 +576,7 @@ describe("Escrow TCB discipline (hardened)", () => {
   });
 
   test("hostile arguments fail closed with a typed refusal, never a TypeError", async () => {
-    const fixture = await armedEscrow(2);
+    const fixture = await preparedEscrow(2);
     const { target } = fixture;
     const first = fixture.transactions[0];
     if (first === undefined) {
@@ -661,7 +663,7 @@ describe("Escrow TCB discipline (hardened)", () => {
       { layer: 1, key: "k", value: "b" },
     ];
     for (const plan of [writtenTwice, [...writtenTwice].reverse()]) {
-      const fixture: EscrowFixture = await armedEscrowFor(plan);
+      const fixture: EscrowFixture = await preparedEscrowFor(plan);
       const [first, second] = fixture.transactions;
       if (first === undefined || second === undefined) {
         throw new Error("fixture error: two leaves expected");

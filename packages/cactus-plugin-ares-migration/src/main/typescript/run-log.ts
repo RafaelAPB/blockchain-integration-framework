@@ -2,10 +2,12 @@
  * The run's log, the single place a run's shared artifacts are published.
  *
  * It holds the agreement record, and then exactly one signed view header
- * per member of that record. Every member reads the same headers, so all
- * correct members merge the same views; a view that reached a member by
- * message without being published here is not in the log, and never enters
- * a merge.
+ * per member of that record. The record carries the signature of the leader,
+ * the first of the committee: the log refuses any other, as it refuses a
+ * view its reader's key does not sign. Every member reads the same headers,
+ * so all correct members merge the same views; a view that reached a member
+ * by message without being published here is not in the log, and never
+ * enters a merge.
  *
  * A member publishes its view after extracting. The log keeps the FIRST
  * header a member publishes: publishing the same header again changes
@@ -21,8 +23,14 @@
  * between its asynchronous ledger calls.
  */
 
+import { keccak256Hex } from "./canonical";
 import { AresConfig } from "./ares-cfg";
-import { Endorsement, PublicKeyring, evaluateEndorsements } from "./crypto";
+import {
+  Endorsement,
+  PublicKeyring,
+  evaluateEndorsements,
+  verifyDigestHex,
+} from "./crypto";
 import {
   SignedView,
   ViewRejectionReason,
@@ -31,11 +39,37 @@ import {
   viewHeaderDigest,
 } from "./ledger-reader";
 
-/** What Agreement produced: the configuration, and the endorsements that bind the committee to it. */
+/**
+ * What Agreement produced: the configuration, the endorsements that bind the
+ * committee to it, and the signature of the leader on both.
+ */
 export interface AgreementRecord {
   readonly config: AresConfig;
   readonly cfgDigest: string;
   readonly endorsements: readonly Endorsement[];
+  /** The member that signed the record: the first of the committee. */
+  readonly leaderId: string;
+  /** The leader's signature, over {@link agreementRecordDigest}. */
+  readonly signature: Uint8Array;
+}
+
+/**
+ * What the agreement record commits to, and what the signature of its
+ * leader verifies against: digest(cfg), with the endorsements P on it. The
+ * members of the committee are in the configuration.
+ */
+export function agreementRecordDigest(
+  cfgDigest: string,
+  endorsements: readonly Endorsement[],
+): string {
+  return keccak256Hex({
+    domain: "ares/agreement-record",
+    cfgDigest,
+    endorsements: endorsements.map((endorsement) => ({
+      memberId: endorsement.memberId,
+      signature: `0x${Buffer.from(endorsement.signature).toString("hex")}`,
+    })),
+  });
 }
 
 /** What a publication to the log amounts to. */
@@ -71,10 +105,29 @@ export class RunLog {
 
   constructor(private readonly keyring: PublicKeyring) {}
 
-  /** Records what Agreement produced. Once: the committee is agreed before anything else is published. */
+  /**
+   * Records what Agreement produced. Once: the committee is agreed before
+   * anything else is published. The record must carry the signature of the
+   * leader, the first of the committee: the log refuses any other.
+   */
   public publishAgreement(record: AgreementRecord): void {
     if (this.agreementRecord !== null) {
       throw new Error("RunLog: the agreement record is published once");
+    }
+    const leader = record.config.committee[0];
+    const publicKey = this.keyring[record.leaderId];
+    const signedByTheLeader =
+      record.leaderId === leader &&
+      publicKey !== undefined &&
+      verifyDigestHex(
+        agreementRecordDigest(record.cfgDigest, record.endorsements),
+        record.signature,
+        publicKey,
+      );
+    if (!signedByTheLeader) {
+      throw new Error(
+        `RunLog: the agreement record is not signed by the leader ${String(leader)}`,
+      );
     }
     this.agreementRecord = record;
   }

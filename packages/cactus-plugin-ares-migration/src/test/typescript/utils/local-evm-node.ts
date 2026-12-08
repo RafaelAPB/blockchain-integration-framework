@@ -1,14 +1,15 @@
 /*
- * A local EVM node for the integration suites: the anvil of Foundry,
- * without a fork and without any network, started by the suite that uses it
- * and stopped by the same suite. The node is a child of the test run and
- * lives exactly as long as it.
+ * A local EVM node for the integration suites and the cells of the campaign:
+ * the anvil of Foundry, without a fork and without any network, started by
+ * the suite that uses it and stopped by the same suite. The node is a child
+ * of the test run, lives exactly as long as it, and keeps nothing on the
+ * disk once it is gone.
  */
 
 import { ChildProcess, spawn } from "child_process";
-import { existsSync, readFileSync } from "fs";
-import { homedir } from "os";
-import { resolve } from "path";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { homedir, tmpdir } from "os";
+import { join, resolve } from "path";
 
 import { JsonRpcClient } from "../../../main/typescript/ledgers/evm/json-rpc-client";
 import { toQuantity } from "../../../main/typescript/ledgers/evm/hex";
@@ -44,6 +45,23 @@ export function creationCodeOfArtifact(artifactPath: string): Uint8Array {
 /** The creation code of the escrow, as Foundry compiled it. */
 export function escrowCreationCode(): Uint8Array {
   return creationCodeOfArtifact(ESCROW_ARTIFACT_PATH);
+}
+
+/**
+ * The creation code of a contract Foundry compiled into the directory of
+ * the escrow, once `yarn run build:contracts` has run: AresKVStore,
+ * AresMigrationToken, AresPlainStore.
+ */
+export function contractCreationCode(contractName: string): Uint8Array {
+  return creationCodeOfArtifact(
+    resolve(
+      ESCROW_ARTIFACT_PATH,
+      "..",
+      "..",
+      `${contractName}.sol`,
+      `${contractName}.json`,
+    ),
+  );
 }
 
 /** The compiled plain store (AresPlainStore.sol), once `yarn run build:contracts` has run. */
@@ -112,6 +130,26 @@ function stopped(node: ChildProcess): Promise<void> {
   });
 }
 
+/**
+ * The arguments of a node: a port that the system chooses, the identifier of
+ * its chain, and a cache of its states that is its own.
+ *
+ * Anvil keeps the state of its older blocks in a cache on disk, which it
+ * reads back for a call at a block whose state it no longer holds in
+ * memory: the run reads its source at the cut-off height, more than a
+ * hundred blocks back. A cell of 1,000 entries mines three thousand blocks,
+ * and its cache is about 2 GB. By default the cache is a directory under
+ * `~/.foundry/anvil/tmp` that nothing removes, so every such run leaves one
+ * behind. The node of a suite keeps its cache where it is told to, in a
+ * directory made for it, which goes with the node.
+ */
+export const ANVIL_ARGUMENTS: readonly string[] = ["--port", "0"];
+
+/** The cache of the states of a node: a directory of its own under the temporary directory of the system. */
+function stateCache(): string {
+  return mkdtempSync(join(tmpdir(), "ares-anvil-"));
+}
+
 /** Starts a local node on a port that the system chooses. */
 export async function startLocalEvmNode(
   chainId: number = LOCAL_CHAIN_ID,
@@ -120,14 +158,35 @@ export async function startLocalEvmNode(
   if (anvil === null) {
     throw new Error("anvil (Foundry) is not installed");
   }
-  const node = spawn(anvil, ["--port", "0", "--chain-id", String(chainId)], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const port = await readPort(node);
+  const cache = stateCache();
+  const node = spawn(
+    anvil,
+    [...ANVIL_ARGUMENTS, "--chain-id", String(chainId), "--cache-path", cache],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  /** Ends the node once, however many times it is asked to, then removes what it kept on disk. */
+  let ending: Promise<void> | undefined;
+  const end = (): Promise<void> => {
+    if (ending === undefined) {
+      ending = stopped(node).then(() => {
+        rmSync(cache, { recursive: true, force: true });
+      });
+    }
+    return ending;
+  };
+  let port: number;
+  try {
+    port = await readPort(node);
+  } catch (error) {
+    await end();
+    throw error;
+  }
   return {
     url: `http://127.0.0.1:${port}`,
     chainId,
-    stop: () => stopped(node),
+    stop: end,
   };
 }
 
