@@ -1,16 +1,15 @@
 import type { Application } from "express";
 import { IWebServiceEndpoint } from "./i-web-service-endpoint";
-import { ICactusPlugin } from "../i-cactus-plugin";
+import type { ICactusPluginWithShutdown } from "../i-cactus-plugin";
 import type { Server as SocketIoServer } from "socket.io";
 
-export interface IPluginWebService extends ICactusPlugin {
+export interface IPluginWebService extends ICactusPluginWithShutdown {
   getOrCreateWebServices(): Promise<IWebServiceEndpoint[]>;
 
   registerWebServices(
     expressApp: Application,
     wsApi: SocketIoServer,
   ): Promise<IWebServiceEndpoint[]>;
-  shutdown(): Promise<void>;
   getOpenApiSpec(): unknown;
 }
 

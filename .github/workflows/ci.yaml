@@ -13,6 +13,7 @@ on:
 
 env:
   NODEJS_VERSION: v20.20.0
+  ARES_NODEJS_VERSION: v24.22.1
   RUN_TRIVY_SCAN: true
   RUN_CODE_COVERAGE: true
   NODE_OPTIONS: --max-old-space-size=8192
@@ -31,13 +32,16 @@ jobs:
   env-setup:
     outputs:
       node_version: ${{ steps.set-node-version.outputs.node_version }}
+      ares_node_version: ${{ steps.set-node-version.outputs.ares_node_version }}
       run_code_coverage: ${{ steps.set-run-code-coverage.outputs.run_code_coverage }}
       run_trivy_scan: ${{ steps.set-run-trivy-scan.outputs.run_trivy_scan }}
     runs-on: ubuntu-22.04
     steps:
       - name: Set Node Version Output
         id: set-node-version
-        run: echo "node_version=${{ env.NODEJS_VERSION }}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "node_version=${{ env.NODEJS_VERSION }}" >> "$GITHUB_OUTPUT"
+          echo "ares_node_version=${{ env.ARES_NODEJS_VERSION }}" >> "$GITHUB_OUTPUT"
       - name: Set Run Code Coverage Output
         id: set-run-code-coverage
         run: echo "run_code_coverage=${{ env.RUN_CODE_COVERAGE }}" >> "$GITHUB_OUTPUT"
@@ -68,6 +72,7 @@ jobs:
     with:
       affected-packages: ${{ needs.checks-and-build.outputs.affected_packages }}
       node_version: ${{ needs.env-setup.outputs.node_version }}
+      ares_node_version: ${{ needs.env-setup.outputs.ares_node_version }}
       run_code_coverage: ${{ needs.env-setup.outputs.run_code_coverage }}
       run_trivy_scan: ${{ needs.env-setup.outputs.run_trivy_scan }}
 

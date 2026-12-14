@@ -39,6 +39,7 @@ import { ServiceType } from "@bufbuild/protobuf";
 
 import {
   ICactusPlugin,
+  isICactusPluginWithShutdown,
   isIPluginWebService,
   IPluginWebService,
   IPluginFactoryOptions,
@@ -509,13 +510,8 @@ export class ApiServer {
 
     const registry = await this.getOrInitPluginRegistry();
 
-    const plugins = registry
-      .getPlugins()
-      .filter((pluginInstance) => isIPluginWebService(pluginInstance));
-
-    const webServicesShutdown = plugins.map((pluginInstance: ICactusPlugin) => {
-      return (pluginInstance as IPluginWebService).shutdown();
-    });
+    const plugins = registry.getPlugins().filter(isICactusPluginWithShutdown);
+    const shutdowns = plugins.map(async (plugin) => plugin.shutdown());
 
     if (this.wsApi) {
       this.log.info(`Disconnecting SocketIO connections...`);
@@ -523,15 +519,15 @@ export class ApiServer {
       this.log.info(`SocketIO connections disconnect OK`);
     }
 
-    this.log.info(`Stopping ${webServicesShutdown.length} WS plugin(s)...`);
-    const results = await Promise.allSettled(webServicesShutdown);
+    this.log.info(`Stopping ${shutdowns.length} plugin(s)...`);
+    const results = await Promise.allSettled(shutdowns);
     results.forEach((result, idx) => {
       if (result.status === "rejected") {
         const pluginId = plugins[idx].getInstanceId();
         this.log.warn(`Plugin "${pluginId}" shutdown failed:`, result.reason);
       }
     });
-    this.log.info(`Stopped ${webServicesShutdown.length} WS plugin(s) OK`);
+    this.log.info(`Plugin shutdown completed`);
 
     if (this.httpServerApi?.listening) {
       this.log.info(`Closing Cacti HTTP server of the API...`);

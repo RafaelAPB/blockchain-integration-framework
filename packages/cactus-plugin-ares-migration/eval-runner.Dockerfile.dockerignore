@@ -1,0 +1,47 @@
+# BuildKit context filter for packages/cactus-plugin-ares-migration/eval-runner.Dockerfile.
+# Excludes host node_modules, dist, .yarn/cache, .git, and active local/reports/ campaigns,
+# keeping only Yarn 4 workspace manifests and the four packages in the Ares build graph.
+
+**
+
+# Root Yarn 4 & TypeScript configuration
+!package.json
+!yarn.lock
+!.yarnrc.yml
+!tsconfig.base.json
+!typings/**
+!.yarn/patches/**
+!.yarn/plugins/**
+!.yarn/releases/**
+
+# Workspace manifests and tsconfig references across the monorepo
+!packages/*/package.json
+!packages/*/tsconfig.json
+!extensions/*/package.json
+!extensions/*/tsconfig.json
+!weaver/**/package.json
+!weaver/**/tsconfig.json
+
+# Direct workspace dependencies of cactus-plugin-ares-migration
+!packages/cactus-common/src/main/**
+!packages/cactus-core-api/src/main/json/**
+!packages/cactus-core-api/src/main/typescript/**
+!packages/cactus-plugin-bungee-hermes/view-model/**
+!packages/cactus-plugin-bungee-hermes/src/main/typescript/view-model.ts
+!packages/cactus-plugin-bungee-hermes/src/main/typescript/view-creation/**
+!packages/cactus-plugin-bungee-hermes/src/main/typescript/generated/openapi/typescript-axios/**
+
+# The Ares migration package
+!packages/cactus-plugin-ares-migration/**
+
+# Re-exclude build outputs, caches, and generated artifacts under allowlisted trees
+**/node_modules
+**/dist
+**/build
+**/coverage
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.tgz
+**/*.log
+packages/cactus-plugin-ares-migration/reports

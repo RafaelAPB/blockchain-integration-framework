@@ -8,6 +8,9 @@ on:
       node_version:
         required: true
         type: string
+      ares_node_version:
+        required: true
+        type: string
       run_code_coverage:
         required: true
         type: string
@@ -76,6 +79,7 @@ jobs:
     uses: ./.github/workflows/other-packages-workflow.yaml
     with:
       node_version: ${{ inputs.node_version }}
+      ares_node_version: ${{ inputs.ares_node_version }}
       run_code_coverage:  ${{ inputs.run_code_coverage }}
       run_trivy_scan:  ${{ inputs.run_trivy_scan }}
       affected-packages: ${{ inputs.affected-packages }}

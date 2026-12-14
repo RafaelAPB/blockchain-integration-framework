@@ -20,6 +20,9 @@
       "path": "./packages/cactus-core-api/tsconfig.json"
     },
     {
+      "path": "./packages/cactus-plugin-ares-migration/tsconfig.json"
+    },
+    {
       "path": "./packages/cactus-plugin-bungee-hermes/tsconfig.json"
     },
     {

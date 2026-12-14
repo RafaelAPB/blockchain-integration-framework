@@ -19,6 +19,13 @@ npm install @hyperledger-cacti/cactus-plugin-bungee-hermes
 
 The public API exports the plugin, factory, generated OpenAPI client, privacy and merge policy types, and view creation utilities. See [`public-api.ts`][package-doc-src-main-typescript-public-api-ts] for the maintained export surface.
 
+For consumers of the data model alone, import `View`, `Snapshot`, `State` and
+`Transaction` from `@hyperledger-cacti/cactus-plugin-bungee-hermes/view-model`.
+This entry point does not start the plugin or load its connector strategies.
+`View.getSnapshot()` exposes the participant and its state bins. A protocol
+that needs a block height or a chain-anchored state proof must obtain those
+separately; BUNGEE's view interval is expressed in timestamps.
+
 The package provides `Hyperledger Cacti` a way to create blockchain snapshots and views for different distributed ledgers currently supported by Cacti. The implementation follows the paper [BUNGEE](https://dl.acm.org/doi/pdf/10.1145/3643689) (Blockchain UNifier view GEnErator).
 
 The plugin will allow, as suggested in the paper, "new applications built on top

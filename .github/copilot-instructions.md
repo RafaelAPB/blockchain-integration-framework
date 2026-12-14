@@ -10,7 +10,7 @@ Always consult these before acting. Path-specific rules override this file.
 - [AI_GUIDELINES.md](../../AI_GUIDELINES.md) — Rules for AI-assisted contributions.
 - [PULL.md](../../PULL.md) — Pull request process and checklist.
 - [SECURITY.md](../../SECURITY.md) — Security policy and reporting.
-- [.github/instructions/](instructions/) — Path-scoped rules (TypeScript, testing, plugins, ledger connectors, SATP Hermes, OpenAPI, docs, workflows). Auto-loaded via `applyTo`.
+- [.github/instructions/](instructions/) — Path-scoped rules (TypeScript, testing, plugins, ledger connectors, SATP Hermes, Ares migration, OpenAPI, docs, workflows). Auto-loaded via `applyTo`.
 - [.github/skills/](skills/) — Reusable skills (code-review, ci-triage, codeql-scanning, doublecheck, package-removal, refactor-plan). Load via `read_file`.
 - [.github/agents/](agents/) — Subagents (feature-implementer, tdd-implementer, debugger, ci-debugger, review, security-review, code-reviewer). Invoke via `@agent-name` or `runSubagent`.
 

@@ -80,3 +80,16 @@ export function isICactusPlugin(x: unknown): x is ICactusPlugin {
     typeof (x as ICactusPlugin).onPluginInit === "function"
   );
 }
+
+/** A plugin that needs to release resources or drain work before exit. */
+export interface ICactusPluginWithShutdown extends ICactusPlugin {
+  shutdown(): Promise<void>;
+}
+
+export function isICactusPluginWithShutdown(
+  x: unknown,
+): x is ICactusPluginWithShutdown {
+  return (
+    isICactusPlugin(x) && "shutdown" in x && typeof x.shutdown === "function"
+  );
+}

@@ -8,6 +8,9 @@ on:
       node_version:
         required: true
         type: string
+      ares_node_version:
+        required: true
+        type: string
       run_code_coverage:
         required: true
         type: string
@@ -30,6 +33,60 @@ permissions:
   checks: write
 
 jobs:
+  cp-ares-migration:
+    if: contains(fromJson(inputs.affected-packages), 'packages/cactus-plugin-ares-migration')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/configure-repo/
+        with:
+          node_version: ${{ inputs.ares_node_version }}
+          configure_desable: 'true'
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 #v1.9.1
+        with:
+          version: v1.9.0
+
+      - name: Build and lint Ares
+        working-directory: packages/cactus-plugin-ares-migration
+        run: |
+          yarn build
+          yarn exec tsc --project scripts/eval-bun/tsconfig.json --noEmit
+          yarn lint
+
+      - name: Run Solidity tests
+        working-directory: packages/cactus-plugin-ares-migration
+        run: yarn test:solidity
+
+      - name: Run unit tests
+        working-directory: packages/cactus-plugin-ares-migration
+        run: yarn test:unit
+
+      - name: Run integration tests on simulated ledgers and Anvil
+        working-directory: packages/cactus-plugin-ares-migration
+        run: |
+          "$HOME/.foundry/bin/anvil" --version
+          escrow_artifact=dist/foundry/out/AresEscrow.sol/AresEscrow.json
+          if [[ ! -s "$escrow_artifact" ]]; then
+            echo "::error::Missing compiled Ares escrow artifact: $escrow_artifact"
+            exit 1
+          fi
+          yarn test:integration --testPathIgnorePatterns=ares-besu-all-in-one
+
+      - name: Upload Ares Jest reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a #v7.0.1
+        with:
+          name: ares-migration-junit
+          path: packages/cactus-plugin-ares-migration/reports/junit/*.xml
+
   cp-copm:
     if: contains(fromJson(inputs.affected-packages), 'packages/cacti-plugin-copm-fabric') || contains(fromJson(inputs.affected-packages), 'packages/cacti-plugin-copm-corda') || contains(fromJson(inputs.affected-packages), 'packages/cacti-copm-test')
     uses: ./.github/workflows/workflow-copm.yaml

@@ -1,0 +1,29 @@
+{
+  "name": "ares-kv-contract",
+  "version": "1.0.0",
+  "description": "Ares migration KV namespace and escrow chaincode (besu<->fabric evaluation)",
+  "main": "dist/index.js",
+  "typings": "dist/index.d.ts",
+  "engines": {
+    "node": ">=12",
+    "npm": ">=5"
+  },
+  "scripts": {
+    "build": "tsc",
+    "build:watch": "tsc -w",
+    "test": "echo 'ares-kv: the escrow rules are tested by the plugin suite (ares-chaincode-escrow.test.ts); the contract wrapper needs the Fabric chaincode libraries'",
+    "start": "fabric-chaincode-node start"
+  },
+  "engineStrict": true,
+  "author": "Hyperledger Cacti Contributors",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "fabric-contract-api": "2.4.1",
+    "fabric-shim": "2.4.1",
+    "js-sha3": "0.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "18.11.9",
+    "typescript": "5.3.3"
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "main": "../dist/lib/main/typescript/view-model.js",
+  "types": "../dist/lib/main/typescript/view-model.d.ts"
+}

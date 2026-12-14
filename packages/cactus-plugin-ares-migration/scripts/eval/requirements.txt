@@ -1,0 +1,21 @@
+# The figures and extrapolation of the evaluation campaign
+# (scripts/eval/render-figures.py, render-tables.py, extrapolate.py):
+# matplotlib, numpy, and pillow pinned to exact versions in Python 3.14.6.
+# At the root of the repository, once:
+#
+#     python3 -m venv local/venv
+#     local/venv/bin/pip install -r packages/cactus-plugin-ares-migration/scripts/eval/requirements.txt
+#
+# `bun run scripts/eval-bun/eval.ts render` (or `yarn campaign:render`)
+# invokes the Python interpreter of that environment.
+contourpy==1.4.0
+cycler==0.12.1
+fonttools==4.69.1
+kiwisolver==1.5.1
+matplotlib==3.11.2
+numpy==2.5.5
+packaging==26.4
+pillow==13.0.0
+pyparsing==3.3.3
+python-dateutil==4.0.0
+tzdata==2026.6

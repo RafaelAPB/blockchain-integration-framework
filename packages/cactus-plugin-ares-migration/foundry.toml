@@ -1,0 +1,34 @@
+# Foundry project of the Ares migration plugin: builds the Solidity escrow
+# (src/main/typescript/contracts/AresEscrow.sol) and the plain store it is
+# measured against (AresPlainStore.sol), and tests the escrow against the
+# differential fixtures that the protocol core and the chaincode also read.
+#
+#   forge build      compile the contracts (artifacts under dist/foundry)
+#   forge test       run the escrow tests; the gas of a stage by cause is
+#                    printed with -vvvv
+#
+# The sources stay where the TypeScript toolchain expects them; only the
+# build output moves, into the git-ignored dist/ directory. The compiler is
+# the locally cached 0.8.20; the project has no dependency to fetch.
+[profile.default]
+src = "src/main/typescript/contracts"
+test = "src/test/solidity"
+script = "src/test/solidity"
+out = "dist/foundry/out"
+cache_path = "dist/foundry/cache"
+libs = []
+solc = "0.8.20"
+# Paris, not a later EVM: from Shanghai on, the compiler emits PUSH0, and the
+# Besu all-in-one test ledger of Hyperledger Cacti stops at London, so its
+# EVM rejects the bytecode. Paris adds no opcode to London, and the escrow
+# uses nothing that a later EVM introduced.
+evm_version = "paris"
+optimizer = true
+optimizer_runs = 200
+verbosity = 3
+# The gas suite measures call frames and adds transaction overhead itself.
+isolate = false
+# Its setup deploys an independent escrow for each measured call.
+gas_limit = 1500000000
+# The tests read the differential fixtures and nothing else.
+fs_permissions = [{ access = "read", path = "src/test/solidity/fixtures"}]

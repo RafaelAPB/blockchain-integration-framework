@@ -50,7 +50,8 @@
   "module": "dist/lib/main/typescript/index.js",
   "types": "dist/lib/main/typescript/index.d.ts",
   "files": [
-    "dist/*"
+    "dist/*",
+    "view-model"
   ],
   "scripts": {
     "codegen": "yarn run --top-level run-s 'codegen:*'",

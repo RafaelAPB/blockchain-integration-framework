@@ -1,0 +1,34 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "outDir": "./dist/lib/",
+    "declarationDir": "dist/lib",
+    "allowJs": false,
+    "rootDir": "./src",
+    "tsBuildInfoFile": "../../.build-cache/cactus-plugin-ares-migration.tsbuildinfo"
+  },
+  "files": [
+    "src/main/typescript/chaincode/ares-kv/chaincode-typescript/src/plan-digest.ts",
+    "src/main/typescript/chaincode/ares-kv/chaincode-typescript/src/escrow-rules.ts"
+  ],
+  "include": [
+    "./src",
+    "src/**/*.json"
+  ],
+  "exclude": [
+    "./dist/**/*",
+    "./src/main/typescript/chaincode"
+  ],
+  "references": [
+    {
+      "path": "../cactus-common/tsconfig.json"
+    },
+    {
+      "path": "../cactus-core-api/tsconfig.json"
+    },
+    {
+      "path": "../cactus-plugin-bungee-hermes/tsconfig.json"
+    }
+  ]
+}

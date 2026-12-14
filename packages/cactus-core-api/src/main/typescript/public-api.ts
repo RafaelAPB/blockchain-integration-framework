@@ -22,7 +22,9 @@ export { PluginFactory } from "./plugin/plugin-factory";
 export {
   ICactusPlugin,
   ICactusPluginOptions,
+  ICactusPluginWithShutdown,
   isICactusPlugin,
+  isICactusPluginWithShutdown,
 } from "./plugin/i-cactus-plugin";
 
 export { IPluginFactoryOptions } from "./i-plugin-factory-options";
