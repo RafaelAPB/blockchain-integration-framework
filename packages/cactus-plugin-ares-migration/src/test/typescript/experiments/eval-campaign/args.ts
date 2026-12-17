@@ -86,18 +86,19 @@ directory --report-dir names.
           [--experiment <${NUMBERS_IN_A_USAGE}|all>] [--ledger <${LEDGERS_IN_A_USAGE}>]
           [--chunk-minutes <n>] [--max-hours <h>] [--max-blocks <n>]
           [--max-batches <n>] [--workers <n>] [--cores <n>]
-          [--only <text>] [--remeasure <text>] [--max-load <n>] [--runs <n>]
+          [--only <text>] [--remeasure <text>] [--max-load <n>]
+          [--warmups <n>] [--runs <n>] [--confidence <level>]
           [--report-dir <dir>]
   render  checks what its steps need, then writes the tables under D/csv,
           the extrapolation, the figures and the tables of the paper
           [--report-dir <dir>] [--out-dir <dir>] [--skip-post-process]
-          [--python <interpreter>]
+          [--confidence <level>] [--python <interpreter>]
   report  prints, for every experiment asked for and every ledger, a
           markdown table of where its blocks stand: the blocks done, the
           blocks that remain and the time they are estimated at from their
           probes; it starts nothing and writes nothing
           [--experiment <${NUMBERS_IN_A_USAGE}|all>] [--ledger <${LEDGERS_IN_A_USAGE}>]
-          [--only <text>] [--runs <n>] [--report-dir <dir>]
+          [--only <text>] [--warmups <n>] [--runs <n>] [--report-dir <dir>]
   clean   lists the caches of states that anvil kept on the disk, under its
           directory by default and under the temporary directory of the
           system, and says what holds each; with --apply, stops the anvils
@@ -149,8 +150,13 @@ directory --report-dir names.
                              manifest; the number of logical processors of
                              the machine when left out. No run is skipped
                              and none is measured again for it
+  --warmups <n>              run, report: warm-up runs per cell before the
+                             measured runs (whole number >= 0); 1 when left out
   --runs <n>                 run, report: measured repetitions per cell
                              (positive whole number); 10 when left out
+  --confidence <level>       run, render: target confidence level in (0, 1)
+                             for intervals (0.95 when left out; outputs also
+                             report the exact confidence obtained from runs)
   --workers <n>              run: parallel worker processes running disjoint
                              blocks concurrently (positive whole number); 1
                              when left out
@@ -265,8 +271,12 @@ export interface RunOptions {
   readonly remeasure: string | undefined;
   /** The 1-minute load at or above which a measured run is noted; undefined for the number of logical processors. */
   readonly maxLoad: number | undefined;
+  /** Warm-up repetitions per cell; undefined for `CAMPAIGN.warmups` (1). */
+  readonly warmups?: number;
   /** Measured repetitions per cell; undefined for `CAMPAIGN.runs` (10). */
   readonly runs: number | undefined;
+  /** Target confidence level in (0, 1); undefined for `CAMPAIGN.confidence` (0.95). */
+  readonly confidence?: number;
   /** Optional disjoint parallel worker count (`>= 1`). */
   readonly workers?: number;
   /** Optional logical CPU core count (`>= 1`) allocated / pinned across workers. */
@@ -285,6 +295,7 @@ export interface ReportOptions {
   readonly experiment: number | "all" | undefined;
   readonly ledger: EvalLedger | undefined;
   readonly only: string | undefined;
+  readonly warmups?: number;
   readonly runs: number | undefined;
 }
 
@@ -304,6 +315,7 @@ export interface RenderOptions {
   readonly outDir: string | undefined;
   readonly skipPostProcess: boolean;
   readonly python: string | undefined;
+  readonly confidence?: number;
 }
 
 /** What all was asked for: the options of the three. */
@@ -321,7 +333,9 @@ export interface AllOptions {
   readonly only: string | undefined;
   readonly remeasure: string | undefined;
   readonly maxLoad: number | undefined;
+  readonly warmups?: number;
   readonly runs: number | undefined;
+  readonly confidence?: number;
   readonly workers?: number;
   readonly cores?: number;
   readonly maxBlocks?: number;
@@ -400,6 +414,28 @@ function positive(unit: string): Reader {
   };
 }
 
+/** A whole number of 0 or more, written with digits alone (`0`, `1`, `5`). */
+function nonNegativeInteger(unit: string): Reader {
+  return (value, option) => {
+    if (!/^(0|[1-9]\d*)$/.test(value)) {
+      throw new UsageError(
+        `${option} is a whole number of ${unit} >= 0, got ${value}`,
+      );
+    }
+    return Number(value);
+  };
+}
+
+/** A probability strictly between 0 and 1 (`0.95`, `0.9`). */
+const confidenceLevelReader: Reader = (value, option) => {
+  if (!/^0\.\d+$/.test(value) || Number(value) <= 0 || Number(value) >= 1) {
+    throw new UsageError(
+      `${option} is a confidence level in (0, 1) written as 0.95, got ${value}`,
+    );
+  }
+  return Number(value);
+};
+
 /** A whole number of 1 or more, written with digits alone (`3`, `20`). */
 function positiveInteger(unit: string): Reader {
   return (value, option) => {
@@ -456,9 +492,19 @@ const OPTIONS: readonly OptionSpec[] = [
   { name: "--remeasure", of: RUN, read: text },
   { name: "--max-load", of: RUN, read: notNegative },
   {
+    name: "--warmups",
+    of: ["run", "report", "all"],
+    read: nonNegativeInteger("warm-ups"),
+  },
+  {
     name: "--runs",
     of: ["run", "report", "all"],
     read: positiveInteger("runs"),
+  },
+  {
+    name: "--confidence",
+    of: ["run", "render", "all"],
+    read: confidenceLevelReader,
   },
   {
     name: "--workers",
@@ -581,6 +627,8 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         python: textOf("--python"),
       };
     case "run": {
+      const warmups = numberOrTextOf("--warmups") as number | undefined;
+      const confidence = numberOrTextOf("--confidence") as number | undefined;
       const workers = numberOrTextOf("--workers") as number | undefined;
       const cores = numberOrTextOf("--cores") as number | undefined;
       const maxBlocks = numberOrTextOf("--max-blocks") as number | undefined;
@@ -599,14 +647,17 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         only: textOf("--only"),
         remeasure: textOf("--remeasure"),
         maxLoad: numberOrTextOf("--max-load") as number | undefined,
+        ...(warmups === undefined ? {} : { warmups }),
         runs: numberOrTextOf("--runs") as number | undefined,
+        ...(confidence === undefined ? {} : { confidence }),
         ...(workers === undefined ? {} : { workers }),
         ...(cores === undefined ? {} : { cores }),
         ...(maxBlocks === undefined ? {} : { maxBlocks }),
         ...(maxBatches === undefined ? {} : { maxBatches }),
       };
     }
-    case "report":
+    case "report": {
+      const warmups = numberOrTextOf("--warmups") as number | undefined;
       return {
         help: false,
         command,
@@ -617,15 +668,18 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
           | undefined,
         ledger: textOf("--ledger") as EvalLedger | undefined,
         only: textOf("--only"),
+        ...(warmups === undefined ? {} : { warmups }),
         runs: numberOrTextOf("--runs") as number | undefined,
       };
+    }
     case "clean":
       return {
         help: false,
         command,
         apply: flagOf("--apply"),
       };
-    case "render":
+    case "render": {
+      const confidence = numberOrTextOf("--confidence") as number | undefined;
       return {
         help: false,
         command,
@@ -633,8 +687,12 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         outDir: textOf("--out-dir"),
         skipPostProcess: flagOf("--skip-post-process"),
         python: textOf("--python"),
+        ...(confidence === undefined ? {} : { confidence }),
       };
+    }
     case "all": {
+      const warmups = numberOrTextOf("--warmups") as number | undefined;
+      const confidence = numberOrTextOf("--confidence") as number | undefined;
       const workers = numberOrTextOf("--workers") as number | undefined;
       const cores = numberOrTextOf("--cores") as number | undefined;
       const maxBlocks = numberOrTextOf("--max-blocks") as number | undefined;
@@ -656,7 +714,9 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         only: textOf("--only"),
         remeasure: textOf("--remeasure"),
         maxLoad: numberOrTextOf("--max-load") as number | undefined,
+        ...(warmups === undefined ? {} : { warmups }),
         runs: numberOrTextOf("--runs") as number | undefined,
+        ...(confidence === undefined ? {} : { confidence }),
         ...(workers === undefined ? {} : { workers }),
         ...(cores === undefined ? {} : { cores }),
         ...(maxBlocks === undefined ? {} : { maxBlocks }),

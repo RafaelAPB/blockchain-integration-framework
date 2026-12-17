@@ -80,6 +80,7 @@ from typing import NamedTuple, Sequence
 # the repository ignores: the module is compiled in memory alone.
 sys.dont_write_bytecode = True
 
+import fit as fit_module  # noqa: E402
 from fit import (  # noqa: E402
     MINIMUM_SIZES,
     Fit,
@@ -230,7 +231,21 @@ DEFAULT_BEYOND = (2, 5, 10)
 
 # How the script is called, as it says so when an argument is refused
 # (argparse writes `usage: ` before it).
-USAGE = "extrapolate.py --report-dir <dir> [--beyond 2,5,10]"
+USAGE = "extrapolate.py --report-dir <dir> [--beyond 2,5,10] [--confidence 0.95]"
+
+
+def confidence_level(text: str) -> float:
+    try:
+        val = float(text)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a confidence level in (0, 1)"
+        ) from err
+    if not math.isfinite(val) or val <= 0.0 or val >= 1.0:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} must lie strictly between 0 and 1 (e.g. 0.95)"
+        )
+    return val
 
 
 class TableError(Exception):
@@ -280,6 +295,12 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
             "the multiples of the largest measured size at which a latency is "
             "predicted, separated by commas (default: 2,5,10)"
         ),
+    )
+    parser.add_argument(
+        "--confidence",
+        type=confidence_level,
+        default=0.95,
+        help="target confidence level in (0, 1) (default: 0.95)",
     )
     return parser.parse_args(argv)
 
@@ -933,6 +954,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # The directory as the scripts of the package name it (path.resolve of
     # Node): absolute and without `..`, with its symbolic links as they are.
     directory = Path(os.path.abspath(arguments.report_dir))
+    fit_module.CONFIDENCE = arguments.confidence
     runs_path = directory / CSV_DIRECTORY_NAME / RUNS_TABLE
     table_path = runs_path.with_name(EXTRAPOLATION_TABLE)
     try:

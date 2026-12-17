@@ -668,26 +668,33 @@ def median(values: Iterable[object]) -> float | None:
     return float(np.median(some)) if some.size else None
 
 
-def median_interval(
-    values: Iterable[object], level: float = INTERVAL_LEVEL
-) -> tuple[float, float] | None:
-    """The narrowest interval of the median, among those of two order statistics, whose coverage reaches the level.
-
-    The k-th and the (n + 1 - k)-th smallest values for the largest k whose
-    coverage reaches the level; the coverage is that of the sign test,
-    ``1 - 2 P(X <= k - 1)`` with X binomial of n and one half. None when even
-    the whole range falls short of the level, as it does under six runs.
-    """
+def median_interval_with_coverage(
+    values: Iterable[object], level: float | None = None
+) -> tuple[float, float, float] | None:
+    """The narrowest order-statistic interval of the median reaching `level`, or the full range [x_(1), x_(n)] with its exact obtained coverage when n >= 2 falls short of `level`; None only when n < 2."""
+    target = INTERVAL_LEVEL if level is None else level
     ordered = np.sort(finite(values))
     n = int(ordered.size)
-    best: tuple[float, float] | None = None
+    if n < 2:
+        return None
+    best: tuple[float, float, float] | None = None
     for k in range(1, (n + 1) // 2 + 1):
         below = sum(math.comb(n, at) for at in range(k))
         coverage = 1.0 - 2.0 * below / 2**n
-        if coverage < level:
+        if coverage < target:
             break
-        best = (float(ordered[k - 1]), float(ordered[n - k]))
-    return best
+        best = (float(ordered[k - 1]), float(ordered[n - k]), coverage)
+    if best is not None:
+        return best
+    return (float(ordered[0]), float(ordered[n - 1]), 1.0 - 2.0 / 2**n)
+
+
+def median_interval(
+    values: Iterable[object], level: float | None = None
+) -> tuple[float, float] | None:
+    """The obtained order-statistic interval (low, high) for n >= 2; None when n < 2."""
+    res = median_interval_with_coverage(values, level)
+    return None if res is None else (res[0], res[1])
 
 
 def coefficient_of_variation(values: Iterable[object]) -> float | None:
@@ -702,30 +709,29 @@ def coefficient_of_variation(values: Iterable[object]) -> float | None:
 
 
 class Stat(NamedTuple):
-    """What a panel draws of a sample: its median, its interval, how many values there are, and the coefficient of variation."""
+    """What a panel draws of a sample: its median, its obtained interval, how many values there are, the coefficient of variation, and the exact obtained confidence coverage."""
 
     median: float
-    # None when fewer than six runs were measured: no interval of theirs
-    # reaches the level.
     low: float | None
     high: float | None
     count: int
-    # None with fewer than two values, or when the mean is zero.
     cv: float | None
+    coverage: float | None = None
 
 
 def stats(values: Iterable[object]) -> Stat | None:
-    """The median of a sample with its interval and its coefficient of variation; none when the sample is empty."""
+    """The median of a sample with its obtained interval, exact coverage, and coefficient of variation; none when the sample is empty."""
     some = finite(values)
     if not some.size:
         return None
-    interval = median_interval(some)
+    interval = median_interval_with_coverage(some)
     return Stat(
         float(np.median(some)),
         None if interval is None else interval[0],
         None if interval is None else interval[1],
         int(some.size),
         coefficient_of_variation(some),
+        None if interval is None else interval[2],
     )
 
 

@@ -77,10 +77,29 @@ describe("Eval statistics: the interval of the median by order statistics", () =
     );
   });
 
-  test("five runs or fewer cover the median with less than 95 percent, even by their whole range", () => {
-    for (let n = 0; n <= 5; n += 1) {
-      expect(medianIntervalOf(shuffledOneTo(n))).toBeNull();
-    }
+  test("fewer than two runs hold no interval; two to five runs return [min, max] with exact obtained coverage", () => {
+    expect(medianIntervalOf([])).toBeNull();
+    expect(medianIntervalOf([7])).toBeNull();
+    expect(medianIntervalOf(shuffledOneTo(2))).toEqual({
+      low: 1,
+      high: 2,
+      coverage: 0.5,
+    });
+    expect(medianIntervalOf(shuffledOneTo(3))).toEqual({
+      low: 1,
+      high: 3,
+      coverage: 0.75,
+    });
+    expect(medianIntervalOf(shuffledOneTo(4))).toEqual({
+      low: 1,
+      high: 4,
+      coverage: 0.875,
+    });
+    expect(medianIntervalOf(shuffledOneTo(5))).toEqual({
+      low: 1,
+      high: 5,
+      coverage: 0.9375,
+    });
   });
 
   test("a lower level admits a narrower pair", () => {
@@ -138,7 +157,7 @@ describe("Eval statistics: the statistics of one figure", () => {
     });
   });
 
-  test("every number of the figure, for three runs", () => {
+  test("every number of the figure, for three runs, including the obtained 75% interval", () => {
     const figure = statisticsOf([3, 1, 2]);
     expect(figure.n).toBe(3);
     expect(figure.median).toBe(2);
@@ -146,7 +165,7 @@ describe("Eval statistics: the statistics of one figure", () => {
     expect(figure.max).toBe(3);
     expect(figure.mean).toBe(2);
     expect(figure.cv).toBeCloseTo(0.5, 12);
-    expect(figure.interval).toBeNull();
+    expect(figure.interval).toEqual({ low: 1, high: 3, coverage: 0.75 });
   });
 
   test("the interval appears with the sixth run", () => {

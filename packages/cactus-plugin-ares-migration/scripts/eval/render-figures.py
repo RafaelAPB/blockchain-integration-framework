@@ -99,6 +99,20 @@ def frame_names(text: str) -> tuple[str, ...]:
     return tuple(names)
 
 
+def confidence_level(text: str) -> float:
+    try:
+        val = float(text)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a confidence level in (0, 1)"
+        ) from err
+    if not math.isfinite(val) or val <= 0.0 or val >= 1.0:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} must lie strictly between 0 and 1 (e.g. 0.95)"
+        )
+    return val
+
+
 def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     """The arguments of the script. One that is unknown, missing or malformed is refused with the usage and the exit code 2."""
     parser = argparse.ArgumentParser(
@@ -131,6 +145,12 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         type=frame_names,
         default=tuple(frames.FRAMES),
         help="the frames to draw, separated by commas (default: every frame)",
+    )
+    parser.add_argument(
+        "--confidence",
+        type=confidence_level,
+        default=0.95,
+        help="target confidence level in (0, 1) (default: 0.95)",
     )
     return parser.parse_args(argv)
 
@@ -261,6 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as error:
         # argparse said the usage and the error: the exit code is its own.
         return int(error.code)
+    io.INTERVAL_LEVEL = arguments.confidence
     report_dir = Path(os.path.abspath(arguments.report_dir))
     tables = io.read_tables(report_dir)
     if not tables.any():

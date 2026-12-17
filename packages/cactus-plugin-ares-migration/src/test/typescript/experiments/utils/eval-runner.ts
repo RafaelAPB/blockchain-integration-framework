@@ -1453,6 +1453,9 @@ async function sweepCells(
     await context.cellRunner(cells, {
       runs,
       warmups,
+      ...(first.confidenceLevel === undefined
+        ? {}
+        : { confidenceLevel: first.confidenceLevel }),
       seed: first.seed,
       reportDir: context.reportDir,
       scenarioFactory: factory,
@@ -1749,11 +1752,15 @@ export interface RunChunkOptions {
    * is noted; the number of logical processors of the machine when omitted.
    */
   readonly maxLoad?: number;
+  /** Warm-up repetitions per cell, overriding `CAMPAIGN.warmups` when given (`>= 0`). */
+  readonly warmups?: number;
   /**
    * Measured repetitions per cell, overriding `CAMPAIGN.runs` when given
    * (positive integer >= 1).
    */
   readonly runs?: number;
+  /** Target confidence level in (0, 1), overriding `CAMPAIGN.confidence` (0.95) when given. */
+  readonly confidence?: number;
   /** Optional cap on blocks (cells) settled in this invocation (`>= 1`). */
   readonly maxBlocks?: number;
   /** Optional cap on sweep batches executed in this invocation (`>= 1`). */
@@ -1787,11 +1794,29 @@ export interface RunChunkOptions {
  */
 export async function runChunk(options: RunChunkOptions): Promise<ChunkReport> {
   if (
+    options.warmups !== undefined &&
+    (!Number.isInteger(options.warmups) || options.warmups < 0)
+  ) {
+    throw new Error(
+      `runChunk: warmups is a whole number >= 0, got ${String(options.warmups)}`,
+    );
+  }
+  if (
     options.runs !== undefined &&
     (!Number.isInteger(options.runs) || options.runs < 1)
   ) {
     throw new Error(
       `runChunk: runs is a whole number >= 1, got ${String(options.runs)}`,
+    );
+  }
+  if (
+    options.confidence !== undefined &&
+    (!Number.isFinite(options.confidence) ||
+      options.confidence <= 0 ||
+      options.confidence >= 1)
+  ) {
+    throw new Error(
+      `runChunk: confidence lies in (0, 1), got ${String(options.confidence)}`,
     );
   }
   if (
@@ -1814,7 +1839,12 @@ export async function runChunk(options: RunChunkOptions): Promise<ChunkReport> {
     typeof options.experiment === "number"
       ? experimentOf(options.experiment)
       : options.experiment;
-  const definition = withRuns(baseDefinition, options.runs);
+  const definition = withRuns(
+    baseDefinition,
+    options.runs,
+    options.warmups,
+    options.confidence,
+  );
   const chunkMinutes = options.chunkMinutes ?? DEFAULT_CHUNK_MINUTES;
   if (!Number.isFinite(chunkMinutes) || chunkMinutes <= 0) {
     throw new Error(
@@ -2266,8 +2296,12 @@ export interface RunnerArguments {
   readonly remeasure: string;
   /** The 1-minute load at or above which a measured run is noted; undefined for the number of logical processors of the machine. */
   readonly maxLoad: number | undefined;
+  /** Warm-up repetitions per cell; undefined for `CAMPAIGN.warmups`. */
+  readonly warmups?: number;
   /** Measured repetitions per cell; undefined for `CAMPAIGN.runs`. */
   readonly runs: number | undefined;
+  /** Target confidence level in (0, 1); undefined for `CAMPAIGN.confidence` (0.95). */
+  readonly confidence?: number;
   /** Optional cap on blocks (cells) settled in this invocation (`>= 1`). */
   readonly maxBlocks: number | undefined;
   /** Optional cap on sweep batches executed in this invocation (`>= 1`). */
@@ -2289,7 +2323,7 @@ export const RUNNER_USAGE = `usage: run-experiment.ts --experiment <${EXPERIMENT
   "|",
 )}> [--report-dir <dir>] [--chunk-minutes <n>] [--only <text>] [--ledger <${EVAL_LEDGERS.join(
   "|",
-)}>] [--remeasure <text>] [--max-load <n>] [--runs <n>] [--max-blocks <n>] [--max-batches <n>]`;
+)}>] [--remeasure <text>] [--max-load <n>] [--warmups <n>] [--runs <n>] [--confidence <level>] [--max-blocks <n>] [--max-batches <n>]`;
 
 /** The arguments the script takes besides the flags, in the order they are read: a flag and the value that follows it. */
 const RUNNER_FLAGS = [
@@ -2300,7 +2334,9 @@ const RUNNER_FLAGS = [
   "--ledger",
   "--remeasure",
   "--max-load",
+  "--warmups",
   "--runs",
+  "--confidence",
   "--max-blocks",
   "--max-batches",
 ] as const;
@@ -2355,11 +2391,32 @@ export function parseRunnerArguments(
       `${RUNNER_USAGE}\n\n--max-load is a number >= 0, written with digits as 12 or 0.5, got ${load ?? ""}`,
     );
   }
+  const warmupsArg = values.get("--warmups");
+  const warmups = warmupsArg === undefined ? undefined : Number(warmupsArg);
+  if (
+    warmupsArg !== undefined &&
+    (!/^(0|[1-9]\d*)$/.test(warmupsArg) || warmups! < 0)
+  ) {
+    throw new Error(
+      `${RUNNER_USAGE}\n\n--warmups is a whole number >= 0, got ${warmupsArg}`,
+    );
+  }
   const runsArg = values.get("--runs");
   const runs = runsArg === undefined ? undefined : Number(runsArg);
   if (runsArg !== undefined && (!/^[1-9]\d*$/.test(runsArg) || runs! < 1)) {
     throw new Error(
       `${RUNNER_USAGE}\n\n--runs is a whole number >= 1, got ${runsArg}`,
+    );
+  }
+  const confidenceArg = values.get("--confidence");
+  const confidence =
+    confidenceArg === undefined ? undefined : Number(confidenceArg);
+  if (
+    confidenceArg !== undefined &&
+    (!/^0\.\d+$/.test(confidenceArg) || confidence! <= 0 || confidence! >= 1)
+  ) {
+    throw new Error(
+      `${RUNNER_USAGE}\n\n--confidence lies in (0, 1), got ${confidenceArg}`,
     );
   }
   const maxBlocksArg = values.get("--max-blocks");
@@ -2392,7 +2449,9 @@ export function parseRunnerArguments(
     ledger: ledger === undefined ? undefined : (ledger as EvalLedger),
     remeasure: values.get("--remeasure") ?? "",
     maxLoad: load === undefined ? undefined : maxLoad,
+    ...(warmups === undefined ? {} : { warmups }),
     runs,
+    ...(confidence === undefined ? {} : { confidence }),
     maxBlocks,
     maxBatches,
   };

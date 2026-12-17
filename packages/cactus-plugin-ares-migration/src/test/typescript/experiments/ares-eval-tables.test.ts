@@ -99,7 +99,7 @@ const WRITTEN_BY =
 /** How the script says it is called, as it does when an argument is refused. */
 const USAGE =
   "usage: render-tables.py --report-dir <dir> " +
-  "[--out-dir <dir>] [--formats latex,markdown]";
+  "[--out-dir <dir>] [--formats latex,markdown] [--confidence 0.95]";
 
 /** The reason of an abort of the synthetic campaign, with a character of each kind that LaTeX reads as its own: an ampersand, a percent, a hash and an underscore. */
 const PLAN_REFUSED = "staging-refused:proof-invalid & plan 100% off #1_under";
@@ -1069,52 +1069,31 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     // gas shows a dash.
     expect(pipeRows(markdown)).toEqual([
       "| Ledger | Asset | Shape | Entries | Level | N/Q | Fault | Runs | Met (%) | Latency (ms) | Gas |",
-      "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 1/1 |  | 3 | 100.0 | 10.0 | -- |",
-      "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 3/3 |  | 3 | 100.0 | 20.0 | -- |",
-      "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 4/3 |  | 3 | 100.0 | 30.0 | -- |",
-      "| EVM–Fabric | token | 10 × 100 | 1,000 | digest | 4/3 |  | 5 | 100.0 | 30.0 | -- |",
+      "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 1/1 |  | 3 | 100.0 | 10.0 [10.0, 10.0] | -- |",
+      "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 3/3 |  | 3 | 100.0 | 20.0 [20.0, 20.0] | -- |",
+      "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 4/3 |  | 3 | 100.0 | 30.0 [30.0, 30.0] | -- |",
+      "| EVM–Fabric | token | 10 × 100 | 1,000 | digest | 4/3 |  | 5 | 100.0 | 30.0 [10.0, 50.0] | -- |",
       "| EVM–Fabric | oracle | 1,000 + 1 | 1,000 | packed | 4/3 |  | 20 | 100.0 | 10.5 [6.0, 15.0] | -- |",
       "| EVM–Fabric | oracle | 1,000 + 1 | 1,000 | packed | 4/3 | fabricated-value (1), wait 5 s | 20 | 0.0 | 100.0 [100.0, 100.0] | -- |",
-      "| EVM–EVM | token | 1 × 10 | 10 | full | 1/1 |  | 3 | 66.7 | 7.0 | 20,000 |",
-      "| EVM–EVM | oracle | 1,000 + 1 | 1,000 | packed digest | 4/3 |  | 4 | 75.0 | 50.0 | 181,000 |",
+      "| EVM–EVM | token | 1 × 10 | 10 | full | 1/1 |  | 3 | 66.7 | 7.0 [7.0, 7.0] | 20,000 |",
+      "| EVM–EVM | oracle | 1,000 + 1 | 1,000 | packed digest | 4/3 |  | 4 | 75.0 | 50.0 [50.0, 50.0] | 181,000 |",
     ]);
-    expect(
-      markdown
-        .split("\n")
-        .filter((line) => line !== "" && !line.startsWith("|"))
-        .slice(1),
-    ).toEqual([
-      expect.stringMatching(
-        /^The shape of the scope of a block is its contracts/,
-      ),
-      expect.stringMatching(
-        /^A block under a fault of the catalogue is meant to abort/,
-      ),
-      expect.stringMatching(
-        /^In brackets, the interval of the median: the two order statistics/,
-      ),
-      expect.stringMatching(
-        /^A median without its interval is that of fewer than six runs/,
-      ),
-      expect.stringMatching(
-        /^A dash in gas: a ledger that meters none, as the simulated pair\.$/,
-      ),
-    ]);
+    expect(markdown).toContain(
+      "In brackets, the order-statistic confidence interval of the median (target 95%; obtained 75.0% at 3 runs, 87.5% at 4 runs, 93.8% at 5 runs, 95.9% at 20 runs).",
+    );
 
-    // In LaTeX the thousands are separated by a comma in braces, a times is
-    // the sign of mathematics, and a percent is escaped in the head alone.
     const tex = written(out, "blocks.tex");
     expect(tex).toContain(
       String.raw`Level & $n$/$Q_e$ & Fault & Runs & Met (\%) & Latency (ms) & Gas \\`,
     );
     expect(tex).toContain(
-      String.raw`EVM--Fabric & token & 10 $\times$ 100 & 1{,}000 & packed & 1/1 &  & 3 & 100.0 & 10.0 & -- \\`,
+      String.raw`EVM--Fabric & token & 10 $\times$ 100 & 1{,}000 & packed & 1/1 &  & 3 & 100.0 & 10.0 [10.0, 10.0] & -- \\`,
     );
     expect(tex).toContain(
       String.raw`EVM--Fabric & oracle & 1{,}000 + 1 & 1{,}000 & packed & 4/3 &  & 20 & 100.0 & 10.5 [6.0, 15.0] & -- \\`,
     );
     expect(tex).toContain(
-      String.raw`EVM--EVM & oracle & 1{,}000 + 1 & 1{,}000 & packed digest & 4/3 &  & 4 & 75.0 & 50.0 & 181{,}000 \\`,
+      String.raw`EVM--EVM & oracle & 1{,}000 + 1 & 1{,}000 & packed digest & 4/3 &  & 4 & 75.0 & 50.0 [50.0, 50.0] & 181{,}000 \\`,
     );
     // The notes stand under the table, in a block as wide as the float.
     expect(tex).toContain(

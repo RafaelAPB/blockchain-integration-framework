@@ -45,7 +45,8 @@ import { ExperimentLevel, scopeEntriesOf } from "./utils/experiments";
 const EXTRAPOLATION_TABLE = "extrapolation.csv";
 
 /** How the script is called, as it says so when it refuses an argument. */
-const USAGE = "usage: extrapolate.py --report-dir <dir> [--beyond 2,5,10]";
+const USAGE =
+  "usage: extrapolate.py --report-dir <dir> [--beyond 2,5,10] [--confidence 0.95]";
 
 /** The multiples of the largest measured size the script predicts at when `--beyond` is left out. */
 const DEFAULT_BEYOND: readonly number[] = [2, 5, 10];

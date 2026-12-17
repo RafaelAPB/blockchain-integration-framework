@@ -40,6 +40,7 @@ import {
   startChild,
   watchSignals,
 } from "./process";
+import { HARDWARE_FILE } from "./hardware";
 import { SETUP_FILE } from "./setup";
 
 /** The script of the extrapolation, relative to the package. */
@@ -61,6 +62,7 @@ export const RENDER_TABLES_SCRIPT = "scripts/eval/render-tables.py";
 const NOT_A_REPORT: ReadonlySet<string> = new Set<string>([
   CAMPAIGN_STATE_FILE,
   SETUP_FILE,
+  HARDWARE_FILE,
   ...EXPERIMENTS.map((experiment) => stateFileName(experiment.number)),
 ]);
 
@@ -73,6 +75,7 @@ export interface RenderOptions {
   /** The interpreter of Python the entry points run with. */
   readonly python: string;
   readonly skipPostProcess: boolean;
+  readonly confidence?: number;
   /** How Node is started, before the script of the post-processing; Node as the package runs its scripts when omitted. */
   readonly node?: Launch;
   /** The clock, in milliseconds since the epoch; Date.now when omitted. */
@@ -134,7 +137,10 @@ function filesIn(directory: string): readonly string[] {
  */
 export function holdsSomethingToRender(reportDir: string): boolean {
   const reports = filesIn(reportDir).filter(
-    (name) => name.endsWith(".json") && !NOT_A_REPORT.has(name),
+    (name) =>
+      name.endsWith(".json") &&
+      !NOT_A_REPORT.has(name) &&
+      !/^experiment-\d+-worker-\d+-state\.json$/.test(name),
   );
   const tables = filesIn(path.join(reportDir, "csv")).filter((name) =>
     name.endsWith(".csv"),
@@ -182,6 +188,10 @@ export function filesChangedUnder(
 /** The steps of the rendering for one invocation, in the order they run. */
 export function stepsOf(options: RenderOptions): readonly Step[] {
   const out = options.outDir === undefined ? [] : ["--out-dir", options.outDir];
+  const conf =
+    options.confidence === undefined
+      ? []
+      : ["--confidence", String(options.confidence)];
   const withPython = (
     name: string,
     script: string,
@@ -200,7 +210,12 @@ export function stepsOf(options: RenderOptions): readonly Step[] {
           {
             name: "the post-processing",
             launch: options.node ?? NODE,
-            args: [POST_PROCESS_SCRIPT, "--report-dir", options.reportDir],
+            args: [
+              POST_PROCESS_SCRIPT,
+              "--report-dir",
+              options.reportDir,
+              ...conf,
+            ],
             script: POST_PROCESS_SCRIPT,
             withPython: false,
           },
@@ -208,16 +223,19 @@ export function stepsOf(options: RenderOptions): readonly Step[] {
     withPython("the extrapolation", EXTRAPOLATE_SCRIPT, [
       "--report-dir",
       options.reportDir,
+      ...conf,
     ]),
     withPython("the figures", RENDER_FIGURES_SCRIPT, [
       "--report-dir",
       options.reportDir,
       ...out,
+      ...conf,
     ]),
     withPython("the tables of the paper", RENDER_TABLES_SCRIPT, [
       "--report-dir",
       options.reportDir,
       ...out,
+      ...conf,
     ]),
   ];
 }

@@ -96,8 +96,22 @@ DEFAULT_FORMATS = "latex,markdown"
 # (argparse writes `usage: ` before it).
 USAGE = (
     "render-tables.py --report-dir <dir> "
-    "[--out-dir <dir>] [--formats latex,markdown]"
+    "[--out-dir <dir>] [--formats latex,markdown] [--confidence 0.95]"
 )
+
+
+def confidence_level(text: str) -> float:
+    try:
+        val = float(text)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a confidence level in (0, 1)"
+        ) from err
+    if not math.isfinite(val) or val <= 0.0 or val >= 1.0:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} must lie strictly between 0 and 1 (e.g. 0.95)"
+        )
+    return val
 
 
 def formats(text: str) -> tuple[str, ...]:
@@ -144,6 +158,12 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         default=tuple(WRITERS),
         help="the formats the tables are written in, separated by commas "
         f"(default: {DEFAULT_FORMATS})",
+    )
+    parser.add_argument(
+        "--confidence",
+        type=confidence_level,
+        default=0.95,
+        help="target confidence level in (0, 1) (default: 0.95)",
     )
     return parser.parse_args(argv)
 
@@ -240,6 +260,7 @@ def index(
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = parse_arguments(argv)
+    tables.INTERVAL_LEVEL = arguments.confidence
     # The directory as the scripts of the package name it (path.resolve of
     # Node): absolute and without `..`, with its symbolic links as they are.
     directory = Path(os.path.abspath(arguments.report_dir))

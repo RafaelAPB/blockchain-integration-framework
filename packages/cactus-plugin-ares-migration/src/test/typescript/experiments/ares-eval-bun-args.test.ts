@@ -552,7 +552,7 @@ describe("The arguments of the command", () => {
   });
 
   describe("parallelism, core, block, and batch options & usage", () => {
-    it("reads --workers, --cores, --max-blocks, and --max-batches on run and all", () => {
+    it("reads --workers, --cores, --max-blocks, --max-batches, --warmups, --runs, and --confidence", () => {
       expect(
         args.parseArguments([
           "run",
@@ -566,6 +566,12 @@ describe("The arguments of the command", () => {
           "12",
           "--max-batches",
           "3",
+          "--warmups",
+          "0",
+          "--runs",
+          "5",
+          "--confidence",
+          "0.9",
         ]),
       ).toMatchObject({
         command: "run",
@@ -574,6 +580,22 @@ describe("The arguments of the command", () => {
         cores: 16,
         maxBlocks: 12,
         maxBatches: 3,
+        warmups: 0,
+        runs: 5,
+        confidence: 0.9,
+      });
+      expect(
+        args.parseArguments([
+          "render",
+          "--report-dir",
+          "/tmp/r",
+          "--confidence",
+          "0.95",
+        ]),
+      ).toMatchObject({
+        command: "render",
+        reportDir: "/tmp/r",
+        confidence: 0.95,
       });
       expect(
         args.parseArguments([
@@ -586,6 +608,10 @@ describe("The arguments of the command", () => {
           "5",
           "--max-batches",
           "1",
+          "--warmups",
+          "2",
+          "--confidence",
+          "0.99",
         ]),
       ).toMatchObject({
         command: "all",
@@ -593,10 +619,12 @@ describe("The arguments of the command", () => {
         cores: 4,
         maxBlocks: 5,
         maxBatches: 1,
+        warmups: 2,
+        confidence: 0.99,
       });
     });
 
-    it("refuses invalid values of --workers, --cores, --max-blocks, and --max-batches", () => {
+    it("refuses invalid values of --workers, --cores, --max-blocks, --max-batches, --warmups, and --confidence", () => {
       expect(reasonOf(["run", "--workers", "0"])).toBe(
         "--workers is a whole number of workers >= 1, got 0",
       );
@@ -608,6 +636,12 @@ describe("The arguments of the command", () => {
       );
       expect(reasonOf(["run", "--max-batches", "-1"])).toBe(
         "--max-batches is a whole number of batches >= 1, got -1",
+      );
+      expect(reasonOf(["run", "--warmups", "-1"])).toBe(
+        "--warmups is a whole number of warm-ups >= 0, got -1",
+      );
+      expect(reasonOf(["run", "--confidence", "1.0"])).toBe(
+        "--confidence is a confidence level in (0, 1) written as 0.95, got 1.0",
       );
     });
 

@@ -865,9 +865,9 @@ yarn campaign:clean --apply
 | Subcommand | What it does | Options |
 |---|---|---|
 | `setup` | Checks what the campaign needs and reports it; makes the directory of the reports and writes `setup.json` there | `--report-dir`, `--install`, `--smoke`, `--python` |
-| `run` | Runs the experiments chunk after chunk, until every experiment asked for is settled | `--report-dir`, `--experiment`, `--ledger`, `--chunk-minutes`, `--max-hours`, `--max-blocks`, `--max-batches`, `--workers`, `--cores`, `--only`, `--remeasure`, `--max-load`, `--runs` |
-| `render` | Writes the tables of CSV, the extrapolation, the figures and the tables of the paper | `--report-dir`, `--out-dir`, `--skip-post-process`, `--python` |
-| `report` | Prints, per experiment and per ledger, a markdown table of where its blocks stand: the blocks done, those that remain and the time they are estimated at from their probes; it starts nothing | `--report-dir`, `--experiment`, `--ledger`, `--only`, `--runs` |
+| `run` | Runs the experiments chunk after chunk, until every experiment asked for is settled | `--report-dir`, `--experiment`, `--ledger`, `--chunk-minutes`, `--max-hours`, `--max-blocks`, `--max-batches`, `--workers`, `--cores`, `--only`, `--remeasure`, `--max-load`, `--warmups`, `--runs`, `--confidence` |
+| `render` | Writes the tables of CSV, the extrapolation, the figures and the tables of the paper | `--report-dir`, `--out-dir`, `--skip-post-process`, `--confidence`, `--python` |
+| `report` | Prints, per experiment and per ledger, a markdown table of where its blocks stand: the blocks done, those that remain and the time they are estimated at from their probes; it starts nothing | `--report-dir`, `--experiment`, `--ledger`, `--only`, `--warmups`, `--runs` |
 | `clean` | Lists the caches of states that anvil kept on the disk, under its directory by default and under the temporary directory of the system, and says what holds each; with `--apply`, stops the anvils of the package whose parent is gone and removes the directories that no anvil holds | `--apply` |
 | `all` | `setup`, then `run`, then `render` | the options of the three |
 
@@ -879,6 +879,8 @@ The table of `setup` names that Node: through Yarn it is the Node of Yarn, and t
 A campaign keeps one Node from its first block to its last; the manifest of each block records it.
 The command starts one chunk after the other and reads the state of each experiment between two chunks, so an invocation that was stopped is taken up where it stopped.
 A block that fails does not stop the others: it is tried once more at the end.
+`--warmups <n>` (default `1`), `--runs <n>` (default `10`), and `--confidence <level>` (default `0.95`) configure the per-block warm-up count, measured repetition count, and target confidence level (also settable via `ARES_WARMUPS`, `ARES_RUNS`, and `ARES_CONFIDENCE` in Docker).
+Because order-statistic confidence intervals over `n` finite runs have discrete binomial coverage `1 - 2 * sum_{i=0}^{k-1} C(n, i) / 2^n`, every output (`<block>.json`, `csv/cells.csv`, `csv/exit.csv`, `tables/*.{md,tex}`, and `figures/`) reports the **actual interval and exact confidence obtained from the runs**: with the default `1` warm-up and `10` measured runs at target `0.95`, the interval is `[X_(2), X_(9)]` (2nd and 9th sorted runs) with exact coverage `1002/1024 = 97.85%`; when fewer than 6 runs are available (e.g. `3` runs -> `75.0%`, `4` runs -> `87.5%`, `5` runs -> `93.75%`), `[X_(1), X_(n)]` is still emitted alongside its exact obtained coverage rather than discarded.
 `--max-hours` bounds one invocation by wall-clock hours, `--max-blocks <n>` caps how many blocks (cells) settle in one invocation, and `--max-batches <n>` caps how many chunk batches execute in one invocation; when any budget is reached while selected blocks remain, the command exits with `4` and resumes from the saved state when repeated.
 `--workers <n>` (`>= 1`, default `1`) partitions pending blocks across `n` parallel worker processes and merges their reports, manifests, operation logs, `registry.jsonl`, and `experiment-<k>-state.json` back into `D`.
 `--cores <n>` (`>= 1`) selects up to `n` calibrated logical processors (fastest cores first on hybrid CPUs), pinning the runner via `taskset` on Linux/WSL 2 and splitting those cores disjointly across `--workers`.
@@ -1112,7 +1114,7 @@ Every binary and library version in `eval-runner.Dockerfile`, `setup.ts`, `found
 | Foundry (`forge`, `anvil`) | `1.5.1` (`$HOME/.foundry/bin` and `PATH`) | `eval-runner.Dockerfile` (`FOUNDRY_VERSION`), `src/test/typescript/utils/local-evm-node.ts` |
 | Solidity compiler | `0.8.20` (`evm_version = "paris"`, `optimizer = true`, `optimizer_runs = 200`, `isolate = false`) | `foundry.toml` |
 | Python & plotting stack | `3.14.6` (`matplotlib==3.11.2`, `numpy==2.5.5`, `pillow==13.0.0`) | `scripts/eval/requirements.txt` |
-| Per-block schedule | `SEED=1`, `1` warm-up run + `10` measured runs (or `--runs <n>`) + `1` invariant-checked twin run | `CAMPAIGN` in `src/test/typescript/experiments/utils/experiments.ts` |
+| Per-block schedule & CI | `SEED=1`, `--warmups 1` + `--runs 10` + `1` invariant-checked twin run; `--confidence 0.95` target (`[X_(2), X_(9)]` = `97.85%` exact coverage at `n=10`, with obtained intervals & coverage emitted for any `n >= 2`) | `CAMPAIGN` in `src/test/typescript/experiments/utils/experiments.ts`, `MEDIAN_INTERVAL_LEVEL` in `eval-statistics.ts` |
 | Gas & USD reference constants | `0.061 gwei` per gas, `1,437 USD` per ETH (read on Etherscan at 09:16 UTC) | `GAS_PRICE_GWEI`, `ETH_USD` in `src/test/typescript/experiments/utils/eval-csv.ts` |
 
 ### Deterministic vs. hardware-dependent measurements

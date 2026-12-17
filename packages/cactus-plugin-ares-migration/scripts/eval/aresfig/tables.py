@@ -106,11 +106,13 @@ ENTRY_POINTS = (
 DAGGER = "†"
 DOUBLE_DAGGER = "‡"
 
+# Target confidence level for order-statistic and OLS intervals (default 95%).
+INTERVAL_LEVEL = 0.95
+
 # What the bracket beside a median holds.
 INTERVAL_NOTE = (
-    "In brackets, the interval of the median: the two order statistics of "
-    "the runs whose coverage reaches 95 percent, which with twenty runs are "
-    "the 6th and the 15th of the sorted runs."
+    "In brackets, the order-statistic confidence interval of the median "
+    "obtained from the measured runs."
 )
 
 # The files of CSV the tables read.
@@ -421,24 +423,52 @@ def median(values: Sequence[float]) -> float | None:
     return statistics.median(values) if values else None
 
 
-def median_interval(values: Sequence[float]) -> tuple[float, float] | None:
-    """The narrowest interval of the median, among those of two order statistics, whose coverage reaches 95 percent.
+def median_interval_coverage(count: int, level: float | None = None) -> float | None:
+    """Exact binomial coverage obtained for `count` runs under target `level`."""
+    if count < 2:
+        return None
+    target = INTERVAL_LEVEL if level is None else level
+    best_cov: float | None = None
+    for k in range(1, (count + 1) // 2 + 1):
+        cov = 1.0 - 2.0 * sum(math.comb(count, i) for i in range(k)) / 2**count
+        if cov < target:
+            break
+        best_cov = cov
+    return best_cov if best_cov is not None else (1.0 - 2.0 / 2**count)
 
-    The k-th and the (n + 1 - k)-th smallest values for the largest k whose
-    coverage reaches the level; the coverage is that of the sign test,
-    1 - 2 P(X <= k - 1) with X binomial of n and one half. With twenty runs
-    the interval is the 6th and the 15th. None when even the whole range
-    falls short of the level, as it does under six runs.
-    """
+
+def interval_note_for_counts(counts: Iterable[int]) -> str:
+    """Describes the target confidence and the exact coverage obtained across the run counts present in the table."""
+    valid = sorted({c for c in counts if c >= 2})
+    target_pct = f"{INTERVAL_LEVEL * 100:g}%"
+    if not valid:
+        return INTERVAL_NOTE
+    parts = [
+        f"{median_interval_coverage(c, INTERVAL_LEVEL) * 100:.1f}% at {c} runs"  # type: ignore[operator]
+        for c in valid
+    ]
+    return (
+        f"In brackets, the order-statistic confidence interval of the median "
+        f"(target {target_pct}; obtained {', '.join(parts)})."
+    )
+
+
+def median_interval(
+    values: Sequence[float], level: float | None = None
+) -> tuple[float, float] | None:
+    """The narrowest order-statistic interval of the median reaching `level`, or the full range [x_(1), x_(n)] when n >= 2 falls short of `level`; None only when n < 2."""
+    target = INTERVAL_LEVEL if level is None else level
     ordered = sorted(values)
     count = len(ordered)
+    if count < 2:
+        return None
     best: tuple[float, float] | None = None
     for k in range(1, (count + 1) // 2 + 1):
         coverage = 1.0 - 2.0 * sum(math.comb(count, i) for i in range(k)) / 2**count
-        if coverage < 0.95:
+        if coverage < target:
             break
         best = (ordered[k - 1], ordered[count - k])
-    return best
+    return best if best is not None else (ordered[0], ordered[count - 1])
 
 
 def of(
@@ -537,8 +567,7 @@ FAULT_NOTE = (
     "post-conditions, and what its runs must show is in the table of the exit."
 )
 NO_INTERVAL_NOTE = (
-    "A median without its interval is that of fewer than six runs: no "
-    "interval of theirs reaches 95 percent."
+    "A median without its interval is that of a single run."
 )
 NO_GAS_NOTE = "A dash in gas: a ledger that meters none, as the simulated pair."
 
@@ -662,7 +691,15 @@ def cells_table(runs: Csv, cells: Csv) -> Table | Skipped:
     if any(cell["fault"] for cell, _ in listed):
         notes.append(Note("", FAULT_NOTE))
     if has_interval(part):
-        notes.append(Note("", INTERVAL_NOTE))
+        notes.append(
+            Note(
+                "",
+                interval_note_for_counts(
+                    len([r for r in mine_rows if number(r["totalMs"]) is not None])
+                    for _, mine_rows in listed
+                ),
+            )
+        )
     if lacks_interval(part):
         notes.append(Note("", NO_INTERVAL_NOTE))
     if no_gas:
@@ -955,7 +992,12 @@ def exit_table(exits: Csv) -> Table | Skipped:
     )
     notes: list[Note] = []
     if has_interval(time_part):
-        notes.append(Note("", INTERVAL_NOTE))
+        notes.append(
+            Note(
+                "",
+                interval_note_for_counts(whole(row["runs"]) for row in rows),
+            )
+        )
     if not_saw:
         notes.append(Note(DAGGER, NOT_SAW_NOTE))
     if no_outcome:

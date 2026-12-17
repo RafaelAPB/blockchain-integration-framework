@@ -2678,15 +2678,18 @@ def _exit_rows(table: io.Table) -> list[ExitRow]:
 
 
 def _exit_stat(numbers: Mapping[str, np.ndarray], name: str, at: int, runs: float) -> io.Stat:
-    """The time of an event over the runs of a block, with its interval where the table holds one."""
+    """The time of an event over the runs of a block, with its interval and obtained confidence where the table holds them."""
     median = numbers[f"{name}MsMedian"][at]
     low, high = numbers[f"{name}MsLow"][at], numbers[f"{name}MsHigh"][at]
+    conf_col = f"{name}MsConfidence"
+    cov = numbers[conf_col][at] if conf_col in numbers else math.nan
     return io.Stat(
         median,
         None if math.isnan(low) else float(low),
         None if math.isnan(high) else float(high),
         int(runs),
         None,
+        None if math.isnan(cov) else float(cov),
     )
 
 

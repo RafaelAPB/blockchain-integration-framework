@@ -30,7 +30,11 @@ async function main(): Promise<void> {
   });
   process.stdout.write(
     formatTablesSummary(
-      await writeCsvTables({ reportDir: args.reportDir, only: args.only }),
+      await writeCsvTables({
+        reportDir: args.reportDir,
+        only: args.only,
+        confidence: args.confidence,
+      }),
     ),
   );
 }

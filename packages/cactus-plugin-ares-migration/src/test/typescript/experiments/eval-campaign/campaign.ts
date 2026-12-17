@@ -174,8 +174,12 @@ export interface ChunkRequest {
   readonly remeasure?: string;
   /** The 1-minute load at or above which a measured run is noted. */
   readonly maxLoad?: number;
+  /** Warm-up repetitions per cell; `CAMPAIGN.warmups` when omitted. */
+  readonly warmups?: number;
   /** Measured repetitions per cell; `CAMPAIGN.runs` when omitted. */
   readonly runs?: number;
+  /** Target confidence level in (0, 1); `CAMPAIGN.confidence` when omitted. */
+  readonly confidence?: number;
   /** Optional cap on blocks (cells) settled in this chunk (`>= 1`). */
   readonly maxBlocks?: number;
   /** Optional cap on sweep batches in this chunk (`>= 1`). */
@@ -185,8 +189,8 @@ export interface ChunkRequest {
 
 /**
  * The arguments of the runner for one chunk. The selection is the same for
- * every chunk of an invocation; --remeasure, --max-load, --runs, --max-blocks
- * and --max-batches are passed on when they were asked for.
+ * every chunk of an invocation; --remeasure, --max-load, --warmups, --runs,
+ * --confidence, --max-blocks and --max-batches are passed on when asked for.
  */
 export function chunkArguments(request: ChunkRequest): readonly string[] {
   return [
@@ -204,7 +208,13 @@ export function chunkArguments(request: ChunkRequest): readonly string[] {
     ...(request.maxLoad === undefined
       ? []
       : ["--max-load", String(request.maxLoad)]),
+    ...(request.warmups === undefined
+      ? []
+      : ["--warmups", String(request.warmups)]),
     ...(request.runs === undefined ? [] : ["--runs", String(request.runs)]),
+    ...(request.confidence === undefined
+      ? []
+      : ["--confidence", String(request.confidence)]),
     ...(request.maxBlocks === undefined
       ? []
       : ["--max-blocks", String(request.maxBlocks)]),
@@ -235,11 +245,18 @@ export function selectionsAskedFor(
   ledger: EvalLedger | undefined,
   only: string | undefined,
   runs?: number,
+  warmups?: number,
+  confidence?: number,
 ): readonly Selection[] {
   return [...experiments]
     .sort((left, right) => left - right)
     .map((number) => {
-      const definition = withRuns(experimentOf(number), runs);
+      const definition = withRuns(
+        experimentOf(number),
+        runs,
+        warmups,
+        confidence,
+      );
       const cells = selectCells(definition, { ledger, only });
       assertDistinctNames(cells);
       return { experiment: number, title: definition.title, cells };
@@ -493,8 +510,12 @@ export interface CampaignOptions {
   readonly remeasure?: string;
   /** The 1-minute load at or above which a measured run is noted; the number of logical processors of the machine when undefined. */
   readonly maxLoad?: number;
+  /** Warm-up repetitions per cell; `CAMPAIGN.warmups` when undefined. */
+  readonly warmups?: number;
   /** Measured repetitions per cell; `CAMPAIGN.runs` when undefined. */
   readonly runs?: number;
+  /** Target confidence level in (0, 1); `CAMPAIGN.confidence` when undefined. */
+  readonly confidence?: number;
   /** Optional disjoint parallel workers (`>= 1`). */
   readonly workers?: number;
   /** Optional logical CPU core count (`>= 1`) allocated / pinned across workers. */
@@ -662,6 +683,8 @@ export async function runCampaign(
       options.ledger,
       options.only,
       options.runs,
+      options.warmups,
+      options.confidence,
     );
     const pendingCells = selections.flatMap((s) => {
       const state = readState(
@@ -772,6 +795,8 @@ export async function runCampaign(
     options.ledger,
     options.only,
     options.runs,
+    options.warmups,
+    options.confidence,
   );
   if (selections.length === 0) {
     throw new Error("no experiment was asked for");
@@ -780,7 +805,12 @@ export async function runCampaign(
     throw nothingSelected(selections, options.ledger, options.only);
   }
   const definitions = selections.map((selection) =>
-    withRuns(experimentOf(selection.experiment), options.runs),
+    withRuns(
+      experimentOf(selection.experiment),
+      options.runs,
+      options.warmups,
+      options.confidence,
+    ),
   );
   const cellsOf = new Map(
     selections.map((selection) => [selection.experiment, selection.cells]),
@@ -792,10 +822,18 @@ export async function runCampaign(
       ? []
       : selections
           .filter(({ experiment, cells }) =>
-            selectCells(withRuns(experimentOf(experiment), options.runs), {
-              ledger: options.ledger,
-              only: remeasureText,
-            }).some((cell) => cells.includes(cell)),
+            selectCells(
+              withRuns(
+                experimentOf(experiment),
+                options.runs,
+                options.warmups,
+                options.confidence,
+              ),
+              {
+                ledger: options.ledger,
+                only: remeasureText,
+              },
+            ).some((cell) => cells.includes(cell)),
           )
           .map(({ experiment }) => experiment),
   );
@@ -838,7 +876,12 @@ export async function runCampaign(
   const refresh = (experiment: number): void => {
     const held = entryOf(experiment);
     const counts = countsOf(
-      withRuns(experimentOf(experiment), options.runs),
+      withRuns(
+        experimentOf(experiment),
+        options.runs,
+        options.warmups,
+        options.confidence,
+      ),
       readState(runnerStateFile(experiment), experiment),
       cellsOf.get(experiment) ?? [],
     );
@@ -859,7 +902,13 @@ export async function runCampaign(
     ...(options.ledger === undefined ? [] : [`--ledger ${options.ledger}`]),
     `--chunk-minutes ${String(chunkMinutes)}`,
     ...(options.only === undefined ? [] : [`--only ${options.only}`]),
+    ...(options.warmups === undefined
+      ? []
+      : [`--warmups ${String(options.warmups)}`]),
     ...(options.runs === undefined ? [] : [`--runs ${String(options.runs)}`]),
+    ...(options.confidence === undefined
+      ? []
+      : [`--confidence ${String(options.confidence)}`]),
     ...(options.workers === undefined
       ? []
       : [`--workers ${String(options.workers)}`]),
@@ -1077,7 +1126,9 @@ export async function runCampaign(
         only: options.only,
         remeasure,
         maxLoad: options.maxLoad,
+        warmups: options.warmups,
         runs: options.runs,
+        confidence: options.confidence,
         maxBlocks: remainingBlocks,
         reportDir,
       });
@@ -1668,6 +1719,8 @@ export interface StandingOptions {
   readonly reportDir: string;
   readonly ledger: EvalLedger | undefined;
   readonly only: string | undefined;
+  /** Warm-up repetitions per cell; `CAMPAIGN.warmups` when undefined. */
+  readonly warmups?: number;
   /** Measured repetitions per cell; `CAMPAIGN.runs` when undefined. */
   readonly runs?: number;
 }
@@ -1683,7 +1736,11 @@ export function reportStanding(options: StandingOptions): string {
   const experiments = (
     options.experiments ?? EXPERIMENTS.map((entry) => entry.number)
   ).map((number) => {
-    const definition = withRuns(experimentOf(number), options.runs);
+    const definition = withRuns(
+      experimentOf(number),
+      options.runs,
+      options.warmups,
+    );
     const selected = selectCells(definition, {
       ledger: options.ledger,
       only: options.only,

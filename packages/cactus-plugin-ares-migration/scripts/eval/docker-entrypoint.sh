@@ -7,7 +7,9 @@
 #
 #   ARES_EXPERIMENTS  experiment number (`1`..`4`), `all`, or comma-separated
 #                     list such as `1,2,3` (empty = CLI default)
-#   ARES_RUNS         measured repetitions per block, e.g. `3` or `10`
+#   ARES_WARMUPS      warm-up runs per block, e.g. `1` (default) or `0`
+#   ARES_RUNS         measured repetitions per block, e.g. `10` (default) or `20`
+#   ARES_CONFIDENCE   target confidence level in (0, 1), e.g. `0.95` (default)
 #   ARES_LEDGER       optional default ledger (`simulated` or `node`)
 #   ARES_REPORT_DIR   optional default `--report-dir`
 #   ARES_WORKERS      optional parallel worker count (`--workers <n>`)
@@ -50,10 +52,16 @@ case "$SUBCOMMAND" in
     if [ -n "${ARES_LEDGER:-}" ] && ! has_flag "--ledger" "$@"; then
       EXTRA_ARGS+=("--ledger" "${ARES_LEDGER}")
     fi
+    if [ -n "${ARES_WARMUPS:-}" ] && ! has_flag "--warmups" "$@"; then
+      EXTRA_ARGS+=("--warmups" "${ARES_WARMUPS}")
+    fi
     if [ -n "${ARES_RUNS:-}" ] && ! has_flag "--runs" "$@"; then
       EXTRA_ARGS+=("--runs" "${ARES_RUNS}")
     fi
     if [ "$SUBCOMMAND" != "report" ]; then
+      if [ -n "${ARES_CONFIDENCE:-}" ] && ! has_flag "--confidence" "$@"; then
+        EXTRA_ARGS+=("--confidence" "${ARES_CONFIDENCE}")
+      fi
       if [ -n "${ARES_WORKERS:-}" ] && ! has_flag "--workers" "$@"; then
         EXTRA_ARGS+=("--workers" "${ARES_WORKERS}")
       fi
@@ -87,6 +95,9 @@ case "$SUBCOMMAND" in
     EXTRA_ARGS=()
     if [ -n "${ARES_REPORT_DIR:-}" ] && ! has_flag "--report-dir" "$@"; then
       EXTRA_ARGS+=("--report-dir" "${ARES_REPORT_DIR}")
+    fi
+    if [ "$SUBCOMMAND" = "render" ] && [ -n "${ARES_CONFIDENCE:-}" ] && ! has_flag "--confidence" "$@"; then
+      EXTRA_ARGS+=("--confidence" "${ARES_CONFIDENCE}")
     fi
     exec bun run scripts/eval-bun/eval.ts "$SUBCOMMAND" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"
     ;;

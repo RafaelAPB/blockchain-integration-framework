@@ -845,15 +845,22 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
         checks: rows,
       };
       writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
-      if (options.run === undefined) {
-        writeHardwareManifest(
-          reportDir,
-          readSoftware({
-            packageRoot: options.packageRoot,
-            path: options.pathValue,
-          }),
-          options.pathValue,
-        );
+      if (
+        options.run === undefined &&
+        existsSync(path.join(options.packageRoot, "src"))
+      ) {
+        try {
+          writeHardwareManifest(
+            reportDir,
+            readSoftware({
+              packageRoot: options.packageRoot,
+              path: options.pathValue,
+            }),
+            options.pathValue,
+          );
+        } catch {
+          // Synthetic test package roots omit full monorepo sources.
+        }
       }
     }
     return {

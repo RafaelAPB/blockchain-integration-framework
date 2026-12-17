@@ -44,6 +44,8 @@ export const CAMPAIGN = {
   warmups: 1,
   /** Measured runs of every cell: the one run count of the grids. */
   runs: 10,
+  /** Target confidence level for intervals (0.95 = 95%). */
+  confidence: 0.95,
   /** The seed of the order in which the runs execute. */
   seed: 1,
   /** The committee of a cell whose grid says none: four members, the smallest that tolerates one faulty member under 3f + 1. */
@@ -662,20 +664,33 @@ export function experimentOf(number: number): ExperimentDefinition {
 }
 
 /**
- * Returns an experiment definition whose cells ask for `runs` measured
- * repetitions instead of `CAMPAIGN.runs`; unchanged when `runs` is omitted
- * or already matches every cell.
+ * Returns an experiment definition whose cells apply optional `runs`,
+ * `warmups`, and `confidenceLevel` overrides over `CAMPAIGN`; unchanged
+ * when all are omitted or already match every cell.
  */
 export function withRuns(
   definition: ExperimentDefinition,
   runs: number | undefined,
+  warmups?: number,
+  confidenceLevel?: number,
 ): ExperimentDefinition {
-  if (runs === undefined || definition.cells.every((c) => c.runs === runs)) {
+  if (
+    (runs === undefined || definition.cells.every((c) => c.runs === runs)) &&
+    (warmups === undefined ||
+      definition.cells.every((c) => c.warmups === warmups)) &&
+    (confidenceLevel === undefined ||
+      definition.cells.every((c) => c.confidenceLevel === confidenceLevel))
+  ) {
     return definition;
   }
   return {
     ...definition,
-    cells: definition.cells.map((cell) => ({ ...cell, runs })),
+    cells: definition.cells.map((cell) => ({
+      ...cell,
+      ...(runs === undefined ? {} : { runs }),
+      ...(warmups === undefined ? {} : { warmups }),
+      ...(confidenceLevel === undefined ? {} : { confidenceLevel }),
+    })),
   };
 }
 

@@ -60,7 +60,12 @@ import {
   EvalLedger,
   evalReportFileName,
 } from "./eval-reporter";
-import { medianIntervalOf, medianOf, percentileOf } from "./eval-statistics";
+import {
+  MEDIAN_INTERVAL_LEVEL,
+  medianIntervalOf,
+  medianOf,
+  percentileOf,
+} from "./eval-statistics";
 import { streamLines } from "./json-lines";
 
 /** One measured run of a cell, as a report holds it. */
@@ -413,6 +418,7 @@ export const CELLS_COLUMNS = [
   "committeeSize",
   "quorumSize",
   "fault",
+  "warmups",
   "runs",
   "committedRuns",
   "abortedRuns",
@@ -421,6 +427,11 @@ export const CELLS_COLUMNS = [
   "postConditionsHoldRuns",
   "postConditionsShare",
   "guardrail",
+  "totalMsMedian",
+  "totalMsLow",
+  "totalMsHigh",
+  "targetConfidence",
+  "achievedConfidence",
 ] as const;
 
 /** The percentile, in the tables, of the figures that vary between runs. */
@@ -468,17 +479,21 @@ export const EXIT_COLUMNS = [
   "detectionMsMedian",
   "detectionMsLow",
   "detectionMsHigh",
+  "detectionMsConfidence",
   "detectionMsP95",
   "exitMsMedian",
   "exitMsLow",
   "exitMsHigh",
+  "exitMsConfidence",
   "exitMsP95",
   "runMsMedian",
   "runMsLow",
   "runMsHigh",
+  "runMsConfidence",
   "faultFreeMsMedian",
   "faultFreeMsLow",
   "faultFreeMsHigh",
+  "faultFreeMsConfidence",
   "overheadMs",
   "txBeforeOutcomeMedian",
   "gasBeforeOutcomeMedian",
@@ -669,6 +684,7 @@ interface ReportShape {
     readonly operationLog?: unknown;
     readonly runs?: unknown;
     readonly warmups?: unknown;
+    readonly targetConfidence?: unknown;
   };
   readonly runs?: EvalRunResult[];
   readonly guardrail?: unknown;
@@ -749,6 +765,9 @@ export function listCellReports(reportDir: string): readonly CellReport[] {
         ...variables,
         ...(typeof meta?.runs === "number" ? { runs: meta.runs } : {}),
         ...(typeof meta?.warmups === "number" ? { warmups: meta.warmups } : {}),
+        ...(typeof meta?.targetConfidence === "number"
+          ? { confidenceLevel: meta.targetConfidence }
+          : {}),
       },
       runs: report.runs,
       guardrail: report.guardrail,
@@ -808,9 +827,16 @@ function levelOf(variables: EvalEnvVariables): string {
 }
 
 /** The row of a cell in cells.csv: what its runs ended in, and how many of them hold the post-conditions of its level. */
-function cellValues(report: CellReport): unknown[] {
+function cellValues(
+  report: CellReport,
+  confidenceOverride?: number,
+): unknown[] {
   const { variables, runs } = report;
   const held = runs.filter((run) => run.postConditionsOfLevelHold).length;
+  const targetConfidence =
+    confidenceOverride ?? variables.confidenceLevel ?? MEDIAN_INTERVAL_LEVEL;
+  const totals = runs.map((run) => run.phaseLatencyMs.total);
+  const totalInterval = medianIntervalOf(totals, targetConfidence);
   return [
     report.cell,
     ledgerOf(variables),
@@ -819,6 +845,7 @@ function cellValues(report: CellReport): unknown[] {
     variables.committeeSize,
     variables.quorumSize,
     faultOfVariables(variables)?.id,
+    variables.warmups,
     runs.length,
     runs.filter((run) => run.status === "committed").length,
     runs.filter((run) => run.status === "aborted").length,
@@ -829,10 +856,15 @@ function cellValues(report: CellReport): unknown[] {
       ? runs.reduce((sum, run) => sum + run.challengeCount, 0)
       : "unavailable",
     held,
-    // Four decimals are the share to a run in a hundred: a cell of the
-    // campaign has twenty, and a cell of no run has no share.
     runs.length === 0 ? null : Number((held / runs.length).toFixed(4)),
     guardrailOfReport(report.guardrail),
+    totals.length === 0 ? null : medianOf(totals),
+    totalInterval?.low ?? null,
+    totalInterval?.high ?? null,
+    targetConfidence,
+    totalInterval === null
+      ? null
+      : Number(totalInterval.coverage.toPrecision(12)),
   ];
 }
 
@@ -1100,13 +1132,17 @@ function someOf(values: readonly (number | null)[]): number[] {
  * of the interval of its median. Three empty fields when no run has it: a
  * zero would say the run took no time.
  */
-function timeOf(values: readonly (number | null)[]): unknown[] {
+function timeOf(
+  values: readonly (number | null)[],
+  targetConfidence: number,
+): unknown[] {
   const some = someOf(values);
-  const interval = medianIntervalOf(some);
+  const interval = medianIntervalOf(some, targetConfidence);
   return [
     some.length === 0 ? null : medianOf(some),
     interval?.low ?? null,
     interval?.high ?? null,
+    interval === null ? null : Number(interval.coverage.toPrecision(12)),
   ];
 }
 
@@ -1145,8 +1181,11 @@ function exitValues(
   report: CellReport,
   fault: FaultOfTheReport,
   reference: CellReport | undefined,
+  confidenceOverride?: number,
 ): unknown[] {
   const { variables } = report;
+  const targetConfidence =
+    confidenceOverride ?? variables.confidenceLevel ?? MEDIAN_INTERVAL_LEVEL;
   const runs = report.runs.map(exitRunOf);
   const of = (figure: (run: ExitRun) => number | null): number[] =>
     someOf(runs.map(figure));
@@ -1158,11 +1197,21 @@ function exitValues(
   };
   const committed = runs.filter((run) => run.committed);
   const aborted = runs.filter((run) => !run.committed);
-  const detection = timeOf(runs.map((run) => run.detectionMs));
-  const exit = timeOf(runs.map((run) => run.exitMs));
-  const whole = timeOf(runs.map((run) => run.runMs));
+  const detection = timeOf(
+    runs.map((run) => run.detectionMs),
+    targetConfidence,
+  );
+  const exit = timeOf(
+    runs.map((run) => run.exitMs),
+    targetConfidence,
+  );
+  const whole = timeOf(
+    runs.map((run) => run.runMs),
+    targetConfidence,
+  );
   const faultFree = timeOf(
     (reference?.runs ?? []).map((run) => run.phaseLatencyMs.total),
+    targetConfidence,
   );
   const runMs = whole[0];
   const faultFreeMs = faultFree[0];
@@ -1220,6 +1269,8 @@ export interface WriteCsvTablesOptions {
   readonly reportDir: string;
   /** A text the name of a cell must contain for the cell to be in the tables; every cell when empty or omitted. */
   readonly only?: string;
+  /** Optional target confidence level in (0, 1) overriding report defaults. */
+  readonly confidence?: number;
 }
 
 /**
@@ -1293,7 +1344,7 @@ export async function writeCsvTables(
     for (const [at, report] of reports.entries()) {
       const cell = report.cell;
       const fault = faults[at] ?? null;
-      cells.writeRow(cellValues(report));
+      cells.writeRow(cellValues(report, options.confidence));
       for (const run of report.runs) {
         runs.writeRow(runValues(cell, report, run, kinds));
       }
@@ -1345,7 +1396,14 @@ export async function writeCsvTables(
         }
       });
       if (fault !== null) {
-        exit.writeRow(exitValues(report, fault, references[at] ?? undefined));
+        exit.writeRow(
+          exitValues(
+            report,
+            fault,
+            references[at] ?? undefined,
+            options.confidence,
+          ),
+        );
       }
       counts.push({
         cell,
@@ -1382,11 +1440,13 @@ export interface PostProcessArguments {
   readonly reportDir: string;
   /** A text the name of a cell must contain; every cell when omitted. */
   readonly only: string;
+  /** Optional target confidence level in (0, 1); omitted uses 0.95 / report default. */
+  readonly confidence?: number;
 }
 
 /** How the script of the tables is called, as it says so when it is called otherwise. */
 export const POST_PROCESS_USAGE =
-  "usage: post-process.ts [--report-dir <dir>] [--only <text>]";
+  "usage: post-process.ts [--report-dir <dir>] [--only <text>] [--confidence <level>]";
 
 /** Reads the arguments of the script; an unknown argument, or one without its value, is an error that shows how the script is called. */
 export function parsePostProcessArguments(
@@ -1397,7 +1457,11 @@ export function parsePostProcessArguments(
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index] as string;
     const value = argv[index + 1];
-    if (flag !== "--report-dir" && flag !== "--only") {
+    if (
+      flag !== "--report-dir" &&
+      flag !== "--only" &&
+      flag !== "--confidence"
+    ) {
       throw new Error(`${POST_PROCESS_USAGE}\n\nunknown argument ${flag}`);
     }
     if (value === undefined) {
@@ -1405,9 +1469,21 @@ export function parsePostProcessArguments(
     }
     values.set(flag, value);
   }
+  const confRaw = values.get("--confidence");
+  let confidence: number | undefined;
+  if (confRaw !== undefined) {
+    const parsed = Number(confRaw);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed >= 1) {
+      throw new Error(
+        `${POST_PROCESS_USAGE}\n\n--confidence must lie in (0, 1), got ${confRaw}`,
+      );
+    }
+    confidence = parsed;
+  }
   return {
     reportDir: values.get("--report-dir") ?? defaults.reportDir,
     only: values.get("--only") ?? "",
+    ...(confidence === undefined ? {} : { confidence }),
   };
 }
 

@@ -141,6 +141,7 @@ import {
 import {
   EvalSlot,
   FigureStatistics,
+  MEDIAN_INTERVAL_LEVEL,
   interleavedOrder,
   medianOf,
   percentileOf,
@@ -552,6 +553,8 @@ export interface EvalEnvVariables extends EvalScenarioVariables {
   readonly runs: number;
   /** WARMUP: warm-up runs per cell, executed and discarded; 0 by default. */
   readonly warmups: number;
+  /** CONFIDENCE: target confidence level in (0, 1); 0.95 when omitted. */
+  readonly confidenceLevel?: number;
   /** SEED: the seed of the order in which the runs of several cells are executed. */
   readonly seed: number;
 }
@@ -566,6 +569,18 @@ function intEnv(name: string, fallback: number, minimum: number): number {
     throw new Error(
       `eval env: ${name} must be an integer >= ${minimum}, got ${raw}`,
     );
+  }
+  return parsed;
+}
+
+function confidenceEnv(): number | undefined {
+  const raw = process.env.CONFIDENCE;
+  if (raw === undefined || raw.trim() === "") {
+    return undefined;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed >= 1) {
+    throw new Error(`eval env: CONFIDENCE must lie in (0, 1), got ${raw}`);
   }
   return parsed;
 }
@@ -760,6 +775,7 @@ export function readEvalEnvVars(direction: EvalDirection): EvalEnvVariables {
   const asset = assetEnv();
   const granularity = granularityEnv();
   const ledger = ledgerEnv();
+  const confidenceLevel = confidenceEnv();
   const cell: EvalEnvVariables = {
     direction,
     asset,
@@ -774,6 +790,7 @@ export function readEvalEnvVars(direction: EvalDirection): EvalEnvVariables {
     quorumSize: intEnv("QUORUM", endorsementQuorumOf(committeeSize), 1),
     runs: intEnv("RUNS", 1, 1),
     warmups: intEnv("WARMUP", 0, 0),
+    ...(confidenceLevel === undefined ? {} : { confidenceLevel }),
     seed: intEnv("SEED", DEFAULT_EVAL_SEED, 0),
     conflicts: intEnv("CONFLICTS", 0, 0),
     abortAt,
@@ -1320,13 +1337,10 @@ export const defaultScenarioFactory: EvalScenarioFactory = (variables) => {
 export interface EvalCellOptions {
   /** Repeat the cell this many times (env RUNS); the report keeps the statistics over the measured runs. */
   readonly runs: number;
-  /**
-   * Warm-up runs per cell, executed before the measured ones and
-   * discarded (env WARMUP; 0 by default). They warm the caches of the
-   * process and of the node, so that the first measured run is not slower
-   * for a reason that has nothing to do with the cell.
-   */
+  /** Warm-up runs per cell, executed before the measured ones and discarded. */
   readonly warmups?: number;
+  /** Target confidence level in (0, 1) for intervals (default 0.95). */
+  readonly confidenceLevel?: number;
   /**
    * The seed of the order in which the runs of several cells are executed
    * (env SEED; DEFAULT_EVAL_SEED by default): the warm-up runs first, then
@@ -3352,6 +3366,14 @@ export async function runEvalCells(
   if (!Number.isInteger(warmups) || warmups < 0) {
     throw new Error(`runEvalCells: warmups must be an integer >= 0`);
   }
+  if (
+    options.confidenceLevel !== undefined &&
+    (!Number.isFinite(options.confidenceLevel) ||
+      options.confidenceLevel <= 0 ||
+      options.confidenceLevel >= 1)
+  ) {
+    throw new Error(`runEvalCells: confidenceLevel must lie in (0, 1)`);
+  }
 
   // The operation log of a cell is one file beside its report, holding
   // every run of the cell; the report itself is written at the end.
@@ -3552,15 +3574,23 @@ export async function runEvalCells(
     // The statistics rest on the runs that ended as the cell is meant to
     // end: a committed run in a cell meant to abort, or the reverse, is a
     // failure of the cell, and the suite that reads the report asserts it.
+    const targetConfidence =
+      options.confidenceLevel ?? vars.confidenceLevel ?? MEDIAN_INTERVAL_LEVEL;
     const measuredRuns = runs.filter((run) =>
       endedAsMeant(run, expectedStatusOf(vars)),
     );
     const statistics: EvalFigures = Object.fromEntries(
       Object.entries(figuresOf(runs, measuredRuns)).map(([figure, values]) => [
         figure,
-        statisticsOf(values),
+        statisticsOf(values, targetConfidence),
       ]),
     );
+    const achievedConfidence = statistics.totalMs?.interval?.coverage ?? null;
+    const targetPct = Number((targetConfidence * 100).toFixed(2));
+    const achievedPct =
+      achievedConfidence === null
+        ? "unavailable (< 2 runs)"
+        : `${Number((achievedConfidence * 100).toFixed(2))}%`;
     const median = {
       totalMs: statistics.totalMs?.median ?? 0,
       keysPerSecond: statistics.keysPerSecond?.median ?? 0,
@@ -3586,7 +3616,7 @@ export async function runEvalCells(
       twinRan
         ? "timing: process.hrtime.bigint(); phases come from the run's typed events; the invariant guardrail runs in one twin run per cell, outside the timed runs"
         : "timing: process.hrtime.bigint(); phases come from the run's typed events; the invariant guardrail was skipped by the caller (guardrail: false): no twin run checked the invariants of this cell",
-      `statistics: ${measuredRuns.length} measured runs after ${warmups} warm-up runs; the median of every figure, its 95% interval by order statistics and its coefficient of variation; staging per call with its median and its 95th percentile`,
+      `statistics: ${measuredRuns.length} measured runs after ${warmups} warm-up runs; the median of every figure, its order-statistic confidence interval (target ${targetPct}%, obtained ${achievedPct}) and its coefficient of variation; staging per call with its median and its 95th percentile`,
       `order: the warm-up runs of the sweep ran first and the measured runs after them, each group shuffled under seed ${seed}, so that the runs of a cell did not follow one another`,
       ...(ledger === "node" ? [BASELINE_NOTE] : []),
       ...granularityNotesOf(vars),
@@ -3633,6 +3663,8 @@ export async function runEvalCells(
               ledger,
               runs: runsPerCell,
               warmups,
+              targetConfidence,
+              achievedConfidence,
               seed,
               order,
               // Whether a twin run checked the invariants of the cell.

@@ -141,7 +141,9 @@ interface RunAsk {
   readonly only: string | undefined;
   readonly remeasure: string | undefined;
   readonly maxLoad: number | undefined;
+  readonly warmups?: number;
   readonly runs: number | undefined;
+  readonly confidence?: number;
   readonly workers?: number;
   readonly cores?: number;
   readonly maxBlocks?: number;
@@ -152,6 +154,7 @@ interface RunAsk {
 interface RenderAsk {
   readonly outDir: string | undefined;
   readonly skipPostProcess: boolean;
+  readonly confidence?: number;
 }
 
 /** Where the reports of an invocation go, and the interpreter of Python it names. */
@@ -183,6 +186,8 @@ function checksOfRun(ask: RunAsk): readonly CheckName[] {
       ask.ledger,
       ask.only,
       ask.runs,
+      ask.warmups,
+      ask.confidence,
     ),
   );
   return onTheLocalNode
@@ -285,7 +290,9 @@ function campaignOf(
     only: ask.only,
     remeasure: ask.remeasure,
     maxLoad: ask.maxLoad,
+    warmups: ask.warmups,
     runs: ask.runs,
+    confidence: ask.confidence,
     workers: ask.workers,
     cores: ask.cores,
     maxBlocks: ask.maxBlocks,
@@ -311,6 +318,7 @@ function reportCommand(ask: ReportOptions, where: Where, io: Io): number {
       reportDir: where.reportDir,
       ledger: ask.ledger,
       only: ask.only,
+      warmups: ask.warmups,
       runs: ask.runs,
     }),
   );
@@ -410,6 +418,7 @@ async function renderSteps(
     outDir: ask.outDir === undefined ? undefined : path.resolve(ask.outDir),
     python: where.python,
     skipPostProcess: ask.skipPostProcess,
+    confidence: ask.confidence,
     node: environment.node,
     now: environment.now,
     out: io.out,

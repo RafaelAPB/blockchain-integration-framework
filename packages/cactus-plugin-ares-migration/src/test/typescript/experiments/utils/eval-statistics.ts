@@ -125,9 +125,12 @@ export function coefficientOfVariation(
 
 /**
  * The narrowest interval of the median, among those of two order
- * statistics, whose coverage reaches the level: the k-th and the
- * (n + 1 - k)-th smallest values for the largest k that does. Null when
- * even the whole range falls short of the level.
+ * statistics, whose coverage reaches `level`: the k-th and the
+ * (n + 1 - k)-th smallest values for the largest k that does. When n >= 2
+ * and even the whole range [x_(1), x_(n)] falls short of `level` (e.g.
+ * fewer than 6 runs at 95%), returns [x_(1), x_(n)] with its exact
+ * obtained coverage `1 - 2 / 2^n` rather than discarding the interval.
+ * Null only when fewer than two values exist.
  */
 export function medianIntervalOf(
   values: readonly number[],
@@ -135,6 +138,9 @@ export function medianIntervalOf(
 ): MedianInterval | null {
   const ordered = sorted(values);
   const n = ordered.length;
+  if (n < 2) {
+    return null;
+  }
   let best: MedianInterval | null = null;
   for (let k = 1; k <= (n + 1) / 2; k += 1) {
     const coverage = coverageOf(n, k);
@@ -147,11 +153,21 @@ export function medianIntervalOf(
       coverage,
     };
   }
-  return best;
+  if (best !== null) {
+    return best;
+  }
+  return {
+    low: ordered[0] as number,
+    high: ordered[n - 1] as number,
+    coverage: coverageOf(n, 1),
+  };
 }
 
 /** The statistics of one figure over the measured runs of a cell. */
-export function statisticsOf(values: readonly number[]): FigureStatistics {
+export function statisticsOf(
+  values: readonly number[],
+  level: number = MEDIAN_INTERVAL_LEVEL,
+): FigureStatistics {
   if (values.length === 0) {
     return NO_RUNS;
   }
@@ -164,7 +180,7 @@ export function statisticsOf(values: readonly number[]): FigureStatistics {
     max: ordered[ordered.length - 1] as number,
     mean,
     cv: coefficientOfVariation(values),
-    interval: medianIntervalOf(ordered),
+    interval: medianIntervalOf(ordered, level),
   };
 }
 
