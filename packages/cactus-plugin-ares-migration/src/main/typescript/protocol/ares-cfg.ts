@@ -69,16 +69,53 @@ export type MigrationGranularity = (typeof MIGRATION_GRANULARITIES)[number];
 /** The migration granularity of a configuration that names none. */
 export const DEFAULT_MIGRATION_GRANULARITY: MigrationGranularity = "packed";
 
-/** The number of entries a block holds at most when the writers stage by blocks. */
-export const DEFAULT_STAGE_BATCH_SIZE = 16;
+/** The number of entries a batch holds at most across all granularities; a power of two. */
+export const DEFAULT_BATCH_SIZE = 16;
+/** @deprecated Alias for {@link DEFAULT_BATCH_SIZE}. */
+export const DEFAULT_STAGE_BATCH_SIZE = DEFAULT_BATCH_SIZE;
 
-/** Instance delivered to a member independently of the leader's proposed cfg. */
+/** Per-view verification policy in Protocol 2 (step 2.7). */
+export const VIEW_CHECK_MODES = ["equal", "none"] as const;
+export type ViewCheckMode = (typeof VIEW_CHECK_MODES)[number];
+export const DEFAULT_VIEW_CHECK: ViewCheckMode = "none";
+
+/** Protocol timeout parameters (I6: delta_A, delta_E, delta_M, delta_W, delta_G). */
+export interface ITimeoutParameters {
+  /** Local timeout of Agreement (ms). */
+  readonly deltaAMs: number;
+  /** Local timeout of Extraction (ms). */
+  readonly deltaEMs: number;
+  /** Local timeout of Migration Run (ms). */
+  readonly deltaMMs: number;
+  /** Leader collection & writer take-over window (ms), strictly below each local timeout. */
+  readonly deltaWMs: number;
+  /** Target global timeout block height. */
+  readonly deltaGHeight: number;
+}
+
+export type AresTimeouts = ITimeoutParameters;
+
+export const DEFAULT_TIMEOUT_PARAMETERS: Readonly<ITimeoutParameters> =
+  Object.freeze({
+    deltaAMs: 600_000,
+    deltaEMs: 600_000,
+    deltaMMs: 600_000,
+    deltaWMs: 120_000,
+    deltaGHeight: Number.MAX_SAFE_INTEGER,
+  });
+
+/** Instance delivered to a member independently of the leader's proposed cfg (step 1.1). */
 export interface IMigrationInvitation {
   readonly instanceDigest: string;
   readonly migrationId: string;
   readonly sourceLedgerId: string;
   readonly targetLedgerId: string;
-  readonly migratorAddress: string;
+  /** Optional before step 1.3 dynamic migrator deployment; pinned for attached migrators. */
+  readonly migratorAddress?: string;
+  /** Quorum Q delivered in step 1.1. */
+  readonly endorsementQuorumSize?: number;
+  /** Local timeout delta_A delivered in step 1.1. */
+  readonly deltaAMs?: number;
 }
 
 /** Source-key authorization of one target controller; all fields are JSON. */
@@ -123,6 +160,8 @@ export interface AresConfig extends IApplicationScope {
   readonly confirmationBufferDepth: number;
   /** Signed time limits; an omitted limit is ten minutes. */
   readonly budgets?: Partial<IRunBudgets>;
+  /** Explicit protocol timeouts (delta_A, delta_E, delta_M, delta_W, delta_G). */
+  readonly timeouts?: Partial<ITimeoutParameters>;
   /** Endorsement quorum size Q_e = ceil((2n + 1) / 3). */
   readonly endorsementQuorumSize: number;
   /** Identity map id: source user -> target user (injective). */
@@ -139,7 +178,11 @@ export interface AresConfig extends IApplicationScope {
   readonly notary?: { readonly memberId: string; readonly publicKey: string };
   /** What the target holds for each migrated entry; a configuration that names none holds the latest value of each key. */
   readonly migrationGranularity?: MigrationGranularity;
-  /** The number of entries a block holds at most at digest and packed digest; a power of two, 16 when the configuration names none. */
+  /** Optional extra view check on top of mandatory verifyView conditions. */
+  readonly viewCheck?: ViewCheckMode;
+  /** The number of entries a batch holds at most at every granularity; a power of two, 16 when the configuration names none. */
+  readonly batchSize?: number;
+  /** @deprecated Alias for `batchSize`. */
   readonly stageBatchSize?: number;
 }
 
@@ -148,7 +191,7 @@ export interface AresConfig extends IApplicationScope {
  * and that binds all later artifacts to this exact configuration.
  *
  * The digest is over the configuration as digested ({@link canonicalConfig}):
- * a `proofFormat`, a `migrationGranularity` or a `stageBatchSize` that
+ * a `proofFormat`, a `migrationGranularity` or a `batchSize` that
  * names its default counts as an absent field, so that a configuration
  * that omits the field and one that names the default are one
  * configuration. Time limits, including defaults, are signed explicitly.
@@ -179,15 +222,33 @@ function canonicalConfig(cfg: AresConfig): unknown {
   ) {
     leaves.push("migrationGranularity");
   }
-  if (
-    Object.hasOwn(cfg, "stageBatchSize") &&
-    cfg.stageBatchSize === DEFAULT_STAGE_BATCH_SIZE
-  ) {
+  const resolvedBatchSize = cfg.batchSize ?? cfg.stageBatchSize;
+  if (Object.hasOwn(cfg, "stageBatchSize")) {
     leaves.push("stageBatchSize");
+  }
+  if (
+    Object.hasOwn(cfg, "batchSize") &&
+    (cfg.batchSize === undefined || cfg.batchSize === DEFAULT_BATCH_SIZE)
+  ) {
+    leaves.push("batchSize");
+  }
+  if (
+    Object.hasOwn(cfg, "viewCheck") &&
+    namesDefault(cfg.viewCheck, DEFAULT_VIEW_CHECK)
+  ) {
+    leaves.push("viewCheck");
+  }
+  if (Object.hasOwn(cfg, "timeouts") && cfg.timeouts === undefined) {
+    leaves.push("timeouts");
   }
   const canonical: Record<string, unknown> = {
     ...cfg,
+    ...(resolvedBatchSize !== undefined &&
+    resolvedBatchSize !== DEFAULT_BATCH_SIZE
+      ? { batchSize: resolvedBatchSize }
+      : {}),
     budgets: runBudgetsOf(cfg),
+    ...(cfg.timeouts === undefined ? {} : { timeouts: timeoutsOf(cfg) }),
   };
   Object.setPrototypeOf(canonical, Object.getPrototypeOf(cfg));
   for (const field of leaves) {
@@ -235,6 +296,98 @@ export function runBudgetsOf(cfg: Pick<AresConfig, "budgets">): IRunBudgets {
     }
   }
   return Object.freeze(budgets);
+}
+
+/** Resolve and validate the 5 protocol timeout parameters (I6). */
+export function timeoutsOf(
+  cfg: Pick<AresConfig, "timeouts" | "budgets">,
+): ITimeoutParameters {
+  const budgets = runBudgetsOf(cfg);
+  const derivedDeltaW = Math.max(
+    1,
+    Math.min(
+      DEFAULT_TIMEOUT_PARAMETERS.deltaWMs,
+      Math.floor(budgets.roundMs / 2),
+      budgets.stagingMs < budgets.roundMs
+        ? budgets.stagingMs
+        : Math.floor(budgets.roundMs / 2),
+    ),
+  );
+  const base: ITimeoutParameters = {
+    deltaAMs: budgets.roundMs,
+    deltaEMs: budgets.roundMs,
+    deltaMMs: budgets.roundMs,
+    deltaWMs: derivedDeltaW,
+    deltaGHeight: DEFAULT_TIMEOUT_PARAMETERS.deltaGHeight,
+  };
+  const named = cfg.timeouts;
+  if (named === undefined) {
+    return Object.freeze(base);
+  }
+  if (
+    named === null ||
+    typeof named !== "object" ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(named))
+  ) {
+    throw new AresConfigError("timeouts must be a plain object");
+  }
+  for (const name of Object.keys(named)) {
+    if (!Object.hasOwn(DEFAULT_TIMEOUT_PARAMETERS, name)) {
+      throw new AresConfigError(`unknown timeout ${name}`);
+    }
+  }
+  const deltaAMs = named.deltaAMs ?? base.deltaAMs;
+  const deltaEMs = named.deltaEMs ?? base.deltaEMs;
+  const deltaMMs = named.deltaMMs ?? base.deltaMMs;
+  for (const [key, ms] of [
+    ["deltaAMs", deltaAMs],
+    ["deltaEMs", deltaEMs],
+    ["deltaMMs", deltaMMs],
+  ] as const) {
+    if (!Number.isInteger(ms) || ms < 1 || ms > 0x7fffffff) {
+      throw new AresConfigError(
+        `timeout ${key} must be an integer in [1, 2147483647] milliseconds`,
+      );
+    }
+  }
+  const minLocal = Math.min(deltaAMs, deltaEMs, deltaMMs);
+  const deltaWMs =
+    named.deltaWMs ??
+    Math.min(DEFAULT_TIMEOUT_PARAMETERS.deltaWMs, Math.floor(minLocal / 2));
+  if (!Number.isInteger(deltaWMs) || deltaWMs < 1 || deltaWMs > 0x7fffffff) {
+    throw new AresConfigError(
+      "timeout deltaWMs must be an integer in [1, 2147483647] milliseconds",
+    );
+  }
+  if (deltaWMs >= minLocal) {
+    throw new AresConfigError(
+      `timeout deltaWMs (${deltaWMs}) must be strictly below local timeouts deltaAMs, deltaEMs, and deltaMMs (min ${minLocal})`,
+    );
+  }
+  const deltaGHeight = named.deltaGHeight ?? base.deltaGHeight;
+  if (!Number.isSafeInteger(deltaGHeight) || deltaGHeight < 1) {
+    throw new AresConfigError(
+      "timeout deltaGHeight must be a positive safe integer",
+    );
+  }
+  return Object.freeze({
+    deltaAMs,
+    deltaEMs,
+    deltaMMs,
+    deltaWMs,
+    deltaGHeight,
+  });
+}
+
+/** Resolve and validate the viewCheck parameter. */
+export function viewCheckOf(cfg: Pick<AresConfig, "viewCheck">): ViewCheckMode {
+  const mode: unknown = cfg.viewCheck ?? DEFAULT_VIEW_CHECK;
+  if (mode === "equal" || mode === "none") {
+    return mode;
+  }
+  throw new AresConfigError(
+    `viewCheck must be one of ${VIEW_CHECK_MODES.join(", ")} (got ${describeValue(mode)})`,
+  );
 }
 
 /**
@@ -306,16 +459,26 @@ export function configuredGranularityOf(
 }
 
 /**
- * The number of entries a block holds at most when the writers stage by
- * blocks: the size the configuration names,
- * {@link DEFAULT_STAGE_BATCH_SIZE} when it names none. Throws the typed
- * {@link AresConfigError} for a size that is not a power of two: a block
- * is one node of the tree of the plan.
+ * The number of entries a batch holds at most across all granularities:
+ * the size the configuration names (`batchSize`, or legacy `stageBatchSize`),
+ * {@link DEFAULT_BATCH_SIZE} when it names none. Throws {@link AresConfigError}
+ * for a size that is not a power of two: an aligned batch is one node of the
+ * Merkle tree of the plan.
  */
-export function stageBatchSizeOf(
-  subject: Pick<AresConfig, "stageBatchSize">,
+export function batchSizeOf(
+  subject: Pick<AresConfig, "batchSize" | "stageBatchSize">,
 ): number {
-  const size: unknown = subject.stageBatchSize ?? DEFAULT_STAGE_BATCH_SIZE;
+  if (
+    subject.batchSize !== undefined &&
+    subject.stageBatchSize !== undefined &&
+    subject.batchSize !== subject.stageBatchSize
+  ) {
+    throw new AresConfigError(
+      `batchSize (${describeValue(subject.batchSize)}) and stageBatchSize (${describeValue(subject.stageBatchSize)}) disagree`,
+    );
+  }
+  const size: unknown =
+    subject.batchSize ?? subject.stageBatchSize ?? DEFAULT_BATCH_SIZE;
   if (
     typeof size === "number" &&
     Number.isInteger(size) &&
@@ -325,9 +488,12 @@ export function stageBatchSizeOf(
     return size;
   }
   throw new AresConfigError(
-    `stageBatchSize must be a power of two (got ${describeValue(size)})`,
+    `batchSize must be a power of two (got ${describeValue(size)})`,
   );
 }
+
+/** @deprecated Alias for {@link batchSizeOf}. */
+export const stageBatchSizeOf = batchSizeOf;
 
 /** A field's value for the message of its refusal: by type, so that what a hostile object holds never crashes the message. */
 function describeValue(value: unknown): string {
@@ -481,7 +647,9 @@ export function validateAresConfig(cfg: AresConfig): void {
   proofFormatOf(cfg);
   endorsedNotaryKey(cfg);
   configuredGranularityOf(cfg);
-  stageBatchSizeOf(cfg);
+  batchSizeOf(cfg);
+  timeoutsOf(cfg);
+  viewCheckOf(cfg);
 }
 
 /** Check the domain declaration independently of Agreement's quorum checks. */

@@ -38,6 +38,10 @@ describe("verification precedes each member's approval", () => {
           if (property === "isStaged" && check === "staged-leaves") {
             return async () => false;
           }
+          if (property === "isStagedBatch" && check === "staged-leaves") {
+            return async (_first: number, count: number) =>
+              Array(count).fill(false);
+          }
           return Reflect.get(port, property, receiver);
         },
       });
@@ -54,13 +58,13 @@ describe("verification precedes each member's approval", () => {
       expect(outcome.vetted).toBe(false);
       expect(await target.approvals()).not.toContain(member.memberId);
       const records = outcome.evidence.protocolRecords;
-      const complaint = records.find((r) => r.kind === "complaint");
-      if (!complaint) throw new Error("no authenticated complaint");
-      expect(complaint).toMatchObject({ memberId: member.memberId, check });
+      const challenge = records.find((r) => r.kind === "challenge");
+      if (!challenge) throw new Error("no authenticated challenge");
+      expect(challenge).toMatchObject({ memberId: member.memberId, check });
       expect(
         verifyDigestHex(
-          protocolRecordDigest(outcome.evidence.cfgDigest, complaint),
-          complaint.signature,
+          protocolRecordDigest(outcome.evidence.cfgDigest, challenge),
+          challenge.signature,
           scenario.pubKeyring[member.memberId],
         ),
       ).toBe(true);

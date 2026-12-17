@@ -28,9 +28,9 @@
  */
 
 import { merkleRootOf } from "../../cryptography/merkle";
-import { MigrationGranularity } from "../../protocol/ares-cfg";
 import {
   EscrowEntry,
+  EscrowGranularity,
   StagedPlanBatch,
   stagedInDeliveryOrder,
 } from "../../migration/escrow-rules";
@@ -55,6 +55,8 @@ export interface SimulatedTxRecord {
   readonly writtenBytes: number;
   /** Number of storage slots the transaction wrote (gas model input). */
   readonly storageWrites: number;
+  /** Whether the transaction mutated state (false for idempotent repeats). */
+  readonly changed?: boolean;
 }
 
 /**
@@ -195,6 +197,9 @@ export class SimulatedKvLedgerCore {
       committee: deployment.committee.map((id) => controllers.key(id)),
       quorum: deployment.quorum,
       migrationGranularity: deployment.migrationGranularity,
+      globalTimeoutHeight: deployment.globalTimeoutHeight,
+      deploymentHeight: this.currentHeight,
+      targetLimits: deployment.targetLimits,
     });
   }
 
@@ -494,56 +499,43 @@ export class SimulatedKvLedgerCore {
     });
   }
 
-  /** stage: one transaction of the plan, verified by the escrow. */
-  public async escrowStage(
-    cStar: string,
-    dStar: string,
-    transaction: StagedCall,
-  ): Promise<SimulatedTxRecord> {
-    const escrow = this.deployedEscrow();
-    const writtenBytes =
-      Buffer.byteLength(cStar) +
-      Buffer.byteLength(dStar) +
-      Buffer.byteLength(transaction.key) +
-      Buffer.byteLength(transaction.value) +
-      transaction.proof.reduce(
-        (sum, sibling) => sum + Buffer.byteLength(sibling),
-        0,
-      );
-    return this.appendBlock(this.escrowAnchor(), "escrowStage", {
-      method: "stage",
-      writtenBytes,
-      storageWrites: 2,
-      applyTo: [],
-      mutate: () => escrow.stage(cStar, dStar, transaction),
-    });
-  }
-
   /**
-   * stageBatch: one block of the plan with one proof, verified by the escrow
-   * (digest and packed digest). Its cost is one proof for many entries; at
-   * digest the block carries the body of each of them.
+   * storeBatch: an aligned batch of the plan (from 1 entry upwards) with one
+   * proof, verified by the escrow across all granularities.
    */
-  public async escrowStageBatch(
+  public async escrowStoreBatch(
     cStar: string,
     dStar: string,
     batch: StagedPlanBatch,
   ): Promise<SimulatedTxRecord> {
     const escrow = this.deployedEscrow();
+    const beforeCount = escrow.escrowState().stagedCount;
     const writtenBytes =
       Buffer.byteLength(cStar) +
       Buffer.byteLength(dStar) +
       batch.entries.reduce((sum, entry) => sum + Buffer.byteLength(entry), 0) +
       batch.proof.reduce((sum, sibling) => sum + Buffer.byteLength(sibling), 0);
-    return this.appendBlock(this.escrowAnchor(), "escrowStageBatch", {
-      method: "stageBatch",
-      writtenBytes,
-      // At packed digest the block sets the bits of one word and moves the
-      // staged count; at digest it writes one entry per leaf.
-      storageWrites: batch.entries.length === 0 ? 2 : 2 * batch.blockSize,
-      applyTo: [],
-      mutate: () => escrow.stageBatch(cStar, dStar, batch),
-    });
+    let added = 0;
+    const record = await this.appendBlock(
+      this.escrowAnchor(),
+      "escrowStoreBatch",
+      {
+        method: "storeBatch",
+        writtenBytes,
+        storageWrites: batch.entries.length === 0 ? 2 : 2 * batch.blockSize,
+        applyTo: [],
+        mutate: async () => {
+          await escrow.storeBatch(cStar, dStar, batch);
+          added = escrow.escrowState().stagedCount - beforeCount;
+        },
+      },
+    );
+    return {
+      ...record,
+      storageWrites:
+        added === 0 ? 0 : batch.entries.length === 0 ? 2 : 2 * added,
+      changed: added > 0,
+    };
   }
 
   /**
@@ -599,6 +591,7 @@ export class SimulatedKvLedgerCore {
    */
   public async escrowCommit(): Promise<SimulatedTxRecord> {
     const escrow = this.deployedEscrow();
+    const commitHeight = this.nextHeight();
     return this.appendBlock(this.escrowAnchor(), "escrowCommit", {
       method: "commit",
       writtenBytes: 0,
@@ -606,13 +599,17 @@ export class SimulatedKvLedgerCore {
       applyTo: [],
       mutate: () => {
         const prepared = escrow.escrowState();
-        return escrow.commit({
-          cStar: prepared.cStar,
-          dStar: prepared.dStar,
-          cStarEndorsements: [],
-          dStarEndorsements: [],
-          finalCheckpoint: "",
-        });
+        return escrow.commit(
+          {
+            cStar: prepared.cStar,
+            dStar: prepared.dStar,
+            cStarEndorsements: [],
+            dStarEndorsements: [],
+            finalCheckpoint: "",
+          },
+          undefined,
+          commitHeight,
+        );
       },
     });
   }
@@ -656,7 +653,7 @@ export class SimulatedKvLedgerCore {
    * The migration granularity the escrow deployed on this ledger stores the
    * plan's records at; null when the ledger holds no escrow.
    */
-  public get migrationGranularity(): MigrationGranularity | null {
+  public get migrationGranularity(): EscrowGranularity | null {
     return this.escrowLedger?.recordedGranularity ?? null;
   }
 

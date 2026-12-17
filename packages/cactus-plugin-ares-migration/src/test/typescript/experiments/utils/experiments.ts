@@ -41,9 +41,9 @@ export const EVAL_LEDGERS: readonly EvalLedger[] = ["simulated", "node"];
 /** How many runs a cell of the campaign gets, and under what seed and committee. */
 export const CAMPAIGN = {
   /** Warm-up runs before the measured ones, executed and discarded: a tenth of the measured runs. */
-  warmups: 2,
+  warmups: 1,
   /** Measured runs of every cell: the one run count of the grids. */
-  runs: 20,
+  runs: 10,
   /** The seed of the order in which the runs execute. */
   seed: 1,
   /** The committee of a cell whose grid says none: four members, the smallest that tolerates one faulty member under 3f + 1. */
@@ -139,6 +139,7 @@ const QUORUMS_OF_THE_DESIGN: Readonly<Record<number, number>> = {
   13: 9,
   16: 11,
   19: 13,
+  31: 21,
 };
 
 /**
@@ -186,6 +187,18 @@ export interface GridCell {
   readonly fault?: FaultOfACell;
   /** The band of the cell; that of its number of entries when left out. */
   readonly band?: string;
+  /** Maximum leaves per staging batch (`batchSize`). */
+  readonly batchSize?: number;
+  /** Number of parallel staging callers (`>= 1`). */
+  readonly stagingCallers?: number;
+  /** When true, callers submit all batches without coordination (B7 duplicate-caller check). */
+  readonly duplicateStagingCallers?: boolean;
+  /** Optional extra view check mode (`"equal"` or `"none"`). */
+  readonly viewCheck?: "equal" | "none";
+  /** Member execution mode (`"in-process"` default or `"multiprocess"`). */
+  readonly memberExecutionMode?: "in-process" | "multiprocess";
+  /** One-way IPC message delay (ms) in `"multiprocess"` mode. */
+  readonly messageDelayMs?: number;
 }
 
 /** The cells a grid states: every line on the simulated pair first, then every line on the node, each line on the ledgers it names alone. */
@@ -225,6 +238,24 @@ export function cellsOfGrid(
             ? {}
             : { migrationGranularity: entry.level }),
           ...(entry.fault === undefined ? {} : { fault: entry.fault }),
+          ...(entry.batchSize === undefined
+            ? {}
+            : { batchSize: entry.batchSize }),
+          ...(entry.stagingCallers === undefined
+            ? {}
+            : { stagingCallers: entry.stagingCallers }),
+          ...(entry.duplicateStagingCallers === undefined
+            ? {}
+            : { duplicateStagingCallers: entry.duplicateStagingCallers }),
+          ...(entry.viewCheck === undefined
+            ? {}
+            : { viewCheck: entry.viewCheck }),
+          ...(entry.memberExecutionMode === undefined
+            ? {}
+            : { memberExecutionMode: entry.memberExecutionMode }),
+          ...(entry.messageDelayMs === undefined
+            ? {}
+            : { messageDelayMs: entry.messageDelayMs }),
           ledger,
           band: entry.band ?? bandOfEntries(entries),
         },
@@ -249,11 +280,10 @@ export const REFERENCE_SHAPE = {
 } as const;
 
 /**
- * The shapes of the state of the first experiment, by the entries they
- * hold: one entry (one contract of one holder), ten, one hundred in two
- * shapes and one thousand in three, nothing above.
+ * The 11 shapes of Experiment 1 (Part B, item 1): 7 shapes up to 1,000
+ * entries, plus 2 shapes each at 3,000 and 10,000 entries.
  */
-const SHAPES_OF_THE_STATE: readonly {
+export const SHAPES_OF_THE_STATE: readonly {
   readonly contracts: number;
   readonly holdersPerContract: number;
 }[] = [
@@ -264,44 +294,197 @@ const SHAPES_OF_THE_STATE: readonly {
   { contracts: 1, holdersPerContract: 1_000 },
   { contracts: 10, holdersPerContract: 100 },
   { contracts: 100, holdersPerContract: 10 },
+  { contracts: 1, holdersPerContract: 3_000 },
+  { contracts: 10, holdersPerContract: 300 },
+  { contracts: 1, holdersPerContract: 10_000 },
+  { contracts: 10, holdersPerContract: 1_000 },
 ];
 
 /**
- * The first experiment, cost by state size and by level: the seven shapes
- * of the state at the three levels, the committee of the campaign, on both
- * ledgers. Twenty-one cells on a ledger, forty-two in all.
+ * Batch-size, Campaign-1 `packed` (`batchSize = 1`) comparison, multi-caller,
+ * and `viewCheck` sweeps (Part B, items 6 & 7). Cells exceeding target limits
+ * (`EIP-7825` 16,777,216 gas cap and 30M block gas limit on `node`) are
+ * omitted on `node` and recorded as `fits=false` in `cost-k-batching-gas.csv`.
  */
-export const EXPERIMENT_1: readonly GridCell[] = SHAPES_OF_THE_STATE.flatMap(
-  ({ contracts, holdersPerContract }) =>
+export const BATCH_AND_CALLER_SWEEPS: readonly GridCell[] = [
+  // Campaign-1 comparison series: `packed` at `batchSize = 1` across 1, 10, 100, 1,000 entries (1 contract).
+  ...[1, 10, 100, 1_000].map((holdersPerContract) => ({
+    contracts: 1,
+    holdersPerContract,
+    level: "packed" as const,
+    batchSize: 1,
+    band: `${holdersPerContract.toLocaleString("en-US")} entries, b=1`,
+  })),
+  // B6: viewCheck="none" control at N=4 (reference shape).
+  {
+    contracts: REFERENCE_SHAPE.contracts,
+    holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
+    viewCheck: "none",
+    band: "1,000 entries, view-check control",
+  },
+  // B7: batchSize sweep at 1,000 entries (1 contract, N=4, Q=3) on simulated (all 1..1024 fit).
+  ...[4, 64, 256, 1024].map((batchSize) => ({
+    contracts: 1,
+    holdersPerContract: 1_000,
+    level: "packed" as const,
+    batchSize,
+    ledgers: ["simulated"] as const,
+    band: "1,000 entries, batch sweep",
+  })),
+  ...[1, 4, 64, 256, 1024].flatMap((batchSize) => [
+    {
+      contracts: 1,
+      holdersPerContract: 1_000,
+      level: "digest" as const,
+      batchSize,
+      ledgers: ["simulated"] as const,
+      band: "1,000 entries, batch sweep",
+    },
+    {
+      contracts: 1,
+      holdersPerContract: 1_000,
+      level: "packed-digest" as const,
+      batchSize,
+      ledgers: ["simulated"] as const,
+      band: "1,000 entries, batch sweep",
+    },
+  ]),
+  // B7: batchSize sweep on `node` up to each level's EIP-7825 / block-gas limit (64 for packed/digest, 256 for packed-digest).
+  ...[4, 64].map((batchSize) => ({
+    contracts: 1,
+    holdersPerContract: 1_000,
+    level: "packed" as const,
+    batchSize,
+    ledgers: ["node"] as const,
+    band: "1,000 entries, batch sweep",
+  })),
+  ...[1, 4, 64].map((batchSize) => ({
+    contracts: 1,
+    holdersPerContract: 1_000,
+    level: "digest" as const,
+    batchSize,
+    ledgers: ["node"] as const,
+    band: "1,000 entries, batch sweep",
+  })),
+  ...[1, 4, 64, 256].map((batchSize) => ({
+    contracts: 1,
+    holdersPerContract: 1_000,
+    level: "packed-digest" as const,
+    batchSize,
+    ledgers: ["node"] as const,
+    band: "1,000 entries, batch sweep",
+  })),
+  // B7: largest fitting batchSize at 10,000 entries (1 contract) alongside default 16.
+  {
+    contracts: 1,
+    holdersPerContract: 10_000,
+    level: "packed",
+    batchSize: 64,
+    band: "10,000 entries, max batch",
+  },
+  {
+    contracts: 1,
+    holdersPerContract: 10_000,
+    level: "digest",
+    batchSize: 64,
+    band: "10,000 entries, max batch",
+  },
+  {
+    contracts: 1,
+    holdersPerContract: 10_000,
+    level: "packed-digest",
+    batchSize: 256,
+    band: "10,000 entries, max batch",
+  },
+  // B7: parallel staging callers on EVM-EVM (`node`): disjoint W=2, 4 + uncoordinated duplicate W=2.
+  ...[2, 4].flatMap((stagingCallers) =>
+    EXPERIMENT_LEVELS.map((level) => ({
+      contracts: 1,
+      holdersPerContract: 1_000,
+      level,
+      stagingCallers,
+      ledgers: ["node"] as const,
+      band: "1,000 entries, caller sweep",
+    })),
+  ),
+  ...EXPERIMENT_LEVELS.map((level) => ({
+    contracts: 1,
+    holdersPerContract: 1_000,
+    level,
+    stagingCallers: 2,
+    duplicateStagingCallers: true,
+    ledgers: ["node"] as const,
+    band: "1,000 entries, duplicate-caller sweep",
+  })),
+];
+
+/**
+ * The first experiment, cost by state size, level, batching, and callers.
+ */
+export const EXPERIMENT_1: readonly GridCell[] = [
+  ...SHAPES_OF_THE_STATE.flatMap(({ contracts, holdersPerContract }) =>
     EXPERIMENT_LEVELS.map((level) => ({
       contracts,
       holdersPerContract,
       level,
     })),
-);
-
-/** The sizes of the committee of the second experiment: one member; the worked example of the paper; then 3f + 1 for f = 1 to 6. */
-export const COMMITTEES_OF_THE_SWEEP: readonly number[] = [
-  1, 3, 4, 7, 10, 13, 16, 19,
+  ),
+  ...BATCH_AND_CALLER_SWEEPS,
 ];
 
-/**
- * The second experiment, cost by the size of the committee: eight
- * committees at the reference cell and at packed, on both ledgers. Sixteen
- * cells.
- */
-export const EXPERIMENT_2: readonly GridCell[] = COMMITTEES_OF_THE_SWEEP.map(
-  (committeeSize) => ({
+/** The sizes of the committee of the second experiment: one member; the worked example of the paper; then 3f + 1 for f = 1 to 6, and 31 (f = 10). */
+export const COMMITTEES_OF_THE_SWEEP: readonly number[] = [
+  1, 3, 4, 7, 10, 13, 16, 19, 31,
+];
+
+/** Multi-process committee cells on `node` (Part C): dedicated-core N=4,7,10,13 + shared-core N=16,19,31 at 0 ms, plus 10/50/100/200 ms delays at N=4,7. */
+export const MULTIPROCESS_COMMITTEE_SWEEP: readonly GridCell[] = [
+  ...[4, 7, 10, 13, 16, 19, 31].map((committeeSize) => ({
     contracts: REFERENCE_SHAPE.contracts,
     holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
     committeeSize,
-  }),
-);
+    memberExecutionMode: "multiprocess" as const,
+    messageDelayMs: 0,
+    ledgers: ["node"] as const,
+    band:
+      committeeSize <= 13
+        ? "1,000 entries, multiprocess"
+        : "1,000 entries, multiprocess shared-core",
+  })),
+  ...[10, 50, 100, 200].flatMap((messageDelayMs) =>
+    [4, 7].map((committeeSize) => ({
+      contracts: REFERENCE_SHAPE.contracts,
+      holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
+      committeeSize,
+      memberExecutionMode: "multiprocess" as const,
+      messageDelayMs,
+      ledgers: ["node"] as const,
+      band: `1,000 entries, multiprocess ${messageDelayMs} ms`,
+    })),
+  ),
+];
 
 /**
- * The seventeen faults of the exit experiment, by their id in the
- * catalogue, in its order: the fourteen of the appendix and the three
- * silent calls that extend them.
+ * The second experiment, cost by the size of the committee (in-process, viewCheck="none" control at N=19, and multi-process).
+ */
+export const EXPERIMENT_2: readonly GridCell[] = [
+  ...COMMITTEES_OF_THE_SWEEP.map((committeeSize) => ({
+    contracts: REFERENCE_SHAPE.contracts,
+    holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
+    committeeSize,
+  })),
+  {
+    contracts: REFERENCE_SHAPE.contracts,
+    holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
+    committeeSize: 19,
+    viewCheck: "none",
+    band: "1,000 entries, N=19 view-check control",
+  },
+  ...MULTIPROCESS_COMMITTEE_SWEEP,
+];
+
+/**
+ * The faults of the exit experiment, by their id/ref in the catalogue.
  */
 export const EXIT_FAULTS: readonly string[] = [
   "fabricated-value",
@@ -321,6 +504,15 @@ export const EXIT_FAULTS: readonly string[] = [
   "silent-view",
   "silent-prepare",
   "silent-approve",
+  "duplicate-key-view",
+  "unequal-view",
+  "incomplete-consolidated-view",
+  "primary-writer-takeover",
+  "partial-block-prestage",
+  "silent-leader",
+  "silent-leader/at-agreement",
+  "silent-leader/at-closure",
+  "expired-global-timeout",
 ];
 
 /**
@@ -404,8 +596,18 @@ const SECOND_REGIME_EXIT: readonly GridCell[] = [
   fault: { id: WITHHELD_C_STAR, faultyMembers },
 }));
 
-/** Fifty-seven first-regime and three second-regime cells per ledger. */
+/** Fault-free control cells for Experiment 3's committees `(4, 3)` and `(7, 5)` (B4). */
+export const EXIT_CONTROLS: readonly GridCell[] = [4, 7].map(
+  (committeeSize) => ({
+    contracts: REFERENCE_SHAPE.contracts,
+    holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
+    committeeSize,
+  }),
+);
+
+/** First-regime, second-regime, and matched fault-free controls per ledger. */
 export const EXPERIMENT_3: readonly GridCell[] = [
+  ...EXIT_CONTROLS,
   ...FIRST_REGIME_EXIT,
   ...SECOND_REGIME_EXIT,
 ];

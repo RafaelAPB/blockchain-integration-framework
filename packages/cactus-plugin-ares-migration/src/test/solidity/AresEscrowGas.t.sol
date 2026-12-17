@@ -442,14 +442,16 @@ contract AresEscrowGasTest is Test {
     // ---- the calls -----------------------------------------------------------
 
     function _stageCall(Plan memory plan, Entry memory entry) private pure returns (bytes memory) {
+        bytes[] memory entries = new bytes[](1);
+        entries[0] = abi.encodePacked(entry.layer, uint32(entry.key.length), entry.key, entry.value);
         return abi.encodeWithSelector(
-            AresEscrow.stage.selector,
+            AresEscrow.storeBatch.selector,
             plan.cStar,
             plan.dStar,
             entry.index,
-            entry.layer,
-            entry.key,
-            entry.value,
+            uint256(1),
+            entry.leaf,
+            entries,
             entry.proof
         );
     }
@@ -609,7 +611,7 @@ contract AresEscrowGasTest is Test {
 
     /** A new escrow for the committee, prepared with the plan's tuple by the quorum. */
     function _prepared(Plan memory plan) private returns (AresEscrow escrow) {
-        escrow = new AresEscrow(members, QUORUM, uint8(AresEscrow.Granularity.Packed));
+        escrow = new AresEscrow(members, QUORUM, uint8(AresEscrow.Granularity.Packed), 1_000_000_000);
         for (uint256 i = 0; i < QUORUM; i++) {
             vm.prank(members[i]);
             escrow.prepare(plan.cStar, plan.dStar, plan.leafCount, plan.depth);
@@ -618,8 +620,10 @@ contract AresEscrowGasTest is Test {
     }
 
     function _stageAsWriter(AresEscrow escrow, Plan memory plan, Entry memory entry) private {
+        bytes[] memory entries = new bytes[](1);
+        entries[0] = abi.encodePacked(entry.layer, uint32(entry.key.length), entry.key, entry.value);
         vm.prank(WRITER);
-        escrow.stage(plan.cStar, plan.dStar, entry.index, entry.layer, entry.key, entry.value, entry.proof);
+        escrow.storeBatch(plan.cStar, plan.dStar, entry.index, 1, entry.leaf, entries, entry.proof);
     }
 
     // ---- assertions ----------------------------------------------------------

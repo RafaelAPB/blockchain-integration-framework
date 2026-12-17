@@ -8,6 +8,7 @@ import { keccak256Hex } from "../cryptography/canonical";
 import {
   DEFAULT_MIGRATION_GRANULARITY,
   endorsementQuorumOf,
+  timeoutsOf,
 } from "../protocol/ares-cfg";
 import {
   MemberKeyPair,
@@ -34,7 +35,13 @@ function bindingDigest(
     migrationId: instance.migrationId,
     sourceLedgerId: instance.sourceLedgerId,
     targetLedgerId: instance.targetLedgerId,
-    migratorAddress: instance.migratorAddress,
+    ...(instance.migratorAddress === undefined
+      ? {}
+      : { migratorAddress: instance.migratorAddress }),
+    ...(instance.endorsementQuorumSize === undefined
+      ? {}
+      : { endorsementQuorumSize: instance.endorsementQuorumSize }),
+    ...(instance.deltaAMs === undefined ? {} : { deltaAMs: instance.deltaAMs }),
     memberId,
     targetKey,
   });
@@ -95,23 +102,53 @@ export function migrationInstanceDigest(cfg: InstanceConfig): string {
 }
 
 export function migrationInvitation(
-  cfg: InstanceConfig & { readonly migratorAddress: string },
+  cfg: InstanceConfig & {
+    readonly migratorAddress: string;
+    readonly deltaAMs?: number;
+  },
+): IMigrationInvitation & { readonly migratorAddress: string };
+export function migrationInvitation(
+  cfg: InstanceConfig & {
+    readonly migratorAddress?: string;
+    readonly deltaAMs?: number;
+  },
+): IMigrationInvitation;
+export function migrationInvitation(
+  cfg: InstanceConfig & {
+    readonly migratorAddress?: string;
+    readonly deltaAMs?: number;
+  },
 ): IMigrationInvitation {
-  const { migrationId, sourceLedgerId, targetLedgerId, migratorAddress } = cfg;
-  return {
+  const {
     migrationId,
     sourceLedgerId,
     targetLedgerId,
     migratorAddress,
+    deltaAMs,
+  } = cfg;
+  return {
+    migrationId,
+    sourceLedgerId,
+    targetLedgerId,
+    ...(migratorAddress === undefined ? {} : { migratorAddress }),
+    ...(deltaAMs === undefined
+      ? {}
+      : {
+          endorsementQuorumSize: cfg.endorsementQuorumSize,
+          deltaAMs,
+        }),
     instanceDigest: migrationInstanceDigest(cfg),
   };
 }
 
 type BindingConfig = InstanceConfig &
-  Pick<AresConfig, "migratorAddress" | "targetKeyBindings">;
+  Pick<
+    AresConfig,
+    "migratorAddress" | "targetKeyBindings" | "timeouts" | "budgets"
+  >;
 type ControllerReadback = Pick<
   IMigratorInspection,
-  "migratorAddress" | "approverKeys" | "threshold"
+  "migratorAddress" | "approverKeys" | "threshold" | "globalTimeoutHeight"
 >;
 
 /** B1 checks the *authorized* controllers, not the members that happened to vote.
@@ -135,7 +172,6 @@ export function evaluateB1Bindings(
       "migrationId",
       "sourceLedgerId",
       "targetLedgerId",
-      "migratorAddress",
     ] as const) {
       if (
         typeof expectedInstance[field] !== "string" ||
@@ -145,10 +181,46 @@ export function evaluateB1Bindings(
         return reject("unexpected-instance");
       }
     }
+    if (
+      typeof config.migratorAddress !== "string" ||
+      !config.migratorAddress.length
+    ) {
+      return reject("unexpected-instance");
+    }
+    if (
+      expectedInstance.migratorAddress !== undefined &&
+      (!expectedInstance.migratorAddress.length ||
+        config.migratorAddress !== expectedInstance.migratorAddress)
+    ) {
+      return reject("unexpected-instance");
+    }
+    if (
+      expectedInstance.endorsementQuorumSize !== undefined &&
+      config.endorsementQuorumSize !== expectedInstance.endorsementQuorumSize
+    ) {
+      return reject("unexpected-instance");
+    }
+    if (
+      expectedInstance.deltaAMs !== undefined &&
+      timeoutsOf(config).deltaAMs !== expectedInstance.deltaAMs
+    ) {
+      return reject("unexpected-instance");
+    }
     if (expectedInstance.instanceDigest !== migrationInstanceDigest(config))
       return reject("unexpected-instance-digest");
-    if (inspection.migratorAddress !== expectedInstance.migratorAddress)
+    if (
+      inspection.migratorAddress !== config.migratorAddress ||
+      (expectedInstance.migratorAddress !== undefined &&
+        inspection.migratorAddress !== expectedInstance.migratorAddress)
+    )
       return reject("unexpected-migrator");
+    if (
+      inspection.globalTimeoutHeight !== undefined &&
+      config.timeouts?.deltaGHeight !== undefined &&
+      inspection.globalTimeoutHeight !== timeoutsOf(config).deltaGHeight
+    ) {
+      return reject("wrong-global-timeout");
+    }
     const members = new Set(config.committee);
     if (
       !Array.isArray(config.committee) ||

@@ -85,6 +85,9 @@ import {
   ViewEntry,
   ViewHeader,
   ViewRejectionReason,
+  batchSizeOf,
+  planBlock,
+  planBodyHex,
   viewEntriesRoot,
   viewOpeningDigest,
   configuredGranularityOf,
@@ -154,11 +157,20 @@ export type EvalFaultId =
   | "delayed-transaction"
   | "silent-view"
   | "silent-prepare"
-  | "silent-approve";
+  | "silent-approve"
+  | "duplicate-key-view"
+  | "unequal-view"
+  | "incomplete-consolidated-view"
+  | "primary-writer-takeover"
+  | "partial-block-prestage"
+  | "silent-leader"
+  | "expired-global-timeout";
 
 /** Where a fault enters the run. */
 export type EvalInjectionPoint =
   | "configuration"
+  | "agreement"
+  | "closure"
   | "view"
   | "c-star"
   | "d-star"
@@ -234,11 +246,17 @@ export type DetectionMarker =
    * do without the member.
    */
   | { readonly kind: "ledger-silent"; readonly methods: readonly string[] }
-  /** The abort that first exposes a missing contribution. */
+  /** The abort that first exposes a missing contribution or expired global timeout. */
   | {
       readonly kind: "abort";
-      readonly reason: "plan-not-fully-staged" | typeof C_STAR_SHORTAGE;
-    };
+      readonly reason:
+        | "plan-not-fully-staged"
+        | typeof C_STAR_SHORTAGE
+        | "commit-refused:commit-after-global-timeout"
+        | "leader";
+    }
+  /** Backup writer completed staging after primary writer stalled at delta_W. */
+  | { readonly kind: "writer-takeover" };
 
 /** One form a fault takes, by the digest or the round it enters. */
 export interface EvalFaultVariant {
@@ -662,7 +680,7 @@ export const EVAL_FAULTS: readonly EvalFault[] = [
         waitApplies: true,
         prescribed: "by-the-wait",
         blame: "nobody",
-        detection: silentCall("stage", "stageBatch"),
+        detection: silentCall("storeBatch"),
       },
     ],
   },
@@ -724,6 +742,176 @@ export const EVAL_FAULTS: readonly EvalFault[] = [
         prescribed: "without-the-member",
         blame: "nobody",
         detection: silentCall("approve"),
+      },
+    ],
+  },
+  {
+    id: "duplicate-key-view",
+    ordinal: 18,
+    origin: "extension",
+    family: "evidence",
+    omission: null,
+    description:
+      "A member publishes a signed view repeating a scoped key twice.",
+    variants: [
+      {
+        ref: "duplicate-key-view",
+        description:
+          "The member duplicates the first entry of its view under a recomputed view root.",
+        injectionPoint: "view",
+        waitApplies: false,
+        prescribed: "committed",
+        blame: "deviators",
+        detection: rejectedView("deviator", ["malformed-view"]),
+      },
+    ],
+  },
+  {
+    id: "unequal-view",
+    ordinal: 19,
+    origin: "extension",
+    family: "omission",
+    omission: "withheld",
+    description:
+      "Under viewCheck='equal', a member publishes a sound partial view.",
+    variants: [
+      {
+        ref: "unequal-view",
+        description:
+          "The member omits the last entry of its view under viewCheck='equal'; verifyView rejects without blaming.",
+        injectionPoint: "view",
+        waitApplies: false,
+        prescribed: "committed",
+        blame: "nobody",
+        detection: rejectedView("deviator", ["unequal-view"]),
+      },
+    ],
+  },
+  {
+    id: "incomplete-consolidated-view",
+    ordinal: 20,
+    origin: "extension",
+    family: "omission",
+    omission: "withheld",
+    description:
+      "At step 2.9, the proposed consolidated view omits an entry of honest views.",
+    variants: [
+      {
+        ref: "incomplete-consolidated-view",
+        description:
+          "Honest members detect V_i not subset of V*, emit a signed view-closure challenge, and abort.",
+        injectionPoint: "c-star",
+        waitApplies: false,
+        prescribed: "aborted",
+        blame: "nobody",
+        detection: { kind: "abort", reason: C_STAR_SHORTAGE },
+      },
+    ],
+  },
+  {
+    id: "primary-writer-takeover",
+    ordinal: 21,
+    origin: "extension",
+    family: "omission",
+    omission: "writer",
+    description:
+      "The primary writer stalls midway through batch storage and a backup member takes over after delta_W.",
+    variants: [
+      {
+        ref: "primary-writer-takeover",
+        description:
+          "Primary writer stalls after half the batches; backup member completes remaining batches via open storeBatch.",
+        injectionPoint: "staging",
+        waitApplies: true,
+        prescribed: "committed",
+        blame: "nobody",
+        detection: { kind: "writer-takeover" },
+      },
+    ],
+  },
+  {
+    id: "partial-block-prestage",
+    ordinal: 22,
+    origin: "extension",
+    family: "omission",
+    omission: "writer",
+    description:
+      "An external caller stores half of a batch before the relayer submits the full batch.",
+    variants: [
+      {
+        ref: "partial-block-prestage",
+        description:
+          "External caller stages an aligned half-block; storeBatch skips already-staged leaves and stores the rest cleanly.",
+        injectionPoint: "staging",
+        waitApplies: false,
+        prescribed: "committed",
+        blame: "nobody",
+        detection: { kind: "writer-takeover" },
+      },
+    ],
+  },
+  {
+    id: "silent-leader",
+    ordinal: 23,
+    origin: "extension",
+    family: "omission",
+    omission: "silent",
+    description:
+      "The leader stays silent before delivering the configuration, the agreement record, or the closure record.",
+    variants: [
+      {
+        ref: "silent-leader",
+        description:
+          "Leader stays silent at configuration delivery; members abort naming leader after delta_A.",
+        injectionPoint: "agreement",
+        waitApplies: true,
+        prescribed: "aborted",
+        blame: "nobody",
+        detection: { kind: "abort", reason: "leader" },
+      },
+      {
+        ref: "silent-leader/at-agreement",
+        description:
+          "Leader stays silent at agreement-record publication; members abort naming leader after delta_A.",
+        injectionPoint: "agreement",
+        waitApplies: true,
+        prescribed: "aborted",
+        blame: "nobody",
+        detection: { kind: "abort", reason: "leader" },
+      },
+      {
+        ref: "silent-leader/at-closure",
+        description:
+          "Leader stays silent at closure-record publication; members abort naming leader after delta_E.",
+        injectionPoint: "closure",
+        waitApplies: true,
+        prescribed: "aborted",
+        blame: "nobody",
+        detection: { kind: "abort", reason: "leader" },
+      },
+    ],
+  },
+  {
+    id: "expired-global-timeout",
+    ordinal: 24,
+    origin: "extension",
+    family: "omission",
+    omission: "writer",
+    description:
+      "Target height advances past delta_G before Commit executes, so the migrator refuses Commit.",
+    variants: [
+      {
+        ref: "expired-global-timeout",
+        description:
+          "Commit is attempted past globalTimeoutHeight delta_G and cleanly refused with commit-after-global-timeout.",
+        injectionPoint: "staging",
+        waitApplies: false,
+        prescribed: "aborted",
+        blame: "nobody",
+        detection: {
+          kind: "abort",
+          reason: "commit-refused:commit-after-global-timeout",
+        },
       },
     ],
   },
@@ -855,6 +1043,9 @@ export type EvalFaultRunOptions = Readonly<
       | "batchWriter"
       | "config"
       | "targetLedger"
+      | "consolidatedViewOverride"
+      | "primaryWriterFault"
+      | "leaderFault"
     >
   >
 >;
@@ -1120,8 +1311,9 @@ function forwardingTo(base: ITargetLedger): ITargetLedger {
     }),
     prepare: (memberId, cStar, dStar, leafCount, depth) =>
       base.prepare(memberId, cStar, dStar, leafCount, depth),
-    stage: (cStar, dStar, transaction) => base.stage(cStar, dStar, transaction),
-    stageBatch: (cStar, dStar, batch) => base.stageBatch(cStar, dStar, batch),
+    storeBatch: (cStar, dStar, batch, callerId) =>
+      base.storeBatch(cStar, dStar, batch, callerId),
+    ...(base.targetLimits && { targetLimits: base.targetLimits.bind(base) }),
     approve: (memberId, cStar, dStar) => base.approve(memberId, cStar, dStar),
     commit: (record) => base.commit(record),
     claim: (cStar, dStar, transaction) => base.claim(cStar, dStar, transaction),
@@ -1139,6 +1331,16 @@ function forwardingTo(base: ITargetLedger): ITargetLedger {
     approvals: () => base.approvals(),
     commitRecord: () => base.commitRecord(),
     finalState: () => base.finalState(),
+    ...(base.settledFinalState && {
+      settledFinalState: base.settledFinalState.bind(base),
+    }),
+    ...(base.finalGet && { finalGet: base.finalGet.bind(base) }),
+    ...(base.finalHas && { finalHas: base.finalHas.bind(base) }),
+    ...(base.finalVerify && { finalVerify: base.finalVerify.bind(base) }),
+    ...(base.isStagedBatch && { isStagedBatch: base.isStagedBatch.bind(base) }),
+    ...(base.globalTimeoutHeight && {
+      globalTimeoutHeight: base.globalTimeoutHeight.bind(base),
+    }),
     stagedEntries: () => base.stagedEntries(),
     isPrepared: () => base.isPrepared(),
     isCommitted: () => base.isCommitted(),
@@ -1207,14 +1409,10 @@ function escrowOfDelayingWriter(
   return {
     escrow: {
       ...forward,
-      stage: (cStar, dStar, transaction) =>
-        transaction.index === leaf
-          ? delayed(() => forward.stage(cStar, dStar, transaction))
-          : forward.stage(cStar, dStar, transaction),
-      stageBatch: (cStar, dStar, batch) =>
+      storeBatch: (cStar, dStar, batch, callerId) =>
         holdsLeaf(batch, leaf)
-          ? delayed(() => forward.stageBatch(cStar, dStar, batch))
-          : forward.stageBatch(cStar, dStar, batch),
+          ? delayed(() => forward.storeBatch(cStar, dStar, batch, callerId))
+          : forward.storeBatch(cStar, dStar, batch, callerId),
     },
     landed: () =>
       Promise.all([...inFlight]).then(() => {
@@ -1281,7 +1479,7 @@ export interface FaultDetection {
 }
 
 /** The methods of the escrow that stage the plan. */
-const STAGING_METHODS: readonly string[] = ["stage", "stageBatch"];
+const STAGING_METHODS: readonly string[] = ["storeBatch"];
 
 /**
  * The methods of the escrow that read what it holds staged. A ledger that
@@ -1290,6 +1488,7 @@ const STAGING_METHODS: readonly string[] = ["stage", "stageBatch"];
  */
 const STAGING_READS: readonly string[] = [
   "isStaged",
+  "isStagedBatch",
   "stagedCount",
   "fullyStaged",
 ];
@@ -1389,6 +1588,8 @@ export function detectionOf(
       }
       case "abort":
         return type === "aborted" && fields.reason === marker.reason;
+      case "writer-takeover":
+        return type === "checkpoint-recorded";
     }
   };
   const marks = (item: AresRunEvent | AresOperation): boolean => {
@@ -1860,6 +2061,156 @@ export async function buildEvalFault(
             of,
           ),
         },
+      });
+    }
+    case "duplicate-key-view": {
+      return built({
+        outcome: "committed",
+        run: {
+          members: withReaders(
+            scenario,
+            deviators,
+            (reader, memberId) =>
+              new ByzantineReader(reader, (honest) => {
+                const first = entryOf(honest, 0);
+                return withEntries(
+                  honest,
+                  [first, ...honest.entries],
+                  memberId,
+                  keyPairs,
+                );
+              }),
+          ),
+        },
+      });
+    }
+    case "unequal-view": {
+      if (scope.length < 2) {
+        throw new EvalFaultError(
+          "unequal-view needs a scope of at least two keys",
+        );
+      }
+      const cfgWithEqual = { ...config, viewCheck: "equal" as const };
+      return built({
+        outcome: "committed",
+        run: {
+          config: cfgWithEqual,
+          members: withReaders(
+            { ...scenario, config: cfgWithEqual },
+            deviators,
+            (reader, memberId) =>
+              new ByzantineReader(reader, (honest) =>
+                withEntries(
+                  honest,
+                  honest.entries.slice(0, honest.entries.length - 1),
+                  memberId,
+                  keyPairs,
+                ),
+              ),
+          ),
+        },
+      });
+    }
+    case "incomplete-consolidated-view": {
+      const sample = await scenario.members[0].reader.extractView(
+        scenario.config,
+      );
+      const truncated = sample.entries.slice(
+        0,
+        Math.max(0, sample.entries.length - 1),
+      );
+      const consolidatedViewOverride = {
+        entries: truncated,
+        digest: viewEntriesRoot(truncated),
+      };
+      return built({
+        outcome: "aborted",
+        reason: C_STAR_SHORTAGE,
+        abortMembers: committee,
+        run: { consolidatedViewOverride },
+      });
+    }
+    case "primary-writer-takeover": {
+      const approxUnits = Math.max(
+        1,
+        Math.ceil(scope.length / batchSizeOf(config)),
+      );
+      const halfUnits = Math.max(1, Math.floor(approxUnits / 2));
+      return built({
+        outcome: "committed",
+        stagedLeaf: stagedLeafOf(scenario),
+        run: {
+          primaryWriterFault: {
+            stallAfterUnits: approxUnits > 1 ? halfUnits : 0,
+          },
+        },
+      });
+    }
+    case "partial-block-prestage": {
+      return built({
+        outcome: "committed",
+        stagedLeaf: stagedLeafOf(scenario),
+        run: {
+          primaryWriterFault: {
+            stallAfterUnits: 0,
+            onStall: async (
+              targetLedger,
+              cStarLabel,
+              dStarLabel,
+              plan,
+              nextUnit,
+            ) => {
+              if (nextUnit.kind !== "block" || nextUnit.batch.blockSize <= 1) {
+                return;
+              }
+              const half = nextUnit.batch.blockSize >> 1;
+              const sub = planBlock(plan.tree, nextUnit.batch.firstIndex, half);
+              const granularity = configuredGranularityOf(config);
+              const withBodies =
+                granularity === "packed" || granularity === "digest";
+              const txs = plan.tree.transactions.slice(
+                nextUnit.batch.firstIndex,
+                nextUnit.batch.firstIndex + half,
+              );
+              await targetLedger.storeBatch(cStarLabel, dStarLabel, {
+                ...sub,
+                entries: withBodies ? txs.map((tx) => planBodyHex(tx)) : [],
+              });
+            },
+          },
+        },
+      });
+    }
+    case "silent-leader": {
+      const leaderFault =
+        variant.ref === "silent-leader/at-agreement"
+          ? ("silent-at-agreement" as const)
+          : variant.ref === "silent-leader/at-closure"
+            ? ("silent-at-closure" as const)
+            : ("silent-at-config" as const);
+      return built({
+        outcome: "aborted",
+        reason: "leader",
+        abortMembers: [leader],
+        run: { leaderFault },
+      });
+    }
+    case "expired-global-timeout": {
+      const forward = forwardingTo(scenario.target.target);
+      const expiredEscrow: ITargetLedger = {
+        ...forward,
+        commit: async () => {
+          throw new EscrowDisciplineError(
+            "commit-after-global-timeout",
+            "target height exceeded globalTimeoutHeight delta_G",
+          );
+        },
+      };
+      return built({
+        outcome: "aborted",
+        reason: "commit-refused:commit-after-global-timeout",
+        abortMembers: [leader],
+        run: { targetLedger: expiredEscrow },
       });
     }
   }

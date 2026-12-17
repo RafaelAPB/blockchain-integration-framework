@@ -80,6 +80,7 @@ import {
 } from "../../../../main/typescript/views/ledger-reader";
 import {
   buildPlanWithDigest,
+  claimEntry as claimPlanEntry,
   targetKeyOf,
 } from "../../../../main/typescript/migration/plan";
 import { StagedPlanTransaction } from "../../../../main/typescript/migration/plan-digest";
@@ -157,6 +158,11 @@ import {
   writeManifest,
 } from "./eval-manifest";
 import { appendRegistry } from "./eval-registry";
+import {
+  MultiprocessCommittee,
+  MultiprocessRunMetrics,
+} from "./multiprocess-runner";
+import { currentPeakRssBytes } from "../eval-campaign/hardware";
 // The catalogue, and nothing that leads back to ./experiments: that module
 // takes the default factory of the reporter as it loads, and a path back
 // to it from here left the factory of the campaign undefined at run time.
@@ -237,7 +243,7 @@ function record(stats: CallStats, elapsedMs: number): void {
  * calls made in the name of a member, and the calls that stage the plan.
  */
 export interface EscrowCallStarted {
-  readonly method: "prepare" | "approve" | "stage" | "stageBatch";
+  readonly method: "prepare" | "approve" | "storeBatch";
   /**
    * The member the call is in the name of; null for a staging call, which
    * is the writer's and no member's.
@@ -321,12 +327,8 @@ export function instrumentTarget(
       handedOver.push({ receipt, member });
     });
   }
-  const staging = (
-    method: "stage" | "stageBatch",
-    leaf: number,
-    leafCount: number,
-  ): void => {
-    onCall?.({ method, member: null, leaf, leafCount });
+  const staging = (leaf: number, leafCount: number): void => {
+    onCall?.({ method: "storeBatch", member: null, leaf, leafCount });
   };
   const inTheNameOf = (
     entryPoint: MemberEntryPoint,
@@ -353,24 +355,31 @@ export function instrumentTarget(
       inTheNameOf("prepare", memberId, prepare, () =>
         target.prepare(memberId, cStar, dStar, leafCount, depth),
       ),
-    stage: (cStar, dStar, transaction) => {
-      staging("stage", transaction.index, 1);
-      return timedCall(
-        stage,
-        () => target.stage(cStar, dStar, transaction),
-        stageDurations,
-      );
-    },
-    stageBatch: (cStar, dStar, batch) => {
-      staging("stageBatch", batch.firstIndex, batch.blockSize);
+    storeBatch: (cStar, dStar, batch, callerId) => {
+      staging(batch.firstIndex, batch.blockSize);
       return timedCall(stageBatch, () =>
         timedCall(
           stage,
-          () => target.stageBatch(cStar, dStar, batch),
+          () => target.storeBatch(cStar, dStar, batch, callerId),
           stageDurations,
         ),
       );
     },
+    ...(target.targetLimits && {
+      targetLimits: target.targetLimits.bind(target),
+    }),
+    ...(target.isStagedBatch && {
+      isStagedBatch: target.isStagedBatch.bind(target),
+    }),
+    ...(target.settledFinalState && {
+      settledFinalState: target.settledFinalState.bind(target),
+    }),
+    ...(target.finalGet && { finalGet: target.finalGet.bind(target) }),
+    ...(target.finalHas && { finalHas: target.finalHas.bind(target) }),
+    ...(target.finalVerify && { finalVerify: target.finalVerify.bind(target) }),
+    ...(target.globalTimeoutHeight && {
+      globalTimeoutHeight: target.globalTimeoutHeight.bind(target),
+    }),
     claim: (cStar, dStar, transaction) =>
       timedCall(claim, () => target.claim(cStar, dStar, transaction)),
     approve: (memberId, cStar, dStar) =>
@@ -906,8 +915,8 @@ export interface EvalRunResult {
   readonly status: "committed" | "aborted";
   readonly configuration: ReturnType<typeof evalConfigurationOf>;
   readonly vetted: boolean;
-  /** Signed complaints actually appended, including those on an aborted run. */
-  readonly complaintCount: number;
+  /** Signed challenges actually appended, including those on an aborted run. */
+  readonly challengeCount: number;
   readonly abort?: { readonly phase: string; readonly reason: string };
   /**
    * Per-phase latency in milliseconds. agree / extract / consolidate /
@@ -916,13 +925,15 @@ export interface EvalRunResult {
    * of the instrumented port calls; approvalRound is the span from the last
    * checkpoint (the plan fully staged) to the last approval the run
    * collected. This last diagnostic overlaps verification/approve; do
-   * not stack it. Extraction excludes closure; migrationOther excludes
-   * prepare, staging, member verification, approvals and commit.
+   * not stack it. Extraction excludes closure; consolidate excludes
+   * viewCheck; migrationOther excludes prepare, staging, member
+   * verification, approvals and commit.
    */
   readonly phaseLatencyMs: {
     readonly agree: number;
     readonly extract: number;
     readonly closure: number;
+    readonly viewCheck: number;
     readonly consolidate: number;
     readonly endorseCStar: number;
     readonly endorseDStar: number;
@@ -932,7 +943,9 @@ export interface EvalRunResult {
     readonly approve: number;
     readonly approvalRound: number;
     readonly commit: number;
+    readonly decommission: number;
     readonly migrationOther: number;
+    readonly postMigration: number;
     readonly total: number;
   };
   /**
@@ -1192,6 +1205,18 @@ export interface EvalRunResult {
    * in every run of a report.
    */
   readonly load?: RunLoad;
+  /** Peak resident set size (bytes) observed at the end of the run. */
+  readonly peakRssBytes?: number;
+  /** Sub-timings of `verifyView` and per-member `extractView` (Part B, item 6). */
+  readonly viewCheckTimings?: {
+    readonly mandatoryViewCheckMs: number;
+    readonly furtherViewCheckMs: number;
+    readonly memberExtractMinMs: number | null;
+    readonly memberExtractMedianMs: number | null;
+    readonly memberExtractMaxMs: number | null;
+  };
+  /** Multi-process IPC + child-CPU telemetry when `memberExecutionMode === "multiprocess"`. */
+  readonly multiprocess?: MultiprocessRunMetrics | null;
 }
 
 /** The load averages of the machine: 1, 5 and 15 minutes, as the system reports them. */
@@ -1433,8 +1458,73 @@ function committedOutcome(outcome: AresRunOutcome): CommittedOutcome | null {
   return outcome.status === "committed" ? outcome : null;
 }
 
-function byteLengthOf(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value));
+/**
+ * Single-pass, zero-allocation UTF-8 byte counter matching
+ * `Buffer.byteLength(JSON.stringify(value))` without materializing one
+ * multi-hundred-MB string in V8 heap for 3,000-10,000 entry bundles.
+ */
+export function byteLengthOf(value: unknown): number {
+  if (value === null || value === undefined) {
+    return 4;
+  }
+  if (typeof value === "boolean") {
+    return value ? 4 : 5;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value).length : 4;
+  }
+  if (typeof value === "string") {
+    return Buffer.byteLength(JSON.stringify(value));
+  }
+  if (typeof value !== "object") {
+    return 4;
+  }
+  const withToJson = value as { toJSON?: () => unknown };
+  if (typeof withToJson.toJSON === "function") {
+    return byteLengthOf(withToJson.toJSON());
+  }
+  if (Array.isArray(value)) {
+    let total = 2;
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) total += 1;
+      const item: unknown = value[i];
+      total +=
+        item === undefined ||
+        typeof item === "function" ||
+        typeof item === "symbol"
+          ? 4
+          : byteLengthOf(item);
+    }
+    return total;
+  }
+  if (value instanceof Uint8Array) {
+    // JSON.stringify(new Uint8Array([a, b])) -> '{"0":a,"1":b}'
+    if (value.length === 0) return 2;
+    let total = 2;
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) total += 1;
+      const byteVal = value[i] ?? 0;
+      const valDigits = byteVal < 10 ? 1 : byteVal < 100 ? 2 : 3;
+      total += 2 + String(i).length + 1 + valDigits;
+    }
+    return total;
+  }
+  let total = 2;
+  let count = 0;
+  for (const [key, fieldVal] of Object.entries(value)) {
+    if (
+      fieldVal === undefined ||
+      typeof fieldVal === "function" ||
+      typeof fieldVal === "symbol"
+    ) {
+      continue;
+    }
+    if (count > 0) total += 1;
+    count += 1;
+    total +=
+      Buffer.byteLength(JSON.stringify(key)) + 1 + byteLengthOf(fieldVal);
+  }
+  return total;
 }
 
 /** The operation log of one run of a cell, and the count of its operations by kind. */
@@ -1498,6 +1588,8 @@ function arrivalRuleOf(fault: BuiltEvalFault): ArrivalRule {
     case "stale-record":
     case "out-of-scope-key":
     case "unsigned-view":
+    case "duplicate-key-view":
+    case "unequal-view":
       return { kind: "view-of-a-member-at-fault" };
     case "second-view":
     case "forged-view":
@@ -1520,10 +1612,23 @@ function arrivalRuleOf(fault: BuiltEvalFault): ArrivalRule {
           fault.variant.injectionPoint as "configuration" | "c-star" | "d-star",
         ),
       };
+    case "incomplete-consolidated-view":
+      return { kind: "phase", phase: "c-star-endorsement" };
+    case "silent-leader":
+      return {
+        kind: "phase",
+        phase:
+          fault.variant.injectionPoint === "closure"
+            ? "consolidation"
+            : "agreement",
+      };
     case "off-plan-staging":
     case "delayed-transaction":
       return { kind: "staging-of-the-leaf" };
     case "omitted-transaction":
+    case "primary-writer-takeover":
+    case "partial-block-prestage":
+    case "expired-global-timeout":
       return { kind: "phase", phase: "migration" };
   }
 }
@@ -1702,6 +1807,15 @@ function runOptionsOf(
   scenario: BuiltEvalScenario,
   fault: BuiltEvalFault | undefined,
 ): AresRunOptions {
+  const callerCount = scenario.variables.stagingCallers;
+  const stagingCallers =
+    callerCount !== undefined && callerCount > 1
+      ? Array.from(
+          { length: callerCount },
+          (_, idx) =>
+            scenario.config.committee[idx % scenario.config.committee.length],
+        )
+      : undefined;
   const base: AresRunOptions = {
     config: scenario.config,
     members: scenario.members,
@@ -1709,6 +1823,13 @@ function runOptionsOf(
     sourceAnchor: scenario.source.anchor,
     targetLedger: scenario.target.target,
     rounds: scenario.roundsPolicy,
+    ...(stagingCallers === undefined ? {} : { stagingCallers }),
+    ...(scenario.variables.duplicateStagingCallers === true
+      ? { duplicateStagingCallers: true }
+      : {}),
+    ...(scenario.variables.allowBatchHalving === undefined
+      ? {}
+      : { allowBatchHalving: scenario.variables.allowBatchHalving }),
   };
   return fault === undefined ? base : withEvalFault(base, fault);
 }
@@ -1914,8 +2035,10 @@ async function measureOneRun(
   const subphaseStarts = new Map<AresRunSubphase, bigint>();
   const subphaseNs: Record<AresRunSubphase, bigint> = {
     closure: 0n,
+    "view-check": 0n,
     prepare: 0n,
     verification: 0n,
+    decommission: 0n,
   };
   let abortedAt: bigint | null = null;
   // Held in an object: a `let` that only a callback assigns would be
@@ -1989,8 +2112,38 @@ async function measureOneRun(
     targetBytesBefore = facade.besu.simulatedCore.writtenBytes;
   }
 
+  let multiprocessCommittee: MultiprocessCommittee | null = null;
+  if (scenario.variables.memberExecutionMode === "multiprocess") {
+    multiprocessCommittee = new MultiprocessCommittee(
+      base.config.committee,
+      scenario.keyPairs,
+      scenario.pubKeyring,
+      scenario.variables.messageDelayMs ?? 0,
+    );
+    await multiprocessCommittee.start();
+  }
+
   const startedNs = hrtimeNs();
-  const outcome = await run.execute();
+  let outcome: AresRunOutcome;
+  let multiprocessMetrics: MultiprocessRunMetrics | null = null;
+  try {
+    outcome = await run.execute();
+    if (multiprocessCommittee !== null) {
+      await multiprocessCommittee.executeProtocolRounds({
+        cfg: outcome.evidence.config,
+        cfgDigest: outcome.evidence.cfgDigest,
+        views: outcome.evidence.acceptedViews,
+        commitment: outcome.evidence.sourceLedgerCommitment,
+        consolidatedView: outcome.evidence.consolidatedView,
+        cStar: outcome.evidence.cStarDigest,
+        dStar: outcome.evidence.dStarDigest,
+      });
+    }
+  } finally {
+    if (multiprocessCommittee !== null) {
+      multiprocessMetrics = await multiprocessCommittee.collectMetricsAndStop();
+    }
+  }
   // The time of the run is the run's own: what the fault still holds in
   // flight when it ends is not part of it.
   const finishedNs = hrtimeNs();
@@ -2014,8 +2167,15 @@ async function measureOneRun(
   };
   const migrationMs = phaseMs("migration");
   const closureMs = nsToMs(subphaseNs.closure);
+  const viewCheckMs = nsToMs(subphaseNs["view-check"]);
   const prepareMs = nsToMs(subphaseNs.prepare);
   const verificationMs = nsToMs(subphaseNs.verification);
+  const decommissionMs = nsToMs(subphaseNs.decommission);
+  const migrationFinishedAt = finishedAt.get("migration");
+  const postMigrationMs =
+    migrationFinishedAt !== undefined && finishedNs >= migrationFinishedAt
+      ? nsToMs(finishedNs - migrationFinishedAt)
+      : 0;
   // The approval round: from the checkpoint that stages the last layer (the
   // plan is on the escrow) to the last approval the run collected.
   const approvalRoundMs =
@@ -2029,7 +2189,8 @@ async function measureOneRun(
       verificationMs -
       targetTimed.stage.totalMs -
       targetTimed.approve.totalMs -
-      targetTimed.commit.totalMs,
+      targetTimed.commit.totalMs -
+      decommissionMs,
   );
 
   // Target-side on-chain cost: transactions/bytes/gas between the snapshots.
@@ -2083,10 +2244,10 @@ async function measureOneRun(
     (sum, publication) => sum + byteLengthOf(publication),
     0,
   );
-  const complaintCount = evidence.logRecords.filter(
+  const challengeCount = evidence.logRecords.filter(
     (publication) =>
       publication.kind === "protocol" &&
-      publication.record.kind === "complaint",
+      publication.record.kind === "challenge",
   ).length;
   const creation = nodeFacade?.node.deploymentReceipt;
   const deployment =
@@ -2136,12 +2297,7 @@ async function measureOneRun(
       // After the costs of the run were taken above: the claims are the
       // users', and their gas is not the run's.
       const gasBefore = claimGasOf(scenario);
-      claimed = await claimThePlan(
-        run,
-        scenario,
-        committed,
-        targetTimed.target,
-      );
+      claimed = await claimEntry(run, scenario, committed, targetTimed.target);
       const gasAfter = claimGasOf(scenario);
       claimGasTotal =
         gasBefore === null || gasAfter === null ? null : gasAfter - gasBefore;
@@ -2306,7 +2462,7 @@ async function measureOneRun(
     status: outcome.status,
     configuration,
     vetted: outcome.vetted,
-    complaintCount,
+    challengeCount,
     abort:
       outcome.status === "aborted"
         ? { phase: outcome.phase, reason: outcome.reason }
@@ -2314,9 +2470,10 @@ async function measureOneRun(
     operations: operationLog?.counts ?? {},
     phaseLatencyMs: {
       agree: phaseMs("agreement"),
-      extract: phaseMs("extraction") - closureMs,
+      extract: Math.max(0, phaseMs("extraction") - closureMs),
       closure: closureMs,
-      consolidate: phaseMs("consolidation"),
+      viewCheck: viewCheckMs,
+      consolidate: Math.max(0, phaseMs("consolidation") - viewCheckMs),
       endorseCStar: phaseMs("c-star-endorsement"),
       endorseDStar: phaseMs("plan-endorsement"),
       prepare: prepareMs,
@@ -2325,7 +2482,9 @@ async function measureOneRun(
       approve: targetTimed.approve.totalMs,
       approvalRound: approvalRoundMs,
       commit: targetTimed.commit.totalMs,
+      decommission: decommissionMs,
       migrationOther,
+      postMigration: postMigrationMs,
       total: totalMs,
     },
     seamCalls: {
@@ -2408,6 +2567,27 @@ async function measureOneRun(
       tokenLiveness,
     },
     fault: faultShown,
+    peakRssBytes: currentPeakRssBytes(),
+    ...(outcome.timings === undefined
+      ? {}
+      : (() => {
+          const extractValues = Object.values(outcome.timings.memberExtractMs);
+          return {
+            viewCheckTimings: {
+              mandatoryViewCheckMs: outcome.timings.mandatoryViewCheckMs,
+              furtherViewCheckMs: outcome.timings.furtherViewCheckMs,
+              memberExtractMinMs:
+                extractValues.length > 0 ? Math.min(...extractValues) : null,
+              memberExtractMedianMs:
+                extractValues.length > 0 ? medianOf(extractValues) : null,
+              memberExtractMaxMs:
+                extractValues.length > 0 ? Math.max(...extractValues) : null,
+            },
+          };
+        })()),
+    ...(multiprocessMetrics === null
+      ? {}
+      : { multiprocess: multiprocessMetrics }),
   };
 }
 
@@ -2455,7 +2635,7 @@ function planDigestStateOf(
  * post-conditions then show what the escrow holds. Any other failure of the
  * port surfaces, as it does inside a run.
  */
-async function claimThePlan(
+async function claimEntry(
   run: AresMigrationRun,
   scenario: BuiltEvalScenario,
   committed: CommittedOutcome,
@@ -2468,7 +2648,7 @@ async function claimThePlan(
   for (const transaction of transactions) {
     try {
       await run.loggedCall("escrow-call", "claim", null, () =>
-        target.claim(cStar, dStar, transaction),
+        claimPlanEntry(target, cStar, dStar, transaction),
       );
     } catch (error) {
       if (!(error instanceof EscrowDisciplineError)) {
@@ -2711,6 +2891,20 @@ export function evalReportFileName(vars: EvalEnvVariables): string {
     vars.migrationGranularity === "packed"
       ? ""
       : `-${vars.migrationGranularity}`;
+  const resolvedBatch = vars.batchSize ?? vars.stageBatchSize;
+  const batchSize =
+    resolvedBatch !== undefined && resolvedBatch !== 16
+      ? `-B${resolvedBatch}`
+      : "";
+  const callers =
+    vars.stagingCallers !== undefined && vars.stagingCallers > 1
+      ? `-W${vars.stagingCallers}${vars.duplicateStagingCallers === true ? "dup" : ""}`
+      : "";
+  const viewCheckTag = vars.viewCheck === "none" ? "-vc-none" : "";
+  const multiprocessTag =
+    vars.memberExecutionMode === "multiprocess"
+      ? `-multiprocess${vars.messageDelayMs !== undefined && vars.messageDelayMs > 0 ? `-d${vars.messageDelayMs}ms` : ""}`
+      : "";
   // A cell on a local node closes the name with its ledger, so that its
   // report never covers that of the same cell on the simulated facades.
   const ledger = vars.ledger === "node" ? "-node" : "";
@@ -2720,7 +2914,7 @@ export function evalReportFileName(vars: EvalEnvVariables): string {
       : vars.direction === "besu-to-fabric"
         ? "evm-to-evm"
         : "evm-to-evm-reverse";
-  return `${direction}${asset}-K${vars.keys}-C${vars.contracts}-N${vars.committeeSize}-Q${vars.quorumSize}${granularity}${stretch}${abort}${fault}${ledger}.json`;
+  return `${direction}${asset}-K${vars.keys}-C${vars.contracts}-N${vars.committeeSize}-Q${vars.quorumSize}${granularity}${batchSize}${callers}${viewCheckTag}${multiprocessTag}${stretch}${abort}${fault}${ledger}.json`;
 }
 
 /** The name of the operation log of a cell: the name of its report, ending in `.operations.jsonl`. */
@@ -2889,6 +3083,8 @@ function markerNoteOf(marker: DetectionMarker): string {
       return "a call that outlived its budget (member-absent), or the abort that follows it when the run cannot do without the member";
     case "abort":
       return `the abort ${marker.reason}`;
+    case "writer-takeover":
+      return "the checkpoint after the backup writer took over staging";
   }
 }
 

@@ -24,6 +24,7 @@ import {
   migrationInvitation,
   planGeneratorCodeDigest,
   simulatedRuntimeCodeDigest,
+  singleEntryBatchOf,
   keccak256Hashing,
 } from "../../../main/typescript/index";
 import {
@@ -50,7 +51,9 @@ interface IFixtureInputs {
   readonly notary?: MemberKeyPair | AresConfig["notary"];
   /** The migration granularity; omitted, the configuration names none (the latest value of each key). */
   readonly migrationGranularity?: MigrationGranularity;
-  /** The most a block holds at digest and packed digest; omitted, the configuration names none (sixteen). */
+  /** Maximum leaves per staging batch (`batchSize`). */
+  readonly batchSize?: number;
+  /** @deprecated Alias for `batchSize`. */
   readonly stageBatchSize?: number;
 }
 
@@ -94,6 +97,7 @@ function fixtureProposal(opts: IFixtureInputs) {
     ...(opts.migrationGranularity === undefined
       ? {}
       : { migrationGranularity: opts.migrationGranularity }),
+    ...(opts.batchSize === undefined ? {} : { batchSize: opts.batchSize }),
     ...(opts.stageBatchSize === undefined
       ? {}
       : { stageBatchSize: opts.stageBatchSize }),
@@ -316,7 +320,11 @@ export async function preparedEscrow(count: number): Promise<EscrowFixture> {
 /** Stages every transaction of the fixture's plan on its escrow. */
 export async function stageAll(fixture: EscrowFixture): Promise<void> {
   for (const transaction of fixture.transactions) {
-    await fixture.target.stage(fixture.cStar, fixture.dStar, transaction);
+    await fixture.target.storeBatch(
+      fixture.cStar,
+      fixture.dStar,
+      singleEntryBatchOf(transaction),
+    );
   }
 }
 

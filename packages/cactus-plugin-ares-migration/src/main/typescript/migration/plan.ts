@@ -39,8 +39,8 @@
 import {
   AresConfig,
   MigrationGranularity,
+  batchSizeOf,
   configuredGranularityOf,
-  stageBatchSizeOf,
   targetKeyOf,
   validateApplicationScope,
   validateIdentityMap,
@@ -52,6 +52,7 @@ import {
   Hashing,
   PlanTransaction,
   PlanTree,
+  StagedPlanTransaction,
   buildPlanTree,
   planBlock,
   planBlockSize,
@@ -59,7 +60,12 @@ import {
   planLeafHash,
 } from "./plan-digest";
 import { keccak256Hashing } from "../cryptography/hashing";
-import { StagedPlanBatch } from "./escrow-rules";
+import {
+  EscrowGranularity,
+  StagedPlanBatch,
+  singleEntryBatch,
+} from "./escrow-rules";
+import type { ITargetBatchLimits, ITargetLedger } from "./target-ledger";
 
 /**
  * The digest of a value, as text: `0x` and 64 hex digits, the keccak-256 of
@@ -257,21 +263,28 @@ export type StagingUnit =
  * the configuration. A block carries the body of each of its transactions
  * at digest, and its root and its proof only at packed digest.
  */
+/**
+ * The batches of a plan in staging order across all granularities (`packed`,
+ * `digest`, `packed-digest`): from the first leaf, the largest aligned
+ * power-of-two block holding at most `batchSizeOf(cfg)` entries. A batch
+ * carries the body of each of its transactions at `packed` and `digest`, and
+ * its root and proof only at `packed-digest`.
+ */
 export function stagingUnitsOf(
   plan: MigrationPlan,
-  cfg: Pick<AresConfig, "migrationGranularity" | "stageBatchSize">,
+  cfg: Pick<
+    AresConfig,
+    "migrationGranularity" | "batchSize" | "stageBatchSize"
+  >,
 ): readonly StagingUnit[] {
   const granularity = configuredGranularityOf(cfg);
-  if (granularity === "packed") {
-    return plan.layers.map((layer) => ({
-      kind: "layer",
-      index: layer.index,
-      digest: layer.layerDigest,
-      layer,
-    }));
+  if (granularity === "full") {
+    throw new AresPlanError(
+      "migrationGranularity full is not implemented by the plan: no history is replayed",
+    );
   }
-  const maxSize = stageBatchSizeOf(cfg);
-  const atDigest = granularity === "digest";
+  const maxSize = batchSizeOf(cfg);
+  const withBodies = granularity === "packed" || granularity === "digest";
   const units: StagingUnit[] = [];
   for (let firstIndex = 0; firstIndex < plan.tree.leafCount; ) {
     const blockSize = planBlockSize(plan.tree.leafCount, firstIndex, maxSize);
@@ -286,7 +299,7 @@ export function stagingUnitsOf(
       digest: block.blockRoot,
       batch: {
         ...block,
-        entries: atDigest
+        entries: withBodies
           ? transactions.map((transaction) => planBodyHex(transaction))
           : [],
       },
@@ -296,14 +309,293 @@ export function stagingUnitsOf(
   return units;
 }
 
+/** Exact ABI-encoded calldata byte length of `storeBatch(cStar, dStar, batch)`. */
+export function estimateBatchCalldataBytes(batch: StagedPlanBatch): number {
+  let entriesBytes = 32 + 32 * batch.entries.length;
+  for (const hex of batch.entries) {
+    const rawLen = Math.max(0, Math.floor((hex.length - 2) / 2));
+    entriesBytes += 32 + Math.ceil(rawLen / 32) * 32;
+  }
+  const proofBytes = 32 + 32 * batch.proof.length;
+  return 4 + 7 * 32 + entriesBytes + proofBytes;
+}
+
+/**
+ * Conservative upper-bound gas estimate for `storeBatch` on an EVM target,
+ * used for target-limit checks (EIP-7825 16,777,216 gas cap and block gas
+ * limit) and for the off-chain batch planner (`plan-batches.ts`).
+ */
+export function estimateBatchGas(
+  batch: StagedPlanBatch,
+  granularity: EscrowGranularity,
+): number {
+  const calldataBytes = estimateBatchCalldataBytes(batch);
+  const baseAndProof = 26_000 + calldataBytes * 12 + 750 * batch.proof.length;
+  if (granularity === "packed-digest") {
+    return baseAndProof + 22_100 * batch.blockSize + 5_000;
+  }
+  if (granularity === "digest") {
+    return baseAndProof + 164_000 * batch.blockSize;
+  }
+  let bodyGas = 0;
+  for (const hex of batch.entries) {
+    const rawLen = Math.max(0, Math.floor((hex.length - 2) / 2));
+    const valueBytes = Math.max(0, rawLen - 8);
+    const valueSlots = Math.max(1, Math.ceil(valueBytes / 32));
+    bodyGas += 164_000 + valueSlots * 22_100;
+  }
+  return baseAndProof + bodyGas;
+}
+
+/** Checks whether `batch` exceeds `limits` (gas or wire bytes). */
+export function batchExceedsTargetLimits(
+  batch: StagedPlanBatch,
+  granularity: EscrowGranularity,
+  limits?: ITargetBatchLimits,
+): { readonly exceeds: boolean; readonly reason?: string } {
+  if (limits === undefined) {
+    return { exceeds: false };
+  }
+  const calldataBytes = estimateBatchCalldataBytes(batch);
+  if (limits.maxTxBytes !== undefined && calldataBytes > limits.maxTxBytes) {
+    return {
+      exceeds: true,
+      reason: `batch [${batch.firstIndex}, +${batch.blockSize}) calldata ${calldataBytes} B exceeds maxTxBytes ${limits.maxTxBytes} B`,
+    };
+  }
+  const gas = estimateBatchGas(batch, granularity);
+  const effectiveGasCap =
+    limits.maxTxGas !== undefined && limits.blockGasLimit !== undefined
+      ? Math.min(limits.maxTxGas, limits.blockGasLimit)
+      : limits.maxTxGas ?? limits.blockGasLimit;
+  if (effectiveGasCap !== undefined && gas > effectiveGasCap) {
+    return {
+      exceeds: true,
+      reason: `batch [${batch.firstIndex}, +${batch.blockSize}) estimated gas ${gas} exceeds target limit ${effectiveGasCap}`,
+    };
+  }
+  return { exceeds: false };
+}
+
+/**
+ * Checks before `bindPlan` whether any single entry (`b = 1`) exceeds target
+ * limits, in which case the run cannot stage that entry even after halving
+ * down to 1 and must abort before `bindPlan` naming nobody (A4, item 10).
+ */
+export function singleEntryExceedsTargetLimits(
+  plan: MigrationPlan,
+  granularity: EscrowGranularity,
+  limits?: ITargetBatchLimits,
+): string | null {
+  if (limits === undefined) {
+    return null;
+  }
+  for (let i = 0; i < plan.tree.transactions.length; i += 1) {
+    const tx = plan.tree.transactions[i];
+    const single = singleEntryBatch(
+      keccak256Hashing,
+      tx,
+      tx.index,
+      tx.proof,
+      granularity,
+    );
+    const check = batchExceedsTargetLimits(single, granularity, limits);
+    if (check.exceeds) {
+      return `entry ${tx.key} (leaf ${tx.index}) exceeds target limits at batchSize=1: ${check.reason ?? "limit exceeded"}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Splits an aligned `batch` recursively into aligned halves (`b/2, b/2`) down
+ * to `1` whenever it exceeds `limits`.
+ */
+export function splitBatchForTargetLimits(
+  plan: MigrationPlan,
+  granularity: EscrowGranularity,
+  batch: StagedPlanBatch,
+  limits?: ITargetBatchLimits,
+): readonly StagedPlanBatch[] {
+  const check = batchExceedsTargetLimits(batch, granularity, limits);
+  if (!check.exceeds || batch.blockSize <= 1) {
+    return [batch];
+  }
+  const half = batch.blockSize >> 1;
+  const withBodies = granularity === "packed" || granularity === "digest";
+  const makeHalf = (start: number): StagedPlanBatch => {
+    const sub = planBlock(plan.tree, start, half);
+    const txs = plan.tree.transactions.slice(start, start + half);
+    return {
+      ...sub,
+      entries: withBodies ? txs.map((tx) => planBodyHex(tx)) : [],
+    };
+  };
+  return [
+    ...splitBatchForTargetLimits(
+      plan,
+      granularity,
+      makeHalf(batch.firstIndex),
+      limits,
+    ),
+    ...splitBatchForTargetLimits(
+      plan,
+      granularity,
+      makeHalf(batch.firstIndex + half),
+      limits,
+    ),
+  ];
+}
+
+/** Options for the open batch-storage procedure `storeBatch` (steps 3.2–3.3). */
+export interface StoreBatchOptions {
+  readonly targetLedger: ITargetLedger;
+  readonly cStarLabel: string;
+  readonly dStarLabel: string;
+  readonly plan: MigrationPlan;
+  readonly unit: StagingUnit;
+  readonly granularity?: EscrowGranularity;
+  readonly targetLimits?: ITargetBatchLimits;
+  /** Default true; set false in raw batch-size sweeps to test undivided batches. */
+  readonly allowBatchHalving?: boolean;
+  /** Optional caller/relayer identifier for receipt telemetry. */
+  readonly callerId?: string;
+  /** Optional fault-injection seam for per-leaf writes. */
+  readonly writer?: (
+    transaction: StagedPlanTransaction,
+  ) => StagedPlanTransaction | null;
+  /** Optional fault-injection seam for batched block writes. */
+  readonly batchWriter?: (batch: StagedPlanBatch) => StagedPlanBatch | null;
+}
+
+/** @deprecated Alias for {@link StoreBatchOptions}. */
+export type ApplyBatchOptions = StoreBatchOptions;
+
+/**
+ * Open batch-storage procedure (`storeBatch`, Protocol 3 step 3.2):
+ * callable by the leader, any committee member taking over after `delta_W`,
+ * or any unauthenticated external caller holding the plan and its proofs.
+ * Automatically halves aligned blocks that exceed target transaction/block
+ * limits down to `1` unless `allowBatchHalving === false`.
+ */
+export async function storeBatch(
+  options: StoreBatchOptions,
+): Promise<readonly StagedPlanTransaction[]> {
+  const {
+    targetLedger,
+    cStarLabel,
+    dStarLabel,
+    plan,
+    unit,
+    granularity = "packed",
+    targetLimits,
+    allowBatchHalving = true,
+    callerId,
+    writer,
+    batchWriter,
+  } = options;
+  if (unit.kind === "layer") {
+    const inTree = new Map(
+      plan.tree.transactions.map((tx) => [
+        JSON.stringify([tx.layer, tx.key, tx.value]),
+        tx,
+      ]),
+    );
+    const leaves: StagedPlanTransaction[] = [];
+    for (const tx of unit.layer.transactions) {
+      const asPlanned = inTree.get(
+        JSON.stringify([tx.layer, tx.key, tx.value]),
+      );
+      if (asPlanned === undefined) {
+        throw new AresPlanError(
+          `storeBatch: plan tree misses transaction of layer ${unit.layer.index}`,
+        );
+      }
+      leaves.push(asPlanned);
+      const staged = writer === undefined ? asPlanned : writer(asPlanned);
+      if (staged !== null) {
+        await targetLedger.storeBatch(
+          cStarLabel,
+          dStarLabel,
+          singleEntryBatch(
+            keccak256Hashing,
+            staged,
+            staged.index,
+            staged.proof,
+            granularity,
+          ),
+          callerId,
+        );
+      }
+    }
+    return leaves;
+  }
+  const asPlanned = unit.batch;
+  const leaves = plan.tree.transactions.slice(
+    asPlanned.firstIndex,
+    asPlanned.firstIndex + asPlanned.blockSize,
+  );
+  if (writer !== undefined) {
+    const transformed = leaves.map((leaf) => writer(leaf));
+    const unchanged = transformed.every(
+      (candidate, idx) => candidate === leaves[idx],
+    );
+    if (!unchanged) {
+      for (const candidate of transformed) {
+        if (candidate !== null) {
+          await targetLedger.storeBatch(
+            cStarLabel,
+            dStarLabel,
+            singleEntryBatch(
+              keccak256Hashing,
+              candidate,
+              candidate.index,
+              candidate.proof,
+              granularity,
+            ),
+            callerId,
+          );
+        }
+      }
+      return leaves;
+    }
+  }
+  if (batchWriter !== undefined) {
+    const staged = batchWriter(asPlanned);
+    if (staged !== null) {
+      await targetLedger.storeBatch(cStarLabel, dStarLabel, staged, callerId);
+    }
+    return leaves;
+  }
+  const subBatches = allowBatchHalving
+    ? splitBatchForTargetLimits(plan, granularity, asPlanned, targetLimits)
+    : [asPlanned];
+  for (const sub of subBatches) {
+    await targetLedger.storeBatch(cStarLabel, dStarLabel, sub, callerId);
+  }
+  return leaves;
+}
+
+/** @deprecated Alias for {@link storeBatch}. */
+export const applyBatch = storeBatch;
+
+/**
+ * Protocol 3, step 3.9 (`claimEntry`): at `packed-digest`, after commit, a user
+ * claims its entry with its Merkle inclusion proof against `P_root` (`dStar`).
+ */
+export async function claimEntry(
+  targetLedger: ITargetLedger,
+  cStarLabel: string,
+  dStarLabel: string,
+  transaction: StagedPlanTransaction,
+): Promise<void> {
+  await targetLedger.claim(cStarLabel, dStarLabel, transaction);
+}
+
 /**
  * What the escrow holds for a transaction of the plan: its value at packed,
  * the digest of its leaf at digest, and nothing at packed digest, where the
  * claim of its user writes the value after the run.
- *
- * `tx` carries the value the source holds; at digest the leaf is the one of
- * the body the plan holds for it, with the digest of the value in place of
- * the value.
  */
 export function deliveredValueOf(
   tx: PlanTransaction,

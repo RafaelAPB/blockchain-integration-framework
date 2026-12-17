@@ -629,7 +629,7 @@ describe("The invariant self-check reads the escrow's own snapshot", () => {
     expect(
       violationsUnder(state, { approvals: ["M1", "Outsider", "M2", "M3"] }),
     ).toContain(
-      "I5: the escrow records an approval of Outsider, who is not in cfg.committee",
+      "I4: the escrow records an approval of Outsider, who is not in cfg.committee",
     );
   });
 
@@ -668,7 +668,7 @@ describe("The invariant self-check reads the escrow's own snapshot", () => {
     );
   });
 
-  test("I5: no member is migrating without the quorum on both digests", async () => {
+  test("I4: no member is migrating without the quorum on both digests", async () => {
     const state = await committedState();
     const machine = state.stateMachines[0];
     if (machine === undefined) {
@@ -693,15 +693,15 @@ describe("The invariant self-check reads the escrow's own snapshot", () => {
       );
     // Both lists hold the quorum: the migrating member breaks nothing.
     expect(check(state.evidence)).not.toContain(
-      "I5: a member is migrating without a Q_e quorum of valid d* endorsements",
+      "I4: a member is migrating without a Q_e quorum of valid d* endorsements",
     );
     // E_d falls short: it does.
     expect(check({ ...state.evidence, dStarEndorsements: [] })).toContain(
-      "I5: a member is migrating without a Q_e quorum of valid d* endorsements",
+      "I4: a member is migrating without a Q_e quorum of valid d* endorsements",
     );
     // E* falls short: it does.
     expect(check({ ...state.evidence, cStarEndorsements: [] })).toContain(
-      "I5: a member is migrating without a Q_e quorum of valid c* endorsements",
+      "I4: a member is migrating without a Q_e quorum of valid c* endorsements",
     );
   });
 });

@@ -218,6 +218,7 @@ const PHASES = [
   "agree",
   "extract",
   "closure",
+  "viewCheck",
   "consolidate",
   "endorseCStar",
   "endorseDStar",
@@ -227,7 +228,9 @@ const PHASES = [
   "approve",
   "approvalRound",
   "commit",
+  "decommission",
   "migrationOther",
+  "postMigration",
   "total",
 ] as const satisfies readonly (keyof EvalRunResult["phaseLatencyMs"])[];
 
@@ -308,6 +311,8 @@ const BASELINE = [
   "txCount",
   "gasTotal",
   "finalStateEqualsScope",
+  "tokenLatencyMs",
+  "tokenGasTotal",
 ] as const satisfies readonly (keyof NonNullable<EvalRunResult["baseline"]>)[];
 
 /** The columns of the baseline in runs.csv: the name of the baseline in front of each figure. */
@@ -412,7 +417,7 @@ export const CELLS_COLUMNS = [
   "committedRuns",
   "abortedRuns",
   "vettedRuns",
-  "complaintCount",
+  "challengeCount",
   "postConditionsHoldRuns",
   "postConditionsShare",
   "guardrail",
@@ -509,7 +514,7 @@ export function runsColumns(furtherKinds: readonly string[] = []): string[] {
     "runIndex",
     "status",
     "vetted",
-    "complaintCount",
+    "challengeCount",
     ...VARIABLE_COLUMNS,
     ...CONFIGURATION,
     ...PHASES.map((phase) => `${phase}Ms`),
@@ -523,6 +528,23 @@ export function runsColumns(furtherKinds: readonly string[] = []): string[] {
     ...AUDIT,
     ...CHECKS.flatMap((check) => [`${check}Status`, `${check}Members`]),
     ...ARTIFACT_SIZES,
+    "peakRssBytes",
+    "batchSize",
+    "duplicateStagingCallers",
+    "stagingCallers",
+    "viewCheck",
+    "mandatoryViewCheckMs",
+    "furtherViewCheckMs",
+    "memberExtractMinMs",
+    "memberExtractMedianMs",
+    "memberExtractMaxMs",
+    "memberExecutionMode",
+    "messageDelayMs",
+    "mpMessagesSent",
+    "mpBytesSent",
+    "mpRounds",
+    "mpMemberCpuMs",
+    "mpMemberPeakRssBytes",
     ...withUsd(BASELINE_COLUMNS),
     ...OPERATION_KINDS.map((kind) => `ops${capitalized(identifierOf(kind))}`),
     ...furtherKinds.map((kind) => `ops${capitalized(identifierOf(kind))}`),
@@ -803,8 +825,8 @@ function cellValues(report: CellReport): unknown[] {
     runs.length && runs.every((run) => typeof run.vetted === "boolean")
       ? runs.filter((run) => run.vetted).length
       : "unavailable",
-    runs.length && runs.every((run) => Number.isInteger(run.complaintCount))
-      ? runs.reduce((sum, run) => sum + run.complaintCount, 0)
+    runs.length && runs.every((run) => Number.isInteger(run.challengeCount))
+      ? runs.reduce((sum, run) => sum + run.challengeCount, 0)
       : "unavailable",
     held,
     // Four decimals are the share to a run in a hundred: a cell of the
@@ -828,14 +850,19 @@ function runValues(
     run.runIndex,
     run.status,
     run.vetted ?? "unavailable",
-    run.complaintCount ?? "unavailable",
+    run.challengeCount ?? "unavailable",
     ...variableValues(report.variables),
     ...CONFIGURATION.map((column) => {
       const value = run.configuration?.[column];
       return value === null ? "implicit" : value ?? "unavailable";
     }),
     ...PHASES.map((phase) =>
-      phase === "closure" || phase === "prepare" || phase === "verification"
+      phase === "closure" ||
+      phase === "viewCheck" ||
+      phase === "prepare" ||
+      phase === "verification" ||
+      phase === "decommission" ||
+      phase === "postMigration"
         ? phaseLatencyMs[phase] ?? "unavailable"
         : phaseLatencyMs[phase],
     ),
@@ -869,6 +896,30 @@ function runValues(
         ? artifactSizes[size] ?? "unavailable"
         : artifactSizes[size],
     ),
+    run.peakRssBytes ?? "unavailable",
+    report.variables.batchSize ?? report.variables.stageBatchSize ?? 16,
+    report.variables.duplicateStagingCallers === true,
+    report.variables.stagingCallers ?? 1,
+    report.variables.viewCheck ?? "default",
+    run.viewCheckTimings?.mandatoryViewCheckMs ?? "",
+    run.viewCheckTimings?.furtherViewCheckMs ?? "",
+    run.viewCheckTimings?.memberExtractMinMs ?? "",
+    run.viewCheckTimings?.memberExtractMedianMs ?? "",
+    run.viewCheckTimings?.memberExtractMaxMs ?? "",
+    report.variables.memberExecutionMode ?? "in-process",
+    report.variables.messageDelayMs ?? 0,
+    run.multiprocess?.messagesSent ?? "",
+    run.multiprocess?.bytesSent ?? "",
+    run.multiprocess?.rounds ?? "",
+    run.multiprocess
+      ? Number(
+          (
+            run.multiprocess.memberCpuUserMs +
+            run.multiprocess.memberCpuSystemMs
+          ).toFixed(3),
+        )
+      : "",
+    run.multiprocess?.memberPeakRssBytes ?? "",
     // A run without a baseline (every run on the simulated pair) leaves
     // its columns empty.
     ...besideUsd(run.baseline, BASELINE, BASELINE_COLUMNS),

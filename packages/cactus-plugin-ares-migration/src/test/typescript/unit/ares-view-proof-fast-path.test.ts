@@ -172,6 +172,17 @@ function acceptByWalking(
       detail: `header height ${view.header.height} != cutoff ${cfg.cutoffHeight}`,
     };
   }
+  const seenKeys = new Set<string>();
+  for (const entry of view.entries) {
+    if (seenKeys.has(entry.key)) {
+      return {
+        accepted: false,
+        reason: "malformed-view",
+        detail: `duplicate key ${entry.key} in view`,
+      };
+    }
+    seenKeys.add(entry.key);
+  }
   if (!commitment.committedStateRoots.includes(view.header.stateRoot)) {
     return {
       accepted: false,
@@ -1099,67 +1110,11 @@ describe("The proofs of a view against the tree rebuilt", () => {
       });
       expect(view.header.viewRoot).toBe(view.header.stateRoot);
       expect(alike(label, view, cfg, commitment, source.keyring)).toEqual({
-        accepted: true,
+        accepted: false,
+        reason: "malformed-view",
+        detail: "duplicate key a in view",
       });
-      // Two leaves for one key: no position names the leaf of an entry, so
-      // every proof is walked from the entry that carries it.
-      expect(walkedBy(label, view, cfg, commitment, source.keyring)).toBe(
-        view.entries.length,
-      );
-      // The proof of the other entry under each of the two of the key, the
-      // proof of its own leaf under the third. Where the two values differ,
-      // the leaf hash of a proof names the other value and the first entry
-      // already fails; where they are alike, one proof serves both entries
-      // and the view is as good.
-      const swapped = own.map((entry, at) => ({
-        ...entry,
-        proof: tree.leaves[at < 2 ? 1 - at : at].proof,
-      }));
-      expect(
-        alike(
-          `${label}, the proofs swapped`,
-          signedBy(source, swapped, {
-            stateRoot: tree.root,
-            cfgDigest: digestConfig(cfg),
-          }),
-          cfg,
-          commitment,
-          source.keyring,
-        ),
-      ).toEqual(
-        state[0].value === state[1].value
-          ? { accepted: true }
-          : {
-              accepted: false,
-              reason: "merkle-proof-failure",
-              detail: `entry a fails inclusion proof against header state root`,
-            },
-      );
     }
-    // The same value twice: two leaves of one hash, and the proof of either
-    // leaf is a proof of the entry at both. The third entry keeps its own.
-    const alikeLeaves = referenceTree(states[1]);
-    const sameProof = states[1].map((entry, at) => ({
-      ...entry,
-      proof: alikeLeaves.leaves[at < 2 ? 0 : at].proof,
-    }));
-    const commitment = {
-      ledgerId: source.commitment.ledgerId,
-      height: source.cfg.cutoffHeight,
-      committedStateRoots: [alikeLeaves.root],
-    };
-    expect(
-      alike(
-        "a key over two entries of one value, one proof for both",
-        signedBy(source, sameProof, {
-          stateRoot: alikeLeaves.root,
-          cfgDigest: digestConfig(cfg),
-        }),
-        cfg,
-        commitment,
-        source.keyring,
-      ),
-    ).toEqual({ accepted: true });
   });
 
   test("the side of a sibling is free where the leaf is paired with itself on that level, and nowhere else", async () => {

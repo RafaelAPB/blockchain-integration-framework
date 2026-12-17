@@ -589,10 +589,7 @@ class EscrowlessTarget implements ITargetLedger {
   inspectMigrator(): Promise<never> {
     return this.refusal();
   }
-  stage(): Promise<void> {
-    return this.refusal();
-  }
-  stageBatch(): Promise<void> {
+  storeBatch(): Promise<void> {
     return this.refusal();
   }
   approve(): Promise<void> {

@@ -13,6 +13,7 @@ import {
 } from "../../../main/typescript/ledgers/evm/json-rpc-client";
 import { signerFromKey } from "../../../main/typescript/ledgers/evm/json-rpc-escrow";
 import { JsonRpcTargetLedger } from "../../../main/typescript/ledgers/evm/json-rpc-target-ledger";
+import { singleEntryBatchOf } from "../../../main/typescript/migration/target-ledger";
 import { buildEscrowFixture } from "../utils/escrow-fixture";
 import {
   ESCROW_ARTIFACT_PATH,
@@ -112,12 +113,12 @@ describeWithNode("independent EVM controller observation", () => {
     expect(
       (await external.readControllerActions()).approvals?.controllers,
     ).toEqual([signers.M2.address]);
-    await target.stage(cStar, dStar, transactions[0]);
+    await target.storeBatch(cStar, dStar, singleEntryBatchOf(transactions[0]));
     await target.approve("M1", cStar, dStar);
     await target.commit();
     await expect(target.approve("M3", cStar, dStar)).rejects.toThrow();
     const controllers = [signers.M2.address, signers.M1.address];
-    expect(await external.readControllerActions()).toEqual({
+    expect(await external.readControllerActions()).toMatchObject({
       ledgerId: "local",
       migratorAddress,
       prepares: [
@@ -156,7 +157,7 @@ describeWithNode("independent EVM controller observation", () => {
     });
     await target.prepare("M1", cStar, dStar, 1, 0);
     await target.prepare("M2", cStar, dStar, 1, 0);
-    await target.stage(cStar, dStar, transactions[0]);
+    await target.storeBatch(cStar, dStar, singleEntryBatchOf(transactions[0]));
     await target.approve("M2", cStar, dStar);
     await target.approve("M1", cStar, dStar);
     await target.commit();

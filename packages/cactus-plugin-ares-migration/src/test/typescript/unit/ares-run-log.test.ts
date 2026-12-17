@@ -392,12 +392,12 @@ describe("The run's log", () => {
         },
         fixture.keyPairs[id].privateKey,
       );
-    const complaint = (id: string) =>
+    const challenge = (id: string) =>
       signProtocolRecord(
         cfgDigest,
         id,
         {
-          kind: "complaint",
+          kind: "challenge",
           check: "prepared-pair",
           artifact: "observed",
         },
@@ -406,15 +406,15 @@ describe("The run's log", () => {
     expect(() => log.publishRecord(checkpoint(0, "M2"))).toThrow(
       /unauthorized/,
     );
-    expect(() => log.publishRecord(complaint("M4"))).toThrow(/unauthorized/);
+    expect(() => log.publishRecord(challenge("M4"))).toThrow(/unauthorized/);
     expect(() =>
       log.publishRecord({
-        ...complaint("M2"),
+        ...challenge("M2"),
         signature: new Uint8Array(64),
       }),
     ).toThrow(/signature/);
     log.publishHeader(views[0]);
-    log.publishRecord(complaint("M2"));
+    log.publishRecord(challenge("M2"));
     const closure = log.closurePayload();
     log.publishClosure({
       ...closure,
@@ -452,13 +452,13 @@ describe("The run's log", () => {
     ).toEqual([
       "agreement",
       "header",
-      "complaint",
+      "challenge",
       "closure",
       "checkpoint",
       "checkpoint",
       "commit",
     ]);
-    expect(() => log.publishRecord(complaint("M3"))).toThrow(/closed/);
+    expect(() => log.publishRecord(challenge("M3"))).toThrow(/closed/);
     expect(() => log.publishHeader(views[1])).toThrow(/closed/);
   });
 

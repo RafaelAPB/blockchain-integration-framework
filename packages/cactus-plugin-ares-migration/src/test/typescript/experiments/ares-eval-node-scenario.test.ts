@@ -449,7 +449,13 @@ describe("the adapter set the registry builds over a node", () => {
       source.target.prepare("M1", "0x", "0x", 1, 1),
     ).rejects.toMatchObject(refused);
     await expect(
-      source.target.stage("0x", "0x", stubTransaction()),
+      source.target.storeBatch("0x", "0x", {
+        firstIndex: 0,
+        blockSize: 1,
+        blockRoot: stubTransaction().leaf,
+        entries: [],
+        proof: [],
+      }),
     ).rejects.toMatchObject(refused);
     await expect(source.target.isCommitted()).rejects.toMatchObject(refused);
     await expect(source.target.finalState()).rejects.toMatchObject(refused);
@@ -802,8 +808,11 @@ describe("the cost figures of a run on a node", () => {
     JsonRpcTargetLedger["entryPointCosts"]
   > => [
     { entryPoint: "prepare", receipt: receipt("0x01", 100_000n) },
-    { entryPoint: "stage", receipt: receipt("0x02", 200_000n) },
-    { entryPoint: "stage", receipt: receipt("0x03", 210_000n, "reverted") },
+    { entryPoint: "storeBatch", receipt: receipt("0x02", 200_000n) },
+    {
+      entryPoint: "storeBatch",
+      receipt: receipt("0x03", 210_000n, "reverted"),
+    },
     { entryPoint: "commit", receipt: receipt("0x04", 80_000n) },
   ];
 
@@ -812,7 +821,7 @@ describe("the cost figures of a run on a node", () => {
     expect(nodeGasOf(costsOfARun())).toEqual({
       txCount: 4,
       gasTotal: 590_000,
-      gasByMethod: { prepare: 100_000, stage: 410_000, commit: 80_000 },
+      gasByMethod: { prepare: 100_000, storeBatch: 410_000, commit: 80_000 },
     });
     // An entry point no transaction reached is left out; nothing sent is
     // nothing spent.

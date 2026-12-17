@@ -27,6 +27,7 @@ import {
   endorsedNotaryKey,
   proofFormatOf,
   validateApplicationScope,
+  viewCheckOf,
 } from "../protocol/ares-cfg";
 import { policyForKey } from "../protocol/application-domain";
 import {
@@ -332,6 +333,7 @@ export type ViewRejectionReason =
   | "key-outside-scope"
   | "entry-policy-mismatch"
   | "duplicate-reader-view"
+  | "unequal-view"
   | "malformed-view";
 
 export type ViewAcceptance =
@@ -452,27 +454,70 @@ export function assertProofVerifiable(
  * proven by walking every proof to the state root, a digest a level: a
  * verifier that holds no tree to compare with has no other way.
  */
-export function acceptSignedView(
+/** Timed result of `verifyView`, splitting mandatory vs tunable (`"equal"`) checks (Part B, item 6). */
+export interface VerifyViewTimedResult {
+  readonly acceptance: ViewAcceptance;
+  readonly mandatoryMs: number;
+  readonly furtherCheckMs: number;
+}
+
+/**
+ * Protocol 2 step 2.7 (`verifyView`): verifies a signed view against `cfg` and
+ * the source ledger commitment (mandatory checks plus optional `viewCheck`).
+ */
+export function verifyView(
   view: SignedView,
   cfg: AresConfig,
   sourceCommitment: ISourceLedgerCommitmentView,
   keyring: PublicKeyring,
   notaryPublicKey?: Uint8Array,
+  ownViewRoot?: string,
 ): ViewAcceptance {
+  return verifyViewTimed(
+    view,
+    cfg,
+    sourceCommitment,
+    keyring,
+    notaryPublicKey,
+    ownViewRoot,
+  ).acceptance;
+}
+
+/**
+ * Timed variant of {@link verifyView}: measures the mandatory check and any
+ * tunable check (`viewCheck === "equal"`) separately.
+ */
+export function verifyViewTimed(
+  view: SignedView,
+  cfg: AresConfig,
+  sourceCommitment: ISourceLedgerCommitmentView,
+  keyring: PublicKeyring,
+  notaryPublicKey?: Uint8Array,
+  ownViewRoot?: string,
+): VerifyViewTimedResult {
+  const t0 = performance.now();
+  const doneMandatory = (
+    acceptance: ViewAcceptance,
+  ): VerifyViewTimedResult => ({
+    acceptance,
+    mandatoryMs: performance.now() - t0,
+    furtherCheckMs: 0,
+  });
   const proofFormat = proofFormatOf(cfg);
+  const viewCheck = viewCheckOf(cfg);
   notaryPublicKey = endorsedNotaryKey(cfg, notaryPublicKey);
   assertProofVerifiable(proofFormat, notaryPublicKey);
   validateApplicationScope(cfg);
   const authentication = authenticateSignedView(view, keyring);
   if (!authentication.accepted) {
-    return authentication;
+    return doneMandatory(authentication);
   }
   if (view.header.cfgDigest !== digestConfig(cfg)) {
-    return {
+    return doneMandatory({
       accepted: false,
       reason: "wrong-config",
       detail: "view header does not bind the agreed configuration",
-    };
+    });
   }
   if (view.header.openingDigest !== undefined) {
     let matches = false;
@@ -482,19 +527,31 @@ export function acceptSignedView(
       // Witness bytes without a canonical encoding are not an opening.
     }
     if (!matches) {
-      return {
+      return doneMandatory({
         accepted: false,
         reason: "view-opening-mismatch",
         detail: "entries and proofs do not open the signed opening digest",
-      };
+      });
     }
   }
   if (view.header.height !== cfg.cutoffHeight) {
-    return {
+    return doneMandatory({
       accepted: false,
       reason: "wrong-height",
       detail: `header height ${view.header.height} != cutoff ${cfg.cutoffHeight}`,
-    };
+    });
+  }
+  // Reject duplicate keys within a single view before root/proof verification.
+  const seenKeys = new Set<string>();
+  for (const entry of view.entries) {
+    if (seenKeys.has(entry.key)) {
+      return doneMandatory({
+        accepted: false,
+        reason: "malformed-view",
+        detail: `duplicate key ${entry.key} in view`,
+      });
+    }
+    seenKeys.add(entry.key);
   }
   // The state root is the source's commitment under either format: the
   // notary vouches for the values, not for which root the ledger committed.
@@ -506,19 +563,19 @@ export function acceptSignedView(
         sourceCommitment.height !== cfg.cutoffHeight)) ||
     !sourceCommitment.committedStateRoots.includes(view.header.stateRoot)
   ) {
-    return {
+    return doneMandatory({
       accepted: false,
       reason: "state-root-not-committed",
       detail: `state root ${view.header.stateRoot} is not committed by ${sourceCommitment.ledgerId} at height ${sourceCommitment.height}`,
-    };
+    });
   }
   const rebuilt = viewCommitment(view.entries, proofFormat === "merkle");
   if (rebuilt.root !== view.header.viewRoot) {
-    return {
+    return doneMandatory({
       accepted: false,
       reason: "view-root-mismatch",
       detail: `entries do not recompute the header view root`,
-    };
+    });
   }
   // Scope membership is checked once per entry: a set makes it a constant
   // time lookup instead of a scan of cfg.scope per entry.
@@ -536,11 +593,11 @@ export function acceptSignedView(
           ? verifyEntryOpening(entry, view.header.stateRoot)
           : proofAgreesWithTree(entry, stateTree);
       if (!proven) {
-        return {
+        return doneMandatory({
           accepted: false,
           reason: "merkle-proof-failure",
           detail: `entry ${entry.key} fails inclusion proof against header state root`,
-        };
+        });
       }
     } else {
       // assertProofVerifiable refused a run without a usable notary key
@@ -555,30 +612,66 @@ export function acceptSignedView(
           notaryPublicKey,
         )
       ) {
-        return {
+        return doneMandatory({
           accepted: false,
           reason: "notarization-failure",
           detail: `entry ${entry.key} carries no notarization of the notary over itself, under the height and the state root of the header (${view.header.height}, ${view.header.stateRoot}) on ${sourceCommitment.ledgerId}`,
-        };
+        });
       }
     }
     if (!scope.has(entry.key)) {
-      return {
+      return doneMandatory({
         accepted: false,
         reason: "key-outside-scope",
         detail: `entry key ${entry.key} is outside the migration scope`,
-      };
+      });
     }
     if (!entryMatchesPolicy(cfg, entry)) {
-      return {
+      return doneMandatory({
         accepted: false,
         reason: "entry-policy-mismatch",
         detail: `entry ${entry.key} has the wrong kind or pointer for its domain`,
-      };
+      });
     }
   }
-  return { accepted: true };
+  const t1 = performance.now();
+  const mandatoryMs = t1 - t0;
+  // Optional tunable check (Protocol 2 step 2.7): rejects without blame.
+  if (viewCheck === "equal") {
+    const equal =
+      ownViewRoot !== undefined
+        ? view.header.viewRoot === ownViewRoot
+        : view.entries.length === cfg.scope.length;
+    const furtherCheckMs = performance.now() - t1;
+    if (!equal) {
+      return {
+        acceptance: {
+          accepted: false,
+          reason: "unequal-view",
+          detail:
+            ownViewRoot !== undefined
+              ? `view root ${view.header.viewRoot} != own view root ${ownViewRoot}`
+              : `view covers ${view.entries.length} of ${cfg.scope.length} scope keys under viewCheck="equal"`,
+        },
+        mandatoryMs,
+        furtherCheckMs,
+      };
+    }
+    return {
+      acceptance: { accepted: true },
+      mandatoryMs,
+      furtherCheckMs,
+    };
+  }
+  return {
+    acceptance: { accepted: true },
+    mandatoryMs,
+    furtherCheckMs: 0,
+  };
 }
+
+/** @deprecated Compatibility alias for {@link verifyView}. */
+export const acceptSignedView = verifyView;
 
 /**
  * Whether the entry carries the notary's signature over exactly what it

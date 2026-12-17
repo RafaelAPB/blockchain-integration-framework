@@ -204,6 +204,50 @@ export function mergeViews(input: MergeViewsInput): ConsolidatedView {
   return { entries, digest: consolidatedViewDigest(entries) };
 }
 
+/**
+ * Step 2.9 inclusion check (`V_i <= V*`): returns the keys of `ownView`
+ * that are missing from `viewStar` or hold an unendorsed altered value/kind/pointer.
+ * Keys resolved by a quorum-endorsed conflict `DecisionRecord` in `decisions`
+ * must match that decision's `chosenValue`.
+ */
+export function missingOwnViewKeys(
+  viewStar: ConsolidatedView,
+  ownView: Pick<SignedView, "entries">,
+  decisions: readonly DecisionRecord[] = [],
+): readonly string[] {
+  const byKey = new Map<string, ViewEntry>();
+  for (const entry of viewStar.entries) {
+    byKey.set(entry.key, entry);
+  }
+  const decided = new Map<string, DecisionRecord>();
+  for (const d of decisions) {
+    decided.set(d.conflictKey, d);
+  }
+  const missing: string[] = [];
+  for (const entry of ownView.entries) {
+    const consolidated = byKey.get(entry.key);
+    if (consolidated === undefined) {
+      missing.push(entry.key);
+      continue;
+    }
+    const decision = decided.get(entry.key);
+    if (decision !== undefined) {
+      if (consolidated.value !== decision.chosenValue) {
+        missing.push(entry.key);
+      }
+      continue;
+    }
+    if (
+      consolidated.value !== entry.value ||
+      (consolidated.kind ?? "migrated") !== (entry.kind ?? "migrated") ||
+      (consolidated.pointer ?? undefined) !== (entry.pointer ?? undefined)
+    ) {
+      missing.push(entry.key);
+    }
+  }
+  return missing;
+}
+
 /** Byte-equality of two decision records (same conflict resolved the same way). */
 function decisionRecordsEqual(a: DecisionRecord, b: DecisionRecord): boolean {
   return (

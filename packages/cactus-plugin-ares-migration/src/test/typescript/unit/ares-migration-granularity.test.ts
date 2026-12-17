@@ -321,7 +321,7 @@ describe("The migration granularity of a configuration", () => {
     for (const stageBatchSize of [0, 3, 12, 1.5, -2]) {
       expect(() =>
         validateAresConfig({ ...config("digest"), stageBatchSize }),
-      ).toThrow(/stageBatchSize must be a power of two/);
+      ).toThrow(/(batchSize|stageBatchSize) must be a power of two/);
     }
     // A configuration that names the default and one that names none are one.
     expect(digestConfig(config("digest", { stageBatchSize: 16 }))).toBe(
@@ -384,21 +384,22 @@ describe("The migration granularity of a configuration", () => {
     ).toBeNull();
   });
 
-  test("at packed the target holds the value of each key, one transaction per entry and a checkpoint per layer", async () => {
+  test("at packed the target holds the value of each key, staged by aligned blocks with a checkpoint per block", async () => {
     const fixture = committee("packed");
     const cfg = config("packed");
     const { outcome, events } = await run(fixture, cfg);
     const committed = expectCommitted(outcome);
     expect(await finalStateOf(committed.targetLedger)).toEqual(SOURCE_STATE);
-    const staged = events.filter((event) => event.type === "layer-staged");
-    expect(staged).toHaveLength(KEY_COUNT);
-    expect(blocksOf(events)).toEqual([]);
-    expect(checkpointsOf(events)).toHaveLength(KEY_COUNT);
-    // A checkpoint closes one layer and names its digest.
-    const layers = buildPlanWithDigest(committed.consolidatedView, cfg).layers;
+    const plan = buildPlanWithDigest(committed.consolidatedView, cfg);
+    const units = stagingUnitsOf(plan, cfg);
+    expect(blocksOf(events)).toEqual([
+      [0, 4],
+      [4, 1],
+    ]);
+    expect(checkpointsOf(events)).toHaveLength(units.length);
     expect(
       checkpointsOf(events).map((checkpoint) => checkpoint.layerDigest),
-    ).toEqual(layers.map((layer) => layer.layerDigest));
+    ).toEqual(units.map((unit) => unit.digest));
     expect(await committed.targetLedger.claimedCount()).toBe(0);
     // An entry is claimed at packed digest only.
     const tx = transactionsOf(committed, cfg)[0];
@@ -411,7 +412,7 @@ describe("The migration granularity of a configuration", () => {
         escrowLabelOf(committed.dStarDigest),
         tx,
       ),
-    ).rejects.toMatchObject({ violation: "stage-form-not-allowed" });
+    ).rejects.toMatchObject({ violation: "claim-not-allowed" });
   });
 
   test("at digest the target holds the key and the digest of the value, staged by blocks with one proof each", async () => {
@@ -750,14 +751,9 @@ describe("The migration granularity of a configuration", () => {
           scenario.config,
         );
         const batches = stagingUnitsOf(plan, scenario.config).length;
-        const writes =
-          level === "packed"
-            ? events.filter((event) => event.type === "layer-staged").length
-            : blocksOf(events).length;
+        const writes = blocksOf(events).length;
         expect(writes).toBe(batches);
-        if (level !== "packed") {
-          expect(batches).toBeLessThan(transactions.length);
-        }
+        expect(batches).toBeLessThan(transactions.length);
         expect(checkpointsOf(events)).toHaveLength(batches);
 
         // What the escrow delivered before any claim.

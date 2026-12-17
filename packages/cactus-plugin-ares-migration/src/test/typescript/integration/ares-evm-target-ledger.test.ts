@@ -38,6 +38,7 @@ import {
   EscrowReceipt,
   ITargetLedger,
   readEscrowSnapshot,
+  singleEntryBatchOf,
 } from "../../../main/typescript/migration/target-ledger";
 import {
   JsonRpcTargetLedger,
@@ -293,7 +294,11 @@ describeWithNode("Target ledger on a local EVM node", () => {
     });
 
     for (const tx of [...plan.transactions].reverse()) {
-      await ledger.stage(plan.cStar, plan.dStar, tx as StagedPlanTransaction);
+      await ledger.storeBatch(
+        plan.cStar,
+        plan.dStar,
+        singleEntryBatchOf(tx as StagedPlanTransaction),
+      );
     }
     const staged = await readEscrowSnapshot(ledger);
     expect(staged.stagedCount).toBe(plan.leafCount);
@@ -344,7 +349,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
     expect(costs).toEqual([
       "prepare",
       "prepare",
-      ...Array(plan.leafCount).fill("stage"),
+      ...Array(plan.leafCount).fill("storeBatch"),
       "approve",
       "approve",
       "commit",
@@ -376,19 +381,19 @@ describeWithNode("Target ledger on a local EVM node", () => {
     // A stage is sent and not awaited: its receipt is read at the next
     // awaited operation, the commit, and it reports the revert.
     const tx = plan.transactions[0] as StagedPlanTransaction;
-    await ledger.stage(plan.cStar, plan.dStar, tx);
+    await ledger.storeBatch(plan.cStar, plan.dStar, singleEntryBatchOf(tx));
     expect(receipts).toEqual([]);
     await expectRefusal(ledger.commit(), "staging-before-prepared");
     expect(receipts).toHaveLength(1);
     expect(receipts[0]).toMatchObject({
-      entryPoint: "stage",
+      entryPoint: "storeBatch",
       status: "reverted",
     });
     expect(receipts[0]?.gasUsed).toBeGreaterThan(0);
     expect(receipts[0]?.transactionHash).toMatch(/^0x[0-9a-f]{64}$/);
     expect(receipts[0]?.receiptMs).toBeGreaterThanOrEqual(0);
-    // The reverted stage is a cost too, the first: every transaction the ledger sent is one, kept as it was handed over.
-    expect(costsOf(ledger)).toEqual([["stage", "reverted"]]);
+    // The reverted storeBatch is a cost too, the first: every transaction the ledger sent is one, kept as it was handed over.
+    expect(costsOf(ledger)).toEqual([["storeBatch", "reverted"]]);
     expect(ledger.entryPointCosts()[0]?.receipt.transactionHash).toBe(
       receipts[0]?.transactionHash,
     );
@@ -401,10 +406,10 @@ describeWithNode("Target ledger on a local EVM node", () => {
     // order of the sends.
     await prepareByQuorum(ledger, plan);
     for (const entry of plan.transactions) {
-      await ledger.stage(
+      await ledger.storeBatch(
         plan.cStar,
         plan.dStar,
-        entry as StagedPlanTransaction,
+        singleEntryBatchOf(entry as StagedPlanTransaction),
       );
     }
     for (const member of quorum) {
@@ -414,9 +419,9 @@ describeWithNode("Target ledger on a local EVM node", () => {
     expect(
       receipts.map((receipt) => [receipt.entryPoint, receipt.status]),
     ).toEqual([
-      ["stage", "reverted"],
+      ["storeBatch", "reverted"],
       ...Array(quorum.length).fill(["prepare", "mined"]),
-      ...Array(plan.leafCount).fill(["stage", "mined"]),
+      ...Array(plan.leafCount).fill(["storeBatch", "mined"]),
       ...Array(quorum.length).fill(["approve", "mined"]),
       ["commit", "mined"],
     ]);
@@ -452,12 +457,14 @@ describeWithNode("Target ledger on a local EVM node", () => {
     });
     await prepareByQuorum(ledger, plan);
     for (const [index, entry] of entries.entries()) {
-      await ledger.stage(
+      await ledger.storeBatch(
         plan.cStar,
         plan.dStar,
-        index === 2
-          ? { ...(entry as StagedPlanTransaction), value: "outside-the-plan" }
-          : (entry as StagedPlanTransaction),
+        singleEntryBatchOf(
+          index === 2
+            ? { ...(entry as StagedPlanTransaction), value: "outside-the-plan" }
+            : (entry as StagedPlanTransaction),
+        ),
       );
     }
     // The two prepares were awaited, receipt by receipt; the five stages followed one another with none awaited.
@@ -474,19 +481,19 @@ describeWithNode("Target ledger on a local EVM node", () => {
       receipts.map((receipt) => [receipt.entryPoint, receipt.status]),
     ).toEqual([
       ...many(["prepare", "mined"], quorum.length),
-      ["stage", "mined"],
-      ["stage", "mined"],
-      ["stage", "reverted"],
-      ["stage", "mined"],
-      ["stage", "mined"],
+      ["storeBatch", "mined"],
+      ["storeBatch", "mined"],
+      ["storeBatch", "reverted"],
+      ["storeBatch", "mined"],
+      ["storeBatch", "mined"],
     ]);
     expect(costsOf(ledger)).toEqual([
       ...many(["prepare", "success"], quorum.length),
-      ["stage", "success"],
-      ["stage", "success"],
-      ["stage", "reverted"],
-      ["stage", "success"],
-      ["stage", "success"],
+      ["storeBatch", "success"],
+      ["storeBatch", "success"],
+      ["storeBatch", "reverted"],
+      ["storeBatch", "success"],
+      ["storeBatch", "success"],
     ]);
     expect(
       receipts.map((receipt) => [receipt.transactionHash, receipt.gasUsed]),
@@ -512,21 +519,29 @@ describeWithNode("Target ledger on a local EVM node", () => {
     const tx = plan.transactions[0] as StagedPlanTransaction;
     // A stage is sent and not awaited; its refusal surfaces at the next
     // awaited operation, here the commit.
-    await ledger.stage(plan.cStar, plan.dStar, tx);
+    await ledger.storeBatch(plan.cStar, plan.dStar, singleEntryBatchOf(tx));
     await expectRefusal(ledger.commit(), "staging-before-prepared");
     await expectRefusal(ledger.commit(), "commit-before-prepared");
     await prepareByQuorum(ledger, plan);
 
     const offPlan: StagedPlanTransaction = { ...tx, value: "off-plan" };
-    await ledger.stage(plan.cStar, plan.dStar, offPlan);
+    await ledger.storeBatch(
+      plan.cStar,
+      plan.dStar,
+      singleEntryBatchOf(offPlan),
+    );
     await expectRefusal(ledger.stagedCount(), "proof-invalid");
-    await ledger.stage("0x" + "ab".repeat(32), plan.dStar, tx);
+    await ledger.storeBatch(
+      "0x" + "ab".repeat(32),
+      plan.dStar,
+      singleEntryBatchOf(tx),
+    );
     await expectRefusal(ledger.stagedCount(), "labels-mismatch");
     for (const entry of plan.transactions) {
-      await ledger.stage(
+      await ledger.storeBatch(
         plan.cStar,
         plan.dStar,
-        entry as StagedPlanTransaction,
+        singleEntryBatchOf(entry as StagedPlanTransaction),
       );
     }
     await expectRefusal(ledger.commit(), "commit-without-quorum");
@@ -542,30 +557,23 @@ describeWithNode("Target ledger on a local EVM node", () => {
     await expectRefusal(ledger.commit(), "commit-without-quorum");
     await ledger.approve("M2", plan.cStar, plan.dStar);
     await ledger.commit();
-    await ledger.stage(plan.cStar, plan.dStar, tx);
+    await ledger.storeBatch(plan.cStar, plan.dStar, singleEntryBatchOf(tx));
     await expectRefusal(ledger.stagedCount(), "staging-after-commit");
     await expectRefusal(ledger.commit(), "already-committed");
-    // Every transaction left a cost, in the order of the sends, the refused
-    // ones too: their gas is spent. A call the port refuses before it sends
-    // anything, as the approval of a member outside the committee, is none.
     expect(costsOf(ledger)).toEqual([
-      // The stage before preparing, read back at the first commit: that commit was not sent.
-      ["stage", "reverted"],
+      ["storeBatch", "reverted"],
       ["commit", "reverted"],
       ...many(["prepare", "success"], quorum.length),
-      // A value outside the plan, then a stage under other labels.
-      ["stage", "reverted"],
-      ["stage", "reverted"],
-      ...many(["stage", "success"], plan.leafCount),
+      ["storeBatch", "reverted"],
+      ["storeBatch", "reverted"],
+      ...many(["storeBatch", "success"], plan.leafCount),
       ["commit", "reverted"],
       ["approve", "success"],
-      // The approval of a member that approved already.
       ["approve", "reverted"],
       ["commit", "reverted"],
       ["approve", "success"],
       ["commit", "success"],
-      // A stage after the commit, and a second commit.
-      ["stage", "reverted"],
+      ["storeBatch", "reverted"],
       ["commit", "reverted"],
     ]);
     expectTheGasSpent(ledger);
@@ -579,10 +587,10 @@ describeWithNode("Target ledger on a local EVM node", () => {
     const ledger = await deployEscrow();
     await prepareByQuorum(ledger, plan);
     for (const entry of plan.transactions.slice(1)) {
-      await ledger.stage(
+      await ledger.storeBatch(
         plan.cStar,
         plan.dStar,
-        entry as StagedPlanTransaction,
+        singleEntryBatchOf(entry as StagedPlanTransaction),
       );
     }
     expect(await ledger.fullyStaged()).toBe(false);
@@ -594,10 +602,10 @@ describeWithNode("Target ledger on a local EVM node", () => {
     expect(await ledger.isCommitted()).toBe(false);
     expect(await ledger.finalState()).toBeNull();
     // The missing leaf lands, and the same commit goes through.
-    await ledger.stage(
+    await ledger.storeBatch(
       plan.cStar,
       plan.dStar,
-      plan.transactions[0] as StagedPlanTransaction,
+      singleEntryBatchOf(plan.transactions[0] as StagedPlanTransaction),
     );
     await ledger.commit();
     expect(await ledger.isCommitted()).toBe(true);
@@ -647,7 +655,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
     expect(entryPoints.filter((name) => name === "prepare")).toHaveLength(
       protocolQuorum,
     );
-    expect(entryPoints.filter((name) => name === "stage")).toHaveLength(2);
+    expect(entryPoints.filter((name) => name === "storeBatch")).toHaveLength(1);
     expect(entryPoints.filter((name) => name === "approve")).toHaveLength(
       protocolQuorum,
     );
@@ -677,7 +685,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
   function batchOf(
     plan: Plan,
     batch: Plan["batches"][number],
-    granularity: "digest" | "packed-digest",
+    granularity: "packed" | "digest" | "packed-digest",
   ): StagedPlanBatch {
     const entries = plan.transactions.filter(
       (tx) =>
@@ -689,7 +697,9 @@ describeWithNode("Target ledger on a local EVM node", () => {
       blockSize: batch.blockSize,
       blockRoot: batch.blockRoot,
       entries:
-        granularity === "digest" ? entries.map((tx) => planBodyHex(tx)) : [],
+        granularity !== "packed-digest"
+          ? entries.map((tx) => planBodyHex(tx))
+          : [],
       proof: batch.proof,
     };
   }
@@ -700,16 +710,17 @@ describeWithNode("Target ledger on a local EVM node", () => {
     const ledger = await deployEscrow("digest");
     await prepareByQuorum(ledger, plan);
     expect(await ledger.migrationGranularity()).toBe("digest");
-    // A single entry is not the form at this level: the refusal of the
-    // transaction surfaces at the next awaited operation.
-    await ledger.stage(
-      plan.cStar,
-      plan.dStar,
-      plan.transactions[0] as StagedPlanTransaction,
+    // A claim is refused at digest.
+    await expectRefusal(
+      ledger.claim(
+        plan.cStar,
+        plan.dStar,
+        plan.transactions[0] as StagedPlanTransaction,
+      ),
+      "claim-not-allowed",
     );
-    await expectRefusal(ledger.stagedCount(), "stage-form-not-allowed");
     for (const batch of plan.batches) {
-      await ledger.stageBatch(
+      await ledger.storeBatch(
         plan.cStar,
         plan.dStar,
         batchOf(plan, batch, "digest"),
@@ -719,8 +730,6 @@ describeWithNode("Target ledger on a local EVM node", () => {
     expect(staged.migrationGranularity).toBe("digest");
     expect(staged.stagedCount).toBe(plan.leafCount);
     expect(staged.fullyStaged).toBe(true);
-    // The layer is bound by the proof and is not recorded at digest: an
-    // entry holds zero.
     expect(staged.stagedEntries).toEqual(
       plan.transactions.map((tx) => ({
         layer: 0,
@@ -732,20 +741,16 @@ describeWithNode("Target ledger on a local EVM node", () => {
       await ledger.approve(member as string, plan.cStar, plan.dStar);
     }
     await ledger.commit();
-    // The escrow could verify the digests only: the values are the users' to read.
     const committed = await readEscrowSnapshot(ledger);
     expect(committed.isCommitted).toBe(true);
     expect(committed.finalState).toEqual(
       new Map(plan.transactions.map((tx) => [tx.key, tx.leaf])),
     );
     expect(await ledger.claimedCount()).toBe(0);
-    // Every transaction left a cost, in the order of the sends: two prepares,
-    // the single entry the escrow refused at this level, two blocks, two
-    // approvals and the commit. The refused stage cost its gas all the same.
     expect(costsOf(ledger)).toEqual([
       ...many(["prepare", "success"], quorum.length),
-      ["stage", "reverted"],
-      ...many(["stageBatch", "success"], plan.batches.length),
+      ["claim", "reverted"],
+      ...many(["storeBatch", "success"], plan.batches.length),
       ...many(["approve", "success"], quorum.length),
       ["commit", "success"],
     ]);
@@ -759,7 +764,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
     await prepareByQuorum(ledger, plan);
     const first = plan.transactions[0] as StagedPlanTransaction;
     for (const batch of plan.batches) {
-      await ledger.stageBatch(
+      await ledger.storeBatch(
         plan.cStar,
         plan.dStar,
         batchOf(plan, batch, "packed-digest"),
@@ -815,7 +820,7 @@ describeWithNode("Target ledger on a local EVM node", () => {
     // cost their gas all the same.
     expect(costsOf(ledger)).toEqual([
       ...many(["prepare", "success"], quorum.length),
-      ...many(["stageBatch", "success"], plan.batches.length),
+      ...many(["storeBatch", "success"], plan.batches.length),
       ["claim", "reverted"],
       ...many(["approve", "success"], quorum.length),
       ["commit", "success"],
@@ -847,17 +852,12 @@ describeWithNode("Target ledger on a local EVM node", () => {
       expect(judgeVerifiesBundle(outcome.evidence, protocol.pubKeyring)).toBe(
         true,
       );
-      // At packed each transaction is its own staging unit; at the other
-      // levels the two transactions of the plan form one block.
+      // Across all three levels the two transactions of the plan form one block.
       const entryPoints = deployed
         .entryPointCosts()
         .map((cost) => cost.entryPoint);
-      const blocks = migrationGranularity === "packed" ? 0 : 1;
-      expect(entryPoints.filter((name) => name === "stage")).toHaveLength(
-        migrationGranularity === "packed" ? 2 : 0,
-      );
-      expect(entryPoints.filter((name) => name === "stageBatch")).toHaveLength(
-        blocks,
+      expect(entryPoints.filter((name) => name === "storeBatch")).toHaveLength(
+        1,
       );
       expect(entryPoints.filter((name) => name === "claim")).toHaveLength(0);
       for (const cost of deployed.entryPointCosts()) {
@@ -954,15 +954,12 @@ describeWithNode("Target ledger on a local EVM node", () => {
     level: MigrationGranularity,
   ): Promise<void> {
     await prepareByQuorum(ledger, plan);
-    for (const tx of level === "packed" ? plan.transactions : []) {
-      await ledger.stage(plan.cStar, plan.dStar, tx as StagedPlanTransaction);
-    }
-    for (const batch of level === "packed" ? [] : plan.batches) {
-      await ledger.stageBatch(
+    const escrowLevel: EscrowGranularity = level === "full" ? "packed" : level;
+    for (const batch of plan.batches) {
+      await ledger.storeBatch(
         plan.cStar,
         plan.dStar,
-        // The level is one of the two that stage in blocks here: "packed" was staged entry by entry.
-        batchOf(plan, batch, level === "digest" ? "digest" : "packed-digest"),
+        batchOf(plan, batch, escrowLevel),
       );
     }
   }

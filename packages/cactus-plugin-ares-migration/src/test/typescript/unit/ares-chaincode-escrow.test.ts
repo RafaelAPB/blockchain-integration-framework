@@ -28,8 +28,8 @@ import {
   createEscrow,
   deliveredState,
   prepareEscrow,
-  stageBatchEscrow,
-  stageEscrow,
+  singleEntryBatch,
+  storeBatchEscrow,
   stagedCountOf,
 } from "../../../main/typescript/chaincode/ares-kv/chaincode-typescript/src/escrow-rules";
 import { planBodyHex } from "../../../main/typescript/chaincode/ares-kv/chaincode-typescript/src/plan-digest";
@@ -56,12 +56,11 @@ describe("Chaincode escrow", () => {
   test("the chaincode contract delegates to the rules and surfaces every refusal", () => {
     const contract = readFileSync(resolve(CHAINCODE_SRC, "ares-kv.ts"), "utf8");
     expect(contract).toContain('from "./escrow-rules"');
-    // The seven entry points of the escrow role.
+    // The six entry points of the escrow role (InitEscrow + 5 protocol entry points).
     for (const entryPoint of [
       "InitEscrow(",
       "Prepare(",
-      "Stage(",
-      "StageBatch(",
+      "StoreBatch(",
       "Claim(",
       "Approve(",
       "Commit(",
@@ -82,15 +81,16 @@ describe("Chaincode escrow", () => {
     expect(prepare).toContain("prepareEscrow(");
     expect(prepare).toContain("const member = ctx.clientIdentity.getID();");
     expect(prepare).not.toContain("not-a-member");
-    // The commit takes the context only: the chaincode verifies nothing of a record.
+    // The commit takes the context and optional target height: the chaincode verifies nothing of a record.
     expect(contract).toMatch(
-      /public async Commit\(ctx: Context\): Promise<boolean>/,
+      /public async Commit\(\s*ctx: Context,\s*currentHeight = "",\s*\): Promise<boolean>|public async Commit\(ctx: Context, currentHeight = ""\): Promise<boolean>/,
     );
-    expect(contract).toMatch(/const committed = commitEscrow\(state\)/);
+    expect(contract).toMatch(/const committed = commitEscrow\(state, height\)/);
     // The views the adapters read.
     for (const view of [
       "ActivationCount(",
       "Granularity(",
+      "GlobalTimeout(",
       "FinalGetAll(",
       "FinalGet(",
       "FinalCount(",
@@ -122,14 +122,12 @@ describe("Chaincode escrow", () => {
     for (const plan of fixture.cases) {
       let state = preparedByTheQuorum(plan);
       for (const tx of [...plan.transactions].reverse()) {
-        const staged = stageEscrow(
+        const staged = storeBatchEscrow(
           keccak256Hashing,
           state,
           plan.cStar,
           plan.dStar,
-          tx.index,
-          tx,
-          tx.proof,
+          singleEntryBatch(keccak256Hashing, tx, tx.index, tx.proof, "packed"),
         );
         if (!staged.ok) {
           throw new Error(`${plan.name}: ${staged.violation}`);
@@ -219,14 +217,12 @@ describe("Chaincode escrow", () => {
     ).toMatchObject({ ok: false, violation: "not-a-member" });
     // The plan staged, the record approves by its quorum, and the commit is the record's.
     for (const tx of [...plan.transactions].reverse()) {
-      const staged = stageEscrow(
+      const staged = storeBatchEscrow(
         keccak256Hashing,
         state,
         plan.cStar,
         plan.dStar,
-        tx.index,
-        tx,
-        tx.proof,
+        singleEntryBatch(keccak256Hashing, tx, tx.index, tx.proof, "packed"),
       );
       if (!staged.ok) {
         throw new Error(staged.violation);
@@ -290,25 +286,31 @@ describe("Chaincode escrow", () => {
     expect(init).toContain("granularity: string");
     expect(init).toContain("createEscrow(");
     expect(init).toContain("invalid-granularity:");
-    // StageBatch takes the seven strings the adapters send and hands a block to the rules.
-    const batch = /public async StageBatch\([\s\S]*?\n {2}}/.exec(
+    // StoreBatch takes the seven strings the adapters send and hands a block to the rules.
+    const batch = /public async StoreBatch\([\s\S]*?\n {2}}/.exec(
       contract,
     )?.[0];
     expect(batch).toContain(
-      "stageBatchEscrow(keccak256Hashing, state, cStar, dStar, {",
+      "storeBatchEscrow(keccak256Hashing, state, cStar, dStar, {",
     );
     expect(batch).toContain('this.parseStringArray(entriesJson, "entries")');
     expect(batch).toContain('this.parseStringArray(proofJson, "proof")');
-    // Claim takes what Stage takes.
     const claim = /public async Claim\([\s\S]*?\n {2}}/.exec(contract)?.[0];
     expect(claim).toContain("claimEscrow(");
     expect(claim).toContain('this.parseCount(leafIndex, "leafIndex")');
   });
 
-  test("the chaincode's copies stage the fixture plans in blocks at digest and packed digest, and serve the claims", () => {
+  test("the chaincode's copies stage the fixture plans in blocks at packed, digest and packed digest, and serve the claims", () => {
     const fixture = buildEscrowFixture();
     for (const plan of fixture.cases) {
-      // At digest, a block carries the body of each of its entries; the escrow stores a digest per key.
+      let packed = preparedByTheQuorum(plan, "packed");
+      packed = stagedByBlocks(packed, plan, "packed");
+      expect(stagedCountOf(packed)).toBe(plan.leafCount);
+      const committedPacked = committedByTheQuorum(packed, plan);
+      expect(deliveredState(committedPacked)).toEqual(
+        Object.fromEntries(plan.transactions.map((tx) => [tx.key, tx.value])),
+      );
+
       let digest = preparedByTheQuorum(plan, "digest");
       digest = stagedByBlocks(digest, plan, "digest");
       expect(stagedCountOf(digest)).toBe(plan.leafCount);
@@ -316,17 +318,6 @@ describe("Chaincode escrow", () => {
       if (single === undefined) {
         throw new Error("fixture error: a transaction is missing");
       }
-      expect(
-        stageEscrow(
-          keccak256Hashing,
-          digest,
-          plan.cStar,
-          plan.dStar,
-          single.index,
-          single,
-          single.proof,
-        ),
-      ).toMatchObject({ ok: false, violation: "stage-form-not-allowed" });
       const committedDigest = committedByTheQuorum(digest, plan);
       expect(deliveredState(committedDigest)).toEqual(
         Object.fromEntries(plan.transactions.map((tx) => [tx.key, tx.leaf])),
@@ -342,7 +333,7 @@ describe("Chaincode escrow", () => {
           single,
           single.proof,
         ),
-      ).toMatchObject({ ok: false, violation: "stage-form-not-allowed" });
+      ).toMatchObject({ ok: false, violation: "claim-not-allowed" });
 
       // At packed digest, a block names its root and its proof only; the escrow stores a bit per leaf.
       let bits = preparedByTheQuorum(plan, "packed-digest");
@@ -396,25 +387,33 @@ describe("Chaincode escrow", () => {
       throw new Error("fixture error: two leaves expected");
     }
     state = ok(
-      stageEscrow(
+      storeBatchEscrow(
         keccak256Hashing,
         state,
         plan.cStar,
         plan.dStar,
-        first.index,
-        first,
-        first.proof,
+        singleEntryBatch(
+          keccak256Hashing,
+          first,
+          first.index,
+          first.proof,
+          "packed",
+        ),
       ),
     );
     expect(
-      stageEscrow(
+      storeBatchEscrow(
         keccak256Hashing,
         state,
         plan.cStar,
         plan.dStar,
-        second.index,
-        second,
-        second.proof,
+        singleEntryBatch(
+          keccak256Hashing,
+          second,
+          second.index,
+          second.proof,
+          "packed",
+        ),
       ),
     ).toMatchObject({
       ok: false,
@@ -505,7 +504,7 @@ describe("Chaincode escrow", () => {
     // Each entry keeps its layer and its value, and takes the key of the
     // next one: under another key a body is another leaf, and the block no
     // longer builds the root that its proof names.
-    const exchanged = stageBatchEscrow(
+    const exchanged = storeBatchEscrow(
       keccak256Hashing,
       state,
       plan.cStar,
@@ -528,7 +527,7 @@ describe("Chaincode escrow", () => {
     // The block of the plan is accepted: each identifier beside the leaf of
     // its own body.
     const staged = ok(
-      stageBatchEscrow(keccak256Hashing, state, plan.cStar, plan.dStar, {
+      storeBatchEscrow(keccak256Hashing, state, plan.cStar, plan.dStar, {
         firstIndex: first.firstIndex,
         blockSize: first.blockSize,
         blockRoot: first.blockRoot,
@@ -579,7 +578,7 @@ function preparedByTheQuorum(
 function stagedByBlocks(
   state: EscrowState,
   plan: FixturePlan,
-  granularity: "digest" | "packed-digest",
+  granularity: "packed" | "digest" | "packed-digest",
 ): EscrowState {
   let staged = state;
   for (const batch of plan.batches) {
@@ -588,7 +587,7 @@ function stagedByBlocks(
         tx.index >= batch.firstIndex &&
         tx.index < batch.firstIndex + batch.blockSize,
     );
-    const result = stageBatchEscrow(
+    const result = storeBatchEscrow(
       keccak256Hashing,
       staged,
       plan.cStar,
@@ -598,7 +597,7 @@ function stagedByBlocks(
         blockSize: batch.blockSize,
         blockRoot: batch.blockRoot,
         entries:
-          granularity === "digest"
+          granularity !== "packed-digest"
             ? held.map((tx) =>
                 planBodyHex({ layer: tx.layer, key: tx.key, value: tx.value }),
               )

@@ -23,7 +23,10 @@ import {
   InMemoryTargetLedger,
   MemberPhase,
   MemberStateMachine,
+  StagedPlanBatch,
   StagedPlanTransaction,
+  planBodyHex,
+  singleEntryBatchOf,
 } from "../../../main/typescript/index";
 
 import {
@@ -130,8 +133,11 @@ describe("Escrow TCB discipline (hardened)", () => {
       throw new Error("fixture error: the plan has no transaction");
     }
     expect(
-      (await refusalOf(() => target.stage(plan.cStar, plan.dStar, first)))
-        .violation,
+      (
+        await refusalOf(() =>
+          target.storeBatch(plan.cStar, plan.dStar, singleEntryBatchOf(first)),
+        )
+      ).violation,
     ).toBe("staging-before-prepared");
     expect(
       (await refusalOf(() => target.approve("M1", plan.cStar, plan.dStar)))
@@ -227,8 +233,11 @@ describe("Escrow TCB discipline (hardened)", () => {
       throw new Error("fixture error: the plan has no transaction");
     }
     expect(
-      (await refusalOf(() => target.stage(plan.cStar, plan.dStar, first)))
-        .violation,
+      (
+        await refusalOf(() =>
+          target.storeBatch(plan.cStar, plan.dStar, singleEntryBatchOf(first)),
+        )
+      ).violation,
     ).toBe("staging-before-prepared");
     expect(
       (
@@ -293,10 +302,14 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(
       (
         await refusalOf(() =>
-          target.stage(fixture.cStar, fixture.dStar, {
-            ...first,
-            value: "tampered",
-          }),
+          target.storeBatch(
+            fixture.cStar,
+            fixture.dStar,
+            singleEntryBatchOf({
+              ...first,
+              value: "tampered",
+            }),
+          ),
         )
       ).violation,
     ).toBe("proof-invalid");
@@ -304,11 +317,15 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(
       (
         await refusalOf(() =>
-          target.stage(fixture.cStar, fixture.dStar, {
-            ...first,
-            index: second.index,
-            proof: second.proof,
-          }),
+          target.storeBatch(
+            fixture.cStar,
+            fixture.dStar,
+            singleEntryBatchOf({
+              ...first,
+              index: second.index,
+              proof: second.proof,
+            }),
+          ),
         )
       ).violation,
     ).toBe("proof-invalid");
@@ -316,10 +333,14 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(
       (
         await refusalOf(() =>
-          target.stage(fixture.cStar, fixture.dStar, {
-            ...first,
-            proof: [],
-          }),
+          target.storeBatch(
+            fixture.cStar,
+            fixture.dStar,
+            singleEntryBatchOf({
+              ...first,
+              proof: [],
+            }),
+          ),
         )
       ).violation,
     ).toBe("proof-invalid");
@@ -327,15 +348,23 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(
       (
         await refusalOf(() =>
-          target.stage(fixture.cStar, fixture.dStar, { ...first, index: 3 }),
+          target.storeBatch(
+            fixture.cStar,
+            fixture.dStar,
+            singleEntryBatchOf({ ...first, index: 3 }),
+          ),
         )
       ).violation,
-    ).toBe("index-out-of-range");
+    ).toBe("invalid-batch");
     // Other labels: a transaction copied from another run.
     expect(
       (
         await refusalOf(() =>
-          target.stage(fixture.cStar, FOREIGN_LABEL, second),
+          target.storeBatch(
+            fixture.cStar,
+            FOREIGN_LABEL,
+            singleEntryBatchOf(second),
+          ),
         )
       ).violation,
     ).toBe("labels-mismatch");
@@ -343,10 +372,14 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(
       (
         await refusalOf(() =>
-          target.stage(fixture.cStar, fixture.dStar, {
-            ...first,
-            key: "",
-          }),
+          target.storeBatch(
+            fixture.cStar,
+            fixture.dStar,
+            singleEntryBatchOf({
+              ...first,
+              key: "",
+            }),
+          ),
         )
       ).violation,
     ).toBe("invalid-entry");
@@ -364,21 +397,39 @@ describe("Escrow TCB discipline (hardened)", () => {
     if (first === undefined) {
       throw new Error("fixture error: the plan has no transaction");
     }
-    await target.stage(fixture.cStar, fixture.dStar, first);
-    await target.stage(fixture.cStar, fixture.dStar, first);
-    await target.stage(fixture.cStar, fixture.dStar, first);
+    await target.storeBatch(
+      fixture.cStar,
+      fixture.dStar,
+      singleEntryBatchOf(first),
+    );
+    await target.storeBatch(
+      fixture.cStar,
+      fixture.dStar,
+      singleEntryBatchOf(first),
+    );
+    await target.storeBatch(
+      fixture.cStar,
+      fixture.dStar,
+      singleEntryBatchOf(first),
+    );
     expect(await target.stagedCount()).toBe(1);
     expect(await target.stagedEntries()).toEqual(asStaged([first]));
     expect(
       (
         await refusalOf(() =>
-          target.stage(fixture.cStar, fixture.dStar, {
-            ...first,
-            value: "another",
+          target.storeBatch(fixture.cStar, fixture.dStar, {
+            ...singleEntryBatchOf(first),
+            entries: [
+              planBodyHex({
+                layer: first.layer,
+                key: first.key,
+                value: "another",
+              }),
+            ],
           }),
         )
       ).violation,
-    ).toBe("already-staged");
+    ).toBe("proof-invalid");
     expect(await target.stagedCount()).toBe(1);
   });
 
@@ -387,7 +438,11 @@ describe("Escrow TCB discipline (hardened)", () => {
     const { target } = fixture;
     const reversed = [...fixture.transactions].reverse();
     for (const [position, transaction] of reversed.entries()) {
-      await target.stage(fixture.cStar, fixture.dStar, transaction);
+      await target.storeBatch(
+        fixture.cStar,
+        fixture.dStar,
+        singleEntryBatchOf(transaction),
+      );
       expect(await target.stagedCount()).toBe(position + 1);
       expect(await target.isStaged(transaction.index)).toBe(true);
     }
@@ -441,8 +496,16 @@ describe("Escrow TCB discipline (hardened)", () => {
     if (first === undefined || second === undefined || third === undefined) {
       throw new Error("fixture error: the plan needs three transactions");
     }
-    await target.stage(fixture.cStar, fixture.dStar, first);
-    await target.stage(fixture.cStar, fixture.dStar, second);
+    await target.storeBatch(
+      fixture.cStar,
+      fixture.dStar,
+      singleEntryBatchOf(first),
+    );
+    await target.storeBatch(
+      fixture.cStar,
+      fixture.dStar,
+      singleEntryBatchOf(second),
+    );
     await approveQuorum(fixture);
     expect(await target.fullyStaged()).toBe(false);
     expect(
@@ -455,7 +518,11 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(await target.finalState()).toBeNull();
     expect(await target.approvals()).toEqual(["M1", "M2"]);
     // The missing transaction completes the plan; the commit goes through.
-    await target.stage(fixture.cStar, fixture.dStar, third);
+    await target.storeBatch(
+      fixture.cStar,
+      fixture.dStar,
+      singleEntryBatchOf(third),
+    );
     expect(await target.fullyStaged()).toBe(true);
     await target.commit(commitRecordFor(fixture));
     expect(await target.isCommitted()).toBe(true);
@@ -509,8 +576,15 @@ describe("Escrow TCB discipline (hardened)", () => {
       throw new Error("fixture error: the plan has no transaction");
     }
     expect(
-      (await refusalOf(() => target.stage(fixture.cStar, fixture.dStar, first)))
-        .violation,
+      (
+        await refusalOf(() =>
+          target.storeBatch(
+            fixture.cStar,
+            fixture.dStar,
+            singleEntryBatchOf(first),
+          ),
+        )
+      ).violation,
     ).toBe("staging-after-commit");
     expect(
       (
@@ -585,31 +659,35 @@ describe("Escrow TCB discipline (hardened)", () => {
     expect(
       (
         await refusalOf(() =>
-          target.stage(
+          target.storeBatch(
             fixture.cStar,
             fixture.dStar,
-            null as unknown as typeof first,
+            null as unknown as StagedPlanBatch,
           ),
         )
       ).violation,
-    ).toBe("invalid-entry");
+    ).toBe("invalid-batch");
     expect(
       (
         await refusalOf(() =>
-          target.stage(undefined as unknown as string, fixture.dStar, first),
+          target.storeBatch(
+            undefined as unknown as string,
+            fixture.dStar,
+            singleEntryBatchOf(first),
+          ),
         )
       ).violation,
     ).toBe("labels-mismatch");
     expect(
       (
         await refusalOf(() =>
-          target.stage(fixture.cStar, fixture.dStar, {
-            ...first,
+          target.storeBatch(fixture.cStar, fixture.dStar, {
+            ...singleEntryBatchOf(first),
             proof: "not-an-array" as unknown as readonly string[],
           }),
         )
       ).violation,
-    ).toBe("invalid-entry");
+    ).toBe("invalid-batch");
     expect(
       (
         await refusalOf(() =>
@@ -669,11 +747,19 @@ describe("Escrow TCB discipline (hardened)", () => {
         throw new Error("fixture error: two leaves expected");
       }
       // Both leaves are the plan's: the first one stages.
-      await fixture.target.stage(fixture.cStar, fixture.dStar, first);
+      await fixture.target.storeBatch(
+        fixture.cStar,
+        fixture.dStar,
+        singleEntryBatchOf(first),
+      );
       expect(
         (
           await refusalOf(() =>
-            fixture.target.stage(fixture.cStar, fixture.dStar, second),
+            fixture.target.storeBatch(
+              fixture.cStar,
+              fixture.dStar,
+              singleEntryBatchOf(second),
+            ),
           )
         ).violation,
       ).toBe("duplicate-key");

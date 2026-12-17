@@ -91,7 +91,7 @@ describeNode("Agreement over a live EVM migrator", () => {
       runtimeCodeDigest: s.config.escrowCodeDigest,
     });
     if (s.target.facade.kind !== "node") throw new Error("not a node");
-    for (const act of ["prepare", "approve", "stageBatch", "commit"]) {
+    for (const act of ["prepare", "approve", "storeBatch", "commit"]) {
       const costs = s.target.facade
         .node!.entryPointCosts()
         .filter((c) => c.entryPoint === act);

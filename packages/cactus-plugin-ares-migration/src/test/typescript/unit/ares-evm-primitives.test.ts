@@ -30,8 +30,7 @@ import {
   encodePreparers,
   encodeCommit,
   encodeDeployment,
-  encodeStage,
-  encodeStageBatch,
+  encodeStoreBatch,
   encodeStagedGet,
   encodeView,
 } from "../../../main/typescript/ledgers/evm/escrow-calls";
@@ -653,19 +652,6 @@ describe("Calls of the escrow", () => {
     const prepare = encodePrepare(cStar, dStar, 5, 3);
     expect(prepare.length).toBe(4 + 32 * 4);
     expect(bytesToHex(prepare.slice(4, 36))).toBe(`0x${"ab".repeat(32)}`);
-    const stage = encodeStage(
-      cStar,
-      dStar,
-      2,
-      1,
-      new Uint8Array(Buffer.from("k1")),
-      new Uint8Array(Buffer.from("10")),
-      proof,
-    );
-    expect(stage.length).toBe(4 + 32 * 7 + 64 + 64 + 32 * (1 + 2));
-    expect(stage.slice(0, 4)).toEqual(
-      functionSelector(ESCROW_SIGNATURES.stage),
-    );
     expect(encodeApprove(cStar, dStar).length).toBe(4 + 64);
     // The commit takes no argument: its selector alone.
     expect(encodeCommit().length).toBe(4);
@@ -688,8 +674,6 @@ describe("Calls of the escrow", () => {
       new Uint8Array(Buffer.from("k1")),
       new Uint8Array(Buffer.from("k2")),
     ];
-    // The body of an entry as a block carries it: the layer and the length
-    // of the key as uint32 in big-endian order, then the key and the value.
     const body = (layer: number, key: string, value: string): Uint8Array =>
       new Uint8Array(
         Buffer.concat([
@@ -699,11 +683,10 @@ describe("Calls of the escrow", () => {
         ]),
       );
     const bodies = [body(0, "k1", "10"), body(1, "k2", "20")];
-    // A block carries its proof as 0x-prefixed words, and its bodies as 0x-prefixed bytes.
     const hexProof = proof.map(bytesToHex);
     const blockForm =
       "bytes32,bytes32,uint256,uint256,bytes32,bytes[],bytes32[]";
-    const block = encodeStageBatch(cStar, dStar, {
+    const block = encodeStoreBatch(cStar, dStar, {
       firstIndex: 4,
       blockSize: 2,
       blockRoot: label(0xef),
@@ -711,9 +694,8 @@ describe("Calls of the escrow", () => {
       proof: hexProof,
     });
     expect(block.slice(0, 4)).toEqual(
-      functionSelector(ESCROW_SIGNATURES.stageBatch),
+      functionSelector(ESCROW_SIGNATURES.storeBatch),
     );
-    // Seven words in the head; the data of the two arrays follows.
     expect(decodeOutput(blockForm, block.slice(4))).toEqual([
       cStar,
       dStar,
@@ -724,7 +706,7 @@ describe("Calls of the escrow", () => {
       proof,
     ]);
     // At packed digest, a block carries its root and its proof only.
-    const bits = encodeStageBatch(cStar, dStar, {
+    const bits = encodeStoreBatch(cStar, dStar, {
       firstIndex: 4,
       blockSize: 2,
       blockRoot: label(0xef),
@@ -834,13 +816,16 @@ describe("Calls of the escrow", () => {
       2,
     );
     expect(bytesToHex(data).startsWith("0x6080")).toBe(true);
-    // The list: its offset, its length and its one address; the quorum; the granularity.
-    expect(data.length).toBe(bytecode.length + 32 * 5);
+    // The list: its offset, its length and its one address; the quorum; the granularity; globalTimeout.
+    expect(data.length).toBe(bytecode.length + 32 * 6);
     const argumentsData = data.subarray(bytecode.length);
-    expect(decodeOutput("address[],uint256,uint8", argumentsData)).toEqual([
+    expect(
+      decodeOutput("address[],uint256,uint8,uint256", argumentsData),
+    ).toEqual([
       ["0x0000000000000000000000000000000000000001"],
       1n,
       2n,
+      BigInt(Number.MAX_SAFE_INTEGER),
     ]);
   });
 

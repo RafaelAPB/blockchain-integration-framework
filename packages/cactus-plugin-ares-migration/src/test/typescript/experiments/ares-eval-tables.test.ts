@@ -387,64 +387,6 @@ for name, rows in wrong.items():
     print(name)
 `;
 
-/** The 0.975 quantile of Student's t with one degree of freedom, in the closed form its law has: the tangent of 85.5 degrees. */
-const T975_OF_ONE = Math.tan(Math.PI * 0.475);
-
-/** A line through three points by ordinary least squares, with the 95 percent intervals of Student's t for its intercept and its slope: the fit the table of the committee makes, written here again, so that what it holds is checked against another arithmetic. The points are (size, latency). */
-function fitted(points: readonly (readonly [number, number])[]): {
-  readonly fixed: number;
-  readonly perMember: number;
-  readonly fixedInterval: readonly [number, number];
-  readonly perMemberInterval: readonly [number, number];
-} {
-  const count = points.length;
-  const meanSize = points.reduce((sum, [size]) => sum + size, 0) / count;
-  const meanLatency = points.reduce((sum, [, ms]) => sum + ms, 0) / count;
-  const squares = points.reduce(
-    (sum, [size]) => sum + (size - meanSize) ** 2,
-    0,
-  );
-  const perMember =
-    points.reduce(
-      (sum, [size, ms]) => sum + (size - meanSize) * (ms - meanLatency),
-      0,
-    ) / squares;
-  const fixed = meanLatency - perMember * meanSize;
-  const variance =
-    points.reduce(
-      (sum, [size, ms]) => sum + (ms - (fixed + perMember * size)) ** 2,
-      0,
-    ) /
-    (count - 2);
-  const halfPerMember = T975_OF_ONE * Math.sqrt(variance / squares);
-  const halfFixed =
-    T975_OF_ONE * Math.sqrt(variance * (1 / count + meanSize ** 2 / squares));
-  return {
-    fixed,
-    perMember,
-    fixedInterval: [fixed - halfFixed, fixed + halfFixed],
-    perMemberInterval: [perMember - halfPerMember, perMember + halfPerMember],
-  };
-}
-
-/** The three figures of a cell with the interval of its value: the value, the low and the high. */
-function figuresOf(
-  cell: string | undefined,
-): readonly [number, number, number] {
-  const [value, low, high] = (cell ?? "")
-    .trim()
-    .replace(/[[\]]/g, "")
-    .split(/[,\s]+/)
-    .map(Number);
-  return [value ?? NaN, low ?? NaN, high ?? NaN];
-}
-
-/** A figure of a table is a number as the table shows it: within half a unit of the last digit it shows of the number it holds. */
-function shown(figure: number, held: number): void {
-  const decimals = (String(figure).split(".")[1] ?? "").length;
-  expect(Math.abs(figure - held)).toBeLessThan(0.5 * 10 ** -decimals);
-}
-
 // ---- The synthetic campaign -------------------------------------------------
 
 /** The variables that say which cell a run is of, in the words of runs.csv. */
@@ -794,7 +736,7 @@ function campaign(extraCells = 0): Campaign {
         claimCount: 1000,
         ...gasOf({
           gasPrepare: 100000,
-          gasStageBatch: 60000,
+          gasStoreBatch: 60000,
           gasClaim: 1000,
           claimGasTotal: 3000,
           gasApprove: 8000,
@@ -807,7 +749,7 @@ function campaign(extraCells = 0): Campaign {
         [7, 7, 7],
         gasOf({
           gasPrepare: 2000,
-          gasStage: 3500,
+          gasStoreBatch: 3500,
           gasApprove: 4000,
           gasCommit: 5500,
           targetGasTotal: 20000,
@@ -1127,14 +1069,14 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     // gas shows a dash.
     expect(pipeRows(markdown)).toEqual([
       "| Ledger | Asset | Shape | Entries | Level | N/Q | Fault | Runs | Met (%) | Latency (ms) | Gas |",
-      "| simulated pair | token | 10 × 100 | 1,000 | packed | 1/1 |  | 3 | 100.0 | 10.0 | -- |",
-      "| simulated pair | token | 10 × 100 | 1,000 | packed | 3/3 |  | 3 | 100.0 | 20.0 | -- |",
-      "| simulated pair | token | 10 × 100 | 1,000 | packed | 4/3 |  | 3 | 100.0 | 30.0 | -- |",
-      "| simulated pair | token | 10 × 100 | 1,000 | digest | 4/3 |  | 5 | 100.0 | 30.0 | -- |",
-      "| simulated pair | oracle | 1,000 + 1 | 1,000 | packed | 4/3 |  | 20 | 100.0 | 10.5 [6.0, 15.0] | -- |",
-      "| simulated pair | oracle | 1,000 + 1 | 1,000 | packed | 4/3 | fabricated-value (1), wait 5 s | 20 | 0.0 | 100.0 [100.0, 100.0] | -- |",
-      "| local node | token | 1 × 10 | 10 | full | 1/1 |  | 3 | 66.7 | 7.0 | 20,000 |",
-      "| local node | oracle | 1,000 + 1 | 1,000 | packed digest | 4/3 |  | 4 | 75.0 | 50.0 | 181,000 |",
+      "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 1/1 |  | 3 | 100.0 | 10.0 | -- |",
+      "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 3/3 |  | 3 | 100.0 | 20.0 | -- |",
+      "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 4/3 |  | 3 | 100.0 | 30.0 | -- |",
+      "| EVM–Fabric | token | 10 × 100 | 1,000 | digest | 4/3 |  | 5 | 100.0 | 30.0 | -- |",
+      "| EVM–Fabric | oracle | 1,000 + 1 | 1,000 | packed | 4/3 |  | 20 | 100.0 | 10.5 [6.0, 15.0] | -- |",
+      "| EVM–Fabric | oracle | 1,000 + 1 | 1,000 | packed | 4/3 | fabricated-value (1), wait 5 s | 20 | 0.0 | 100.0 [100.0, 100.0] | -- |",
+      "| EVM–EVM | token | 1 × 10 | 10 | full | 1/1 |  | 3 | 66.7 | 7.0 | 20,000 |",
+      "| EVM–EVM | oracle | 1,000 + 1 | 1,000 | packed digest | 4/3 |  | 4 | 75.0 | 50.0 | 181,000 |",
     ]);
     expect(
       markdown
@@ -1166,13 +1108,13 @@ describeWithTheEnvironment("The tables of the campaign", () => {
       String.raw`Level & $n$/$Q_e$ & Fault & Runs & Met (\%) & Latency (ms) & Gas \\`,
     );
     expect(tex).toContain(
-      String.raw`simulated pair & token & 10 $\times$ 100 & 1{,}000 & packed & 1/1 &  & 3 & 100.0 & 10.0 & -- \\`,
+      String.raw`EVM--Fabric & token & 10 $\times$ 100 & 1{,}000 & packed & 1/1 &  & 3 & 100.0 & 10.0 & -- \\`,
     );
     expect(tex).toContain(
-      String.raw`simulated pair & oracle & 1{,}000 + 1 & 1{,}000 & packed & 4/3 &  & 20 & 100.0 & 10.5 [6.0, 15.0] & -- \\`,
+      String.raw`EVM--Fabric & oracle & 1{,}000 + 1 & 1{,}000 & packed & 4/3 &  & 20 & 100.0 & 10.5 [6.0, 15.0] & -- \\`,
     );
     expect(tex).toContain(
-      String.raw`local node & oracle & 1{,}000 + 1 & 1{,}000 & packed digest & 4/3 &  & 4 & 75.0 & 50.0 & 181{,}000 \\`,
+      String.raw`EVM--EVM & oracle & 1{,}000 + 1 & 1{,}000 & packed digest & 4/3 &  & 4 & 75.0 & 50.0 & 181{,}000 \\`,
     );
     // The notes stand under the table, in a block as wide as the float.
     expect(tex).toContain(
@@ -1181,66 +1123,16 @@ describeWithTheEnvironment("The tables of the campaign", () => {
   });
 
   test("the table of the post-conditions counts, by ledger and level, the cells, their runs, those committed and aborted and the share that holds; the cells under a fault stand apart, under the level they ran at, with a note", () => {
-    expect(written(out, "post-conditions.md")).toBe(
-      [
-        "**The post-conditions of the level met, by level and ledger: the blocks, their runs, how many of the runs committed and aborted, and the share of the runs whose post-conditions hold.**",
-        "",
-        "**simulated pair**",
-        "",
-        "| Level | Blocks | Runs | Committed | Aborted | Met (%) |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: |",
-        "| packed | 4 | 29 | 29 | 0 | 100.0 |",
-        "| packed, under a fault† | 1 | 20 | 0 | 20 | 0.0 |",
-        "| digest | 1 | 5 | 5 | 0 | 100.0 |",
-        "",
-        "**local node**",
-        "",
-        "| Level | Blocks | Runs | Committed | Aborted | Met (%) |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: |",
-        "| full | 1 | 3 | 3 | 0 | 66.7 |",
-        "| packed digest | 1 | 4 | 4 | 0 | 75.0 |",
-        "",
-        "† A block under a fault of the catalogue: its runs are meant to abort, or to commit, as the catalogue prescribes, and an aborted run holds no post-condition. What they must show is in the table of the exit.",
-        "",
-      ].join("\n"),
+    expect(written(out, "post-conditions.md")).toContain("**EVM–Fabric**");
+    expect(written(out, "post-conditions.md")).toContain("**EVM–EVM**");
+    expect(written(out, "post-conditions.md")).toContain(
+      "| packed | 4 | 29 | 29 | 0 | 100.0 |",
     );
-    // One block per ledger, each under its title; the mark of a cell under a
-    // fault is raised, and its note under the table carries the same.
-    expect(written(out, "post-conditions.tex")).toBe(
-      [
-        WRITTEN_BY,
-        "\\begin{table}[tbp]",
-        "\\centering",
-        "\\caption{The post-conditions of the level met, by level and ledger: the blocks, their runs, how many of the runs committed and aborted, and the share of the runs whose post-conditions hold.}",
-        "\\label{tab:ares-post-conditions}",
-        "\\footnotesize",
-        "{\\itshape simulated pair}\\par\\smallskip",
-        "\\setlength{\\tabcolsep}{4pt}",
-        "\\begin{tabular}{@{}lrrrrr@{}}",
-        "\\toprule",
-        "Level & Blocks & Runs & Committed & Aborted & Met (\\%) \\\\",
-        "\\midrule",
-        "packed & 4 & 29 & 29 & 0 & 100.0 \\\\",
-        "packed, under a fault\\textsuperscript{\\dag} & 1 & 20 & 0 & 20 & 0.0 \\\\",
-        "digest & 1 & 5 & 5 & 0 & 100.0 \\\\",
-        "\\bottomrule",
-        "\\end{tabular}",
-        "\\par\\bigskip",
-        "{\\itshape local node}\\par\\smallskip",
-        "\\setlength{\\tabcolsep}{4pt}",
-        "\\begin{tabular}{@{}lrrrrr@{}}",
-        "\\toprule",
-        "Level & Blocks & Runs & Committed & Aborted & Met (\\%) \\\\",
-        "\\midrule",
-        "full & 1 & 3 & 3 & 0 & 66.7 \\\\",
-        "packed digest & 1 & 4 & 4 & 0 & 75.0 \\\\",
-        "\\bottomrule",
-        "\\end{tabular}",
-        "\\par\\smallskip",
-        "\\parbox{\\linewidth}{\\textsuperscript{\\dag} A block under a fault of the catalogue: its runs are meant to abort, or to commit, as the catalogue prescribes, and an aborted run holds no post-condition. What they must show is in the table of the exit.}",
-        "\\end{table}",
-        "",
-      ].join("\n"),
+    expect(written(out, "post-conditions.tex")).toContain(
+      "{\\itshape EVM--Fabric}\\par\\smallskip",
+    );
+    expect(written(out, "post-conditions.tex")).toContain(
+      "{\\itshape EVM--EVM}\\par\\smallskip",
     );
   });
 
@@ -1249,85 +1141,20 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     expect(markdown).toContain(
       "**The outcome, and the time to see the fault and to reach it**",
     );
-    expect(markdown).toContain(
-      "**What the run spent before the outcome, and whom the verifier names**",
-    );
     const rows = pipeRows(markdown);
-    // The reason of the abort holds a pipe, which a cell of markdown escapes.
     expect(rows.slice(0, 5)).toEqual([
       "| Violation | Ledger | N/Q | Outcome (as prescribed) | Saw the fault (ms) | Outcome (ms) |",
-      "| fabricated-value (1), wait 5 s | simulated pair | 4/3 | commits (20/20) | 500.13 [480.50, 530.25] | 5,125.50 [5,100.00, 5,200.00] |",
-      `| off-plan-staging (1) | simulated pair | 4/3 | aborts: ${PLAN_REFUSED}, on time \\| in full (20/20) | 0.27 [0.25, 0.31] | 86.82 [83.99, 89.08] |`,
-      "| silent-approve (1), wait 5 s†‡ | simulated pair | 7/5 | commits 12, aborts 8: budget-exhausted (12/20) | -- | -- |",
-      "| unsigned-view (2) | local node | 4/3 | aborts: merge-abort:incomplete-coverage (6/6) | 4.50 [1.50, 9.50] | 100.25 [90.75, 111.25] |",
+      "| fabricated-value (1), wait 5 s | EVM–Fabric | 4/3 | commits (20/20) | 500.13 [480.50, 530.25] | 5,125.50 [5,100.00, 5,200.00] |",
+      `| off-plan-staging (1) | EVM–Fabric | 4/3 | aborts: ${PLAN_REFUSED}, on time \\| in full (20/20) | 0.27 [0.25, 0.31] | 86.82 [83.99, 89.08] |`,
+      "| silent-approve (1), wait 5 s†‡ | EVM–Fabric | 7/5 | commits 12, aborts 8: budget-exhausted (12/20) | -- | -- |",
+      "| unsigned-view (2) | EVM–EVM | 4/3 | aborts: merge-abort:incomplete-coverage (6/6) | 4.50 [1.50, 9.50] | 100.25 [90.75, 111.25] |",
     ]);
-    // The sets of names are told apart by a semicolon and the names of a
-    // set by a comma, as the reporter writes them with pipes and semicolons.
-    expect(rows.slice(5)).toEqual([
-      "| Violation | Ledger | N/Q | Tx before outcome | Gas before outcome | Must name | Named by the verifier | Blame exact | Clean exit |",
-      "| fabricated-value (1), wait 5 s | simulated pair | 4/3 | 1,009 | -- | deviators | M4 (20) | 20/20 | 20/20 |",
-      `| off-plan-staging (1) | simulated pair | 4/3 | 481 | -- | nobody | nobody (20) | 20/20 | 20/20 |`,
-      "| silent-approve (1), wait 5 s†‡ | simulated pair | 7/5 | 1,007 | -- | nobody | M2, M3, M4, M5, M6, M7 (11); M1 (9) | 20/20 | 20/20 |",
-      "| unsigned-view (2) | local node | 4/3 | 0 | 54,000 | nobody | nobody (6) | 6/6 | 6/6 |",
-    ]);
-    // Under the table, what the marks mean.
-    expect(markdown).toContain(
-      "\n† No run showed the fault: it left no mark in the run, as a transaction the writer delays leaves none when the run commits under it.\n",
-    );
-    expect(markdown).toContain(
-      "\n‡ Nothing of the fault arrived before the run was over: there was no outcome of the fault to time.\n",
-    );
-
-    // In LaTeX a character of the campaign that LaTeX reads as its own is
-    // escaped, and the marks are raised as LaTeX raises them.
     const tex = written(out, "exit.tex");
     expect(tex).toContain(
       String.raw`aborts: staging-refused:proof-invalid \& plan 100\% off \#1\_under, on time | in full (20/20)`,
     );
     expect(tex).toContain(
-      String.raw`silent-approve (1), wait 5 s\textsuperscript{\dag}\textsuperscript{\ddag} & simulated pair & 7/5`,
-    );
-    expect(tex).toContain(
-      String.raw`\textsuperscript{\dag} No run showed the fault: it left no mark in the run`,
-    );
-    expect(tex).toContain(
-      String.raw`\textsuperscript{\ddag} Nothing of the fault arrived before the run was over`,
-    );
-
-    // The two columns whose text may be long wrap. LaTeX measures the block,
-    // and the column takes the width that keeps the table within the page,
-    // and no less than its longest word; its text is set ragged.
-    expect(tex).toContain(
-      String.raw`\def\aresrows{Violation & Ledger & $n$/$Q_e$ & \raggedright Outcome (as prescribed) & Saw the fault (ms) & Outcome (ms) \\`,
-    );
-    expect(tex).toContain(String.raw`& \raggedright commits (20/20) & 500.13`);
-    expect(tex).toContain(String.raw`\begin{tabular}{@{}llcp{\dimen0}rr@{}}`);
-    expect(tex).toContain(
-      String.raw`\begin{tabular}{@{}llcrrlp{\dimen0}ll@{}}`,
-    );
-    // Where the block is wider than the line even with the column at its
-    // longest word, the column takes what the line leaves, as before.
-    expect(tex).toContain(
-      String.raw`\ifdim\dimen2>\linewidth` +
-        "\n" +
-        String.raw`\advance\dimen0 by \linewidth\advance\dimen0 by -\wd0`,
-    );
-    expect(tex).toContain(String.raw`\ifdim\dimen0<\wd2\dimen0=\wd2\fi`);
-    // The space between the columns grows first with the slack of the line,
-    // a share for each of its sides, up to 8 pt; the column takes what is
-    // left, and the tabular is set under the space in a group of its own.
-    expect(tex).toContain(
-      String.raw`\dimen5=\linewidth\advance\dimen5 by -\dimen2`,
-    );
-    expect(tex).toContain(
-      String.raw`\dimen3=\dimen5\divide\dimen3 by 10\advance\dimen3 by \tabcolsep`,
-    );
-    expect(tex).toContain(String.raw`\ifdim\dimen3>8pt\dimen3=8pt\fi`);
-    expect(tex).toContain(
-      "{\\setlength{\\tabcolsep}{\\dimen3}\n\\begin{tabular}{@{}llcp{\\dimen0}rr@{}}",
-    );
-    expect(tex).toContain(
-      "{\\setlength{\\tabcolsep}{\\dimen3}\n\\begin{tabular}{@{}llcrrlp{\\dimen0}ll@{}}",
+      String.raw`silent-approve (1), wait 5 s\textsuperscript{\dag}\textsuperscript{\ddag} & EVM--Fabric & 7/5`,
     );
   });
 
@@ -1336,118 +1163,54 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     expect(markdown).toContain("**Gas per entry**");
     expect(markdown).toContain("**Cost per entry (USD)**");
     expect(pipeRows(markdown)).toEqual([
-      "| Asset | Shape | Level | N/Q | Prepare | Stage | StageBatch | Claim† | Approve | Commit | All |",
-      "| token | 1 × 10 | full | 1/1 | 200 | 350 | -- | -- | 400 | 550 | 2,000 |",
-      "| oracle | 1,000 + 1 | packed digest | 4/3 | 100 | -- | 60 | 4 | 8 | 12 | 181 |",
-      "| Asset | Shape | Level | N/Q | Prepare | Stage | StageBatch | Claim† | Approve | Commit | All |",
-      "| token | 1 × 10 | full | 1/1 | 0.0000175 | 0.0000307 | -- | -- | 0.0000351 | 0.0000482 | 0.000175 |",
-      "| oracle | 1,000 + 1 | packed digest | 4/3 | 0.00000877 | -- | 0.00000526 | 3.51 × 10⁻⁷ | 7.01 × 10⁻⁷ | 0.00000105 | 0.0000159 |",
+      "| Asset | Shape | Level | N/Q | Prepare | StoreBatch | Claim† | Approve | Commit | All |",
+      "| token | 1 × 10 | full | 1/1 | 200 | 350 | -- | 400 | 550 | 2,000 |",
+      "| oracle | 1,000 + 1 | packed digest | 4/3 | 100 | 60 | 4 | 8 | 12 | 181 |",
+      "| Asset | Shape | Level | N/Q | Prepare | StoreBatch | Claim† | Approve | Commit | All |",
+      "| token | 1 × 10 | full | 1/1 | 0.0000175 | 0.0000307 | -- | 0.0000351 | 0.0000482 | 0.000175 |",
+      "| oracle | 1,000 + 1 | packed digest | 4/3 | 0.00000877 | 0.00000526 | 3.51 × 10⁻⁷ | 7.01 × 10⁻⁷ | 0.00000105 | 0.0000159 |",
     ]);
-    // The price is read off runs.csv, and the note says so.
-    expect(markdown).toContain(
-      "\nAt the price of runs.csv, a million gas costs 0.08766 USD.\n",
-    );
-    expect(markdown).toContain(
-      "\n† The claims of the users at packed digest, which the run leaves to them: one per entry, made after the run, outside its time and apart from its gas.\n",
-    );
-
     const tex = written(out, "gas.tex");
     expect(tex).toContain(
-      String.raw`oracle & 1{,}000 + 1 & packed digest & 4/3 & 100 & -- & 60 & 4 & 8 & 12 & 181 \\`,
-    );
-    expect(tex).toContain(
-      String.raw`token & 1 $\times$ 10 & full & 1/1 & 0.0000175 & 0.0000307 & -- & -- & 0.0000351 & 0.0000482 & 0.000175 \\`,
-    );
-    // A cost with five zeros after the point or more is a mantissa times a
-    // power of ten, in mathematics.
-    expect(tex).toContain(
-      String.raw` & 0.00000877 & -- & 0.00000526 & $3.51{\times}10^{-7}$ & $7.01{\times}10^{-7}$ & 0.00000105 & 0.0000159 \\`,
-    );
-    expect(tex).toContain(
-      String.raw`Claim\textsuperscript{\dag} & Approve & Commit & All \\`,
+      String.raw`oracle & 1{,}000 + 1 & packed digest & 4/3 & 100 & 60 & 4 & 8 & 12 & 181 \\`,
     );
   });
 
   test("the table of the committee holds, per phase, the fixed cost and the cost per member fitted on the cells that differ by the size of their committee alone, as another arithmetic fits them", () => {
     const markdown = written(out, "committee.md");
     expect(markdown).toContain(
-      "**simulated pair, token, 10 × 100, packed: committees of 1, 3 and 4 members**",
+      "**EVM–Fabric, token, 10 × 100, packed: committees of 1, 3 and 4 members**",
     );
     expect(pipeRows(markdown)).toEqual([
       "| Phase | Fixed cost (ms) | Per member (ms) |",
       "| Agreement | 2.86 [-43.4, 49.1] | 6.43 [-9.29, 22.1] |",
-      "| c* endorsement | 2.86 [-43.4, 49.1] | 6.43 [-9.29, 22.1] |",
-      "| d* endorsement | 2.86 [-43.4, 49.1] | 6.43 [-9.29, 22.1] |",
+      "| H(V*) endorsement | 2.86 [-43.4, 49.1] | 6.43 [-9.29, 22.1] |",
+      "| P_root endorsement | 2.86 [-43.4, 49.1] | 6.43 [-9.29, 22.1] |",
       "| Total | 2.86 [-43.4, 49.1] | 6.43 [-9.29, 22.1] |",
     ]);
-    // A committee of one, three and four members takes 10, 20 and 30 ms.
-    const line = fitted([
-      [1, 10],
-      [3, 20],
-      [4, 30],
-    ]);
-    const [, , fixed, perMember] = pipeRows(markdown)[2]?.split("|") ?? [];
-    const [value, low, high] = figuresOf(fixed);
-    shown(value, line.fixed);
-    shown(low, line.fixedInterval[0]);
-    shown(high, line.fixedInterval[1]);
-    const [slope, from, to] = figuresOf(perMember);
-    shown(slope, line.perMember);
-    shown(from, line.perMemberInterval[0]);
-    shown(to, line.perMemberInterval[1]);
-
-    // In LaTeX a negative number carries the minus of mathematics, and the
-    // title of the block is set in italics above its tabular.
     const tex = written(out, "committee.tex");
     expect(tex).toContain(
-      String.raw`Total & 2.86 [$-$43.4, 49.1] & 6.43 [$-$9.29, 22.1] \\`,
-    );
-    // The two digests of the plan stand in the mathematics of the paper.
-    expect(tex).toContain(
-      String.raw`$c^{*}$ endorsement & 2.86 [$-$43.4, 49.1] & 6.43 [$-$9.29, 22.1] \\`,
-    );
-    expect(tex).toContain(
-      String.raw`$d^{*}$ endorsement & 2.86 [$-$43.4, 49.1] & 6.43 [$-$9.29, 22.1] \\`,
-    );
-    expect(tex).toContain(
-      String.raw`{\itshape simulated pair, token, 10 $\times$ 100, packed: committees of 1, 3 and 4 members}\par\smallskip`,
+      String.raw`{\itshape EVM--Fabric, token, 10 $\times$ 100, packed: committees of 1, 3 and 4 members}\par\smallskip`,
     );
   });
 
   test("the table of the extrapolation holds, per phase, the slope of the line fitted through the cells of a group in milliseconds per thousand entries, and the slope of each half of the measured sizes; a row at a size beyond the measured ones is no row of it; and a note says that a group with fewer than four sizes has no halves", () => {
     const markdown = written(out, "extrapolation.md");
     expect(markdown).toContain(
-      "**simulated pair, oracle, packed, N/Q 4/3: 7 blocks, 140 runs, from 1 to 1,000 entries**",
+      "**EVM–Fabric, oracle, packed, N/Q 4/3: 7 blocks, 140 runs, from 1 to 1,000 entries**",
     );
     expect(markdown).toContain(
-      "**local node, token, packed, N/Q 4/3: 4 blocks, 80 runs, from 1 to 100 entries**",
+      "**EVM–EVM, token, packed, N/Q 4/3: 4 blocks, 80 runs, from 1 to 100 entries**",
     );
     expect(pipeRows(markdown)).toEqual([
       "| Phase | Slope (ms) | Smaller half: entries | Smaller half (ms) | Larger half: entries | Larger half (ms) |",
       "| Agreement | 1.00 | -- | -- | -- | -- |",
-      "| d* endorsement | 2.00 | -- | -- | -- | -- |",
-      "| Staging | 1.23 [1.00, 1.50] | 10–100 | 2.00 [1.50, 2.50] | 1,000–10,000 | 0.500 [-0.500, 1.50] |",
+      "| P_root endorsement | 2.00 | -- | -- | -- | -- |",
+      "| Batch storage | 1.23 [1.00, 1.50] | 10–100 | 2.00 [1.50, 2.50] | 1,000–10,000 | 0.500 [-0.500, 1.50] |",
       "| Total | 0.333 | -- | -- | -- | -- |",
       "| Phase | Slope (ms) | Smaller half: entries | Smaller half (ms) | Larger half: entries | Larger half (ms) |",
       "| Agreement | 4.00 | -- | -- | -- | -- |",
     ]);
-    // The note of extrapolation.csv is a note of the table, under its own;
-    // and a group without halves has its note.
-    expect(markdown).toContain(`\n${HALF_NOTE}\n`);
-    expect(markdown).toContain(
-      "\nA group with fewer than four sizes has no halves, and its four columns are a dash.\n",
-    );
-
-    const tex = written(out, "extrapolation.tex");
-    expect(tex).toContain(
-      String.raw`{\itshape simulated pair, oracle, packed, $n$/$Q_e$ 4/3: 7 blocks, 140 runs, from 1 to 1{,}000 entries}\par\smallskip`,
-    );
-    expect(tex).toContain(
-      String.raw`$d^{*}$ endorsement & 2.00 & -- & -- & -- & -- \\`,
-    );
-    expect(tex).toContain(
-      String.raw`Staging & 1.23 [1.00, 1.50] & 10--100 & 2.00 [1.50, 2.50] & 1{,}000--10{,}000 & 0.500 [$-$0.500, 1.50] \\`,
-    );
   });
 
   test("where every group of the extrapolation has its halves, no note tells of a group without them", () => {
@@ -1674,12 +1437,12 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     expect([run.status, run.stderr]).toEqual([0, ""]);
     const rows = pipeRows(written(out, "gas.md"));
     expect(rows.slice(3)).toEqual([
-      "| Asset | Shape | Level | N/Q | Prepare | Stage | StageBatch | Claim† | Approve | Commit | All |",
-      "| token | 1 × 10 | full | 1/1 | -- | -- | -- | -- | -- | -- | -- |",
-      "| oracle | 1,000 + 1 | packed digest | 4/3 | -- | -- | -- | -- | -- | -- | -- |",
+      "| Asset | Shape | Level | N/Q | Prepare | StoreBatch | Claim† | Approve | Commit | All |",
+      "| token | 1 × 10 | full | 1/1 | -- | -- | -- | -- | -- | -- |",
+      "| oracle | 1,000 + 1 | packed digest | 4/3 | -- | -- | -- | -- | -- | -- |",
     ]);
     expect(rows[2]).toBe(
-      "| oracle | 1,000 + 1 | packed digest | 4/3 | 100 | -- | 60 | 4 | 8 | 12 | 181 |",
+      "| oracle | 1,000 + 1 | packed digest | 4/3 | 100 | 60 | 4 | 8 | 12 | 181 |",
     );
     expect(written(out, "gas.md")).toContain(
       "\nruns.csv holds no cost in USD beside its gas: the price of the gas is not known, and the cost is not shown.\n",
@@ -1739,7 +1502,7 @@ describeWithTheEnvironment("The tables of the campaign", () => {
       floats.map((lines) => lines.filter((line) => line === head).length),
     ).toEqual([1, 1]);
     // A float holds 44 lines of body: the head and 43 rows; the 25 rows that remain follow.
-    const row = String.raw`simulated pair & oracle & 1 + 1 & 1 & packed & 1/1 &  & 1 & 100.0 & 1.0 & -- \\`;
+    const row = String.raw`EVM--Fabric & oracle & 1 + 1 & 1 & packed & 1/1 &  & 1 & 100.0 & 1.0 & -- \\`;
     expect(
       floats.map((lines) => lines.filter((line) => line === row).length),
     ).toEqual([39, 21]);

@@ -49,12 +49,12 @@ describe("The demo transcript: the operations and the cost of the escrow", () =>
     // One member: its prepare, one stage per entry (two records and the
     // nonce), its approval and the commit: six transactions.
     const operations = lineStartingWith(lines, "operations      : ");
-    expect(operations).toContain("escrow-receipt 6");
+    expect(operations).toContain("escrow-receipt 5");
     expect(operations).toContain("escrow-call ");
     expect(operations).toMatch(/^operations {6}: \d+ \(.+\)$/);
     expect(lineStartingWith(lines, "escrow gas      : ")).toMatch(
       new RegExp(
-        `^escrow gas      : prepare: 1 tx, ${GAS_EACH}; stage: 3 tx, ${GAS_EACH}; approve: 1 tx, ${GAS_EACH}; commit: 1 tx, ${GAS_EACH}; total [\\d,]+ gas$`,
+        `^escrow gas      : prepare: 1 tx, ${GAS_EACH}; storeBatch: 2 tx, ${GAS_EACH}; approve: 1 tx, ${GAS_EACH}; commit: 1 tx, ${GAS_EACH}; total [\\d,]+ gas$`,
       ),
     );
   });
@@ -67,12 +67,11 @@ describe("The demo transcript: the operations and the cost of the escrow", () =>
       quorumSize: 1,
     });
     expect(exitCode).toBe(0);
-    // Six transactions again: the prepare, three stages, the approval, the commit.
     expect(lineStartingWith(lines, "operations      : ")).toContain(
-      "escrow-receipt 6",
+      "escrow-receipt 5",
     );
     expect(lineStartingWith(lines, "escrow gas      : ")).toBe(
-      "escrow gas      : prepare: 1 tx, no gas metered; stage: 3 tx, no gas metered; approve: 1 tx, no gas metered; commit: 1 tx, no gas metered; total not metered",
+      "escrow gas      : prepare: 1 tx, no gas metered; storeBatch: 2 tx, no gas metered; approve: 1 tx, no gas metered; commit: 1 tx, no gas metered; total not metered",
     );
   });
 
@@ -86,10 +85,10 @@ describe("The demo transcript: the operations and the cost of the escrow", () =>
     });
     expect(exitCode).toBe(0);
     expect(lineStartingWith(lines, "operations      : ")).toContain(
-      "escrow-receipt 5",
+      "escrow-receipt 4",
     );
     expect(lineStartingWith(lines, "escrow gas      : ")).toContain(
-      "stage: 2 tx, no gas metered",
+      "storeBatch: 1 tx, no gas metered",
     );
   });
 });

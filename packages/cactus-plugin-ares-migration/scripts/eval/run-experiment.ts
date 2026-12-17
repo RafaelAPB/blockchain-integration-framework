@@ -48,6 +48,8 @@ async function main(): Promise<void> {
     remeasure: args.remeasure === "" ? undefined : args.remeasure,
     maxLoad: args.maxLoad,
     runs: args.runs,
+    maxBlocks: args.maxBlocks,
+    maxBatches: args.maxBatches,
     log: (line) => console.error(line),
   });
   const code = exitCodeOf(report);

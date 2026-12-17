@@ -928,7 +928,10 @@ export async function buildEvalNodeScenario(
     throw new Error("No escrow implementation for full granularity");
   const expectedCode =
     options.expectedRuntimeCodeDigest ??
-    expectedEscrowRuntimeDigest(migrationGranularity);
+    expectedEscrowRuntimeDigest(
+      migrationGranularity,
+      variables.globalTimeoutHeight,
+    );
   const voteSelectors = new Set(
     [ESCROW_SIGNATURES.prepare, ESCROW_SIGNATURES.approve].map((s) =>
       bytesToHex(functionSelector(s)),
@@ -963,8 +966,14 @@ export async function buildEvalNodeScenario(
       committee: participants,
       quorum: variables.quorumSize,
       migrationGranularity,
+      ...(variables.globalTimeoutHeight === undefined
+        ? {}
+        : { globalTimeoutHeight: variables.globalTimeoutHeight }),
       signers: Object.fromEntries(
         participants.map((id) => [id, targetSigner(id)]),
+      ),
+      extraSigners: Object.fromEntries(
+        participants.map((id) => [id, nodeMemberSigner(id)]),
       ),
       writer: leader,
       transport: measuredTransport,
@@ -1055,6 +1064,15 @@ export async function buildEvalNodeScenario(
     escrowCodeDigest: expectedCode,
     planGeneratorDigest: planGeneratorCodeDigest(),
     migrationGranularity,
+    ...((variables.batchSize ?? variables.stageBatchSize) === undefined
+      ? {}
+      : { batchSize: variables.batchSize ?? variables.stageBatchSize }),
+    ...(variables.viewCheck === undefined
+      ? {}
+      : { viewCheck: variables.viewCheck }),
+    ...(variables.globalTimeoutHeight === undefined
+      ? {}
+      : { timeouts: { deltaGHeight: variables.globalTimeoutHeight } }),
   } satisfies AresConfig;
   const invitation = migrationInvitation(proposal);
   const config: AresConfig = {

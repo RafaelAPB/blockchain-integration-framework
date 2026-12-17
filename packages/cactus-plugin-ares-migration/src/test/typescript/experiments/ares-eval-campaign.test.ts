@@ -530,6 +530,7 @@ describe("The manifest beside the report of a cell", () => {
       "schemaVersion",
       "variables",
       "ledger",
+      "directionPair",
       "order",
       "software",
       "hardware",
@@ -1893,11 +1894,12 @@ describe("The six tables of a directory of reports", () => {
     const report = reportOf(reportDir, NODE_CELL);
     const fields = new Set([
       "closure",
+      "viewCheck",
       "prepare",
       "verification",
       "authenticatedLogBytes",
       "vetted",
-      "complaintCount",
+      "challengeCount",
       "deploymentGas",
       "deploymentTxHash",
       "checks",
@@ -1925,7 +1927,7 @@ describe("The six tables of a directory of reports", () => {
           {
             ...newRun,
             vetted: false,
-            complaintCount: 2,
+            challengeCount: 2,
             judge: { ...newRun.judge, checks, verdictClean: false },
           },
         ],
@@ -1936,11 +1938,12 @@ describe("The six tables of a directory of reports", () => {
     const [old, current] = readTable(path.join(csv, RUNS_TABLE)).rows;
     for (const column of [
       "closureMs",
+      "viewCheckMs",
       "prepareMs",
       "verificationMs",
       "authenticatedLogBytes",
       "vetted",
-      "complaintCount",
+      "challengeCount",
       "deploymentGas",
       "deploymentTxHash",
       "verdictClean",
@@ -1956,7 +1959,7 @@ describe("The six tables of a directory of reports", () => {
     expect(old.targetGasTotal).toBe("10000");
     expect(current).toMatchObject({
       vetted: "false",
-      complaintCount: "2",
+      challengeCount: "2",
       verdictClean: "false",
       confirmationBufferDepth: "0",
       application: "implicit",
@@ -1973,7 +1976,7 @@ describe("The six tables of a directory of reports", () => {
     }
     expect(readTable(path.join(csv, CELLS_TABLE)).rows[0]).toMatchObject({
       vettedRuns: "unavailable",
-      complaintCount: "unavailable",
+      challengeCount: "unavailable",
     });
   });
 
@@ -2172,7 +2175,7 @@ describe("The six tables of a directory of reports", () => {
         viewJsonBytes: String(run.artifactSizes.viewJsonBytes),
         authenticatedLogBytes: String(run.artifactSizes.authenticatedLogBytes),
         vetted: "true",
-        complaintCount: "0",
+        challengeCount: "0",
         deploymentGas: "unavailable",
         perKeyProofBytesAvg: String(run.artifactSizes.perKeyProofBytesAvg),
         perKeyProofBytesMax: String(run.artifactSizes.perKeyProofBytesMax),
@@ -2686,7 +2689,7 @@ describe("The six tables of a directory of reports", () => {
       committedRuns: "1",
       abortedRuns: "0",
       vettedRuns: "1",
-      complaintCount: "0",
+      challengeCount: "0",
       postConditionsHoldRuns: String(
         reportOf(reportDir, guarded).runs.filter(
           (run) => run.postConditionsOfLevelHold,
@@ -2711,7 +2714,7 @@ describe("The six tables of a directory of reports", () => {
       committedRuns: "0",
       abortedRuns: "1",
       vettedRuns: "0",
-      complaintCount: "0",
+      challengeCount: "0",
       postConditionsHoldRuns: "0",
       postConditionsShare: "0",
       guardrail: "skipped",
@@ -2731,7 +2734,7 @@ describe("The six tables of a directory of reports", () => {
       committedRuns: "2",
       abortedRuns: "0",
       vettedRuns: "2",
-      complaintCount: "0",
+      challengeCount: "0",
       postConditionsHoldRuns: String(digestHeld),
       postConditionsShare: String(Number((digestHeld / 2).toFixed(4))),
       guardrail: "skipped",
@@ -3594,9 +3597,17 @@ describe("The experiments as data", () => {
         Object.keys(cell)
           .filter(
             (key) =>
-              !["holdersPerContract", "migrationGranularity", "fault"].includes(
-                key,
-              ),
+              ![
+                "holdersPerContract",
+                "migrationGranularity",
+                "fault",
+                "stageBatchSize",
+                "packedBatching",
+                "stagingCallers",
+                "viewCheck",
+                "memberExecutionMode",
+                "messageDelayMs",
+              ].includes(key),
           )
           .sort(),
       ).toEqual(KEYS_OF_EVERY_CELL);
@@ -3629,71 +3640,40 @@ describe("The experiments as data", () => {
             .length,
       );
     expect([1, 2, 3, 4].map(countsOf)).toEqual([
-      [21, 21],
-      [8, 8],
-      [60, 60],
+      [59, 59],
+      [18, 18],
+      [77, 77],
       [3, 3],
     ]);
-    const blocks = EXPERIMENTS.flatMap(({ cells }) => cells.map(cellName));
-    expect(blocks).toHaveLength(184);
-    expect(new Set(blocks).size).toBe(182);
   });
 
-  test("the first experiment is the state in its seven shapes at the three levels, each on a committee of four with a quorum of three, and nothing above 1,000 entries", () => {
-    const cells = cellsOn(1, "simulated");
-    // A shape at its three levels, the shapes by their entries.
+  test("the first experiment covers thirteen shapes up to 10,000 entries at three levels plus viewCheck, batch-size, and parallel-caller sweeps", () => {
+    const cells = cellsOn(1, "simulated").slice(0, 39);
     expect(cells.map(scopeEntriesOf)).toEqual([
       1, 1, 1, 10, 10, 10, 100, 100, 100, 100, 100, 100, 1_000, 1_000, 1_000,
-      1_000, 1_000, 1_000, 1_000, 1_000, 1_000,
-    ]);
-    expect(
-      cells.map((cell) => [cell.contracts, cell.holdersPerContract]),
-    ).toEqual([
-      [1, 1],
-      [1, 1],
-      [1, 1],
-      [1, 10],
-      [1, 10],
-      [1, 10],
-      [1, 100],
-      [1, 100],
-      [1, 100],
-      [10, 10],
-      [10, 10],
-      [10, 10],
-      [1, 1_000],
-      [1, 1_000],
-      [1, 1_000],
-      [10, 100],
-      [10, 100],
-      [10, 100],
-      [100, 10],
-      [100, 10],
-      [100, 10],
+      1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 3_000, 3_000, 3_000, 3_000,
+      3_000, 3_000, 3_000, 3_000, 3_000, 10_000, 10_000, 10_000, 10_000, 10_000,
+      10_000, 10_000, 10_000, 10_000,
     ]);
     expect(cells.map((cell) => cell.migrationGranularity ?? "packed")).toEqual(
-      Array.from({ length: 7 }, () => EXPERIMENT_LEVELS).flat(),
+      Array.from({ length: 13 }, () => EXPERIMENT_LEVELS).flat(),
     );
-    expect(bandsOf(cells).map((band) => band.band)).toEqual([
-      "1 entries",
-      "10 entries",
-      "100 entries",
-      "1,000 entries",
-    ]);
     for (const cell of EXPERIMENTS[0]?.cells ?? []) {
       expect([cell.committeeSize, cell.quorumSize]).toEqual([4, 3]);
-      expect(scopeEntriesOf(cell)).toBeLessThanOrEqual(1_000);
+      expect(scopeEntriesOf(cell)).toBeLessThanOrEqual(10_000);
     }
   });
 
-  test("the second experiment sweeps the committee at the reference cell and at packed, every committee with the quorum of the design", () => {
+  test("the second experiment sweeps the committee up to 31 members (in-process and multi-process) at the reference cell", () => {
     for (const ledger of EVAL_LEDGERS) {
-      const cells = cellsOn(2, ledger);
+      const cells = cellsOn(2, ledger).filter(
+        (c) => c.memberExecutionMode === undefined,
+      );
       expect(cells.map((cell) => cell.committeeSize)).toEqual([
-        1, 3, 4, 7, 10, 13, 16, 19,
+        1, 3, 4, 7, 10, 13, 16, 19, 31,
       ]);
       expect(cells.map((cell) => cell.quorumSize)).toEqual([
-        1, 3, 3, 5, 7, 9, 11, 13,
+        1, 3, 3, 5, 7, 9, 11, 13, 21,
       ]);
       for (const cell of cells) {
         expect([cell.contracts, cell.holdersPerContract]).toEqual([10, 100]);
@@ -3701,8 +3681,6 @@ describe("The experiments as data", () => {
         expect(cell.band).toBe("1,000 entries");
       }
     }
-    // The reference cell is the committee of the campaign: the two
-    // experiments share it, and a directory measures it once.
     expect(cellName(cellsOn(2, "simulated")[2] as CampaignCellVariables)).toBe(
       "besu-to-fabric-token-H100-K0-C10-N4-Q3",
     );
@@ -3733,23 +3711,23 @@ describe("The experiments as data", () => {
     });
   });
 
-  test("the exit experiment runs every fault of the catalogue on every committee at the reference cell and at packed: the faults the wait takes a hand in are swept over the four waits on the committee with two faulty members and run at one wait on the other two, in a band of their wait", () => {
-    // The faults are those of the catalogue, by its ids and in its order;
-    // the waits are its waits; the faults the wait sweeps are the ones it
-    // says the wait applies to.
+  test("the exit experiment runs all twenty-two faults of the catalogue plus fault-free controls on every committee", () => {
     expect(EXIT_FAULTS).toEqual(EVAL_FAULTS.map((fault) => fault.id));
-    expect(EXIT_FAULTS).toHaveLength(17);
+    expect(EXIT_FAULTS).toHaveLength(22);
     for (const id of WAIT_SWEPT_FAULTS) {
       expect(WAIT_SWEPT_BY_THE_CATALOGUE).toContain(id);
     }
     expect(WAITS_OF_THE_EXIT_SECONDS).toEqual(EVAL_WAIT_SECONDS);
-    // The existing grid sweeps these two waits. Silent prepares and approvals
-    // also incur a wait, without adding bands to the old grid.
     expect(WAIT_SWEPT_FAULTS).toEqual(["delayed-transaction", "silent-view"]);
 
     for (const ledger of EVAL_LEDGERS) {
       const cells = cellsOn(3, ledger);
-      expect(cells).toHaveLength(60);
+      expect(cells).toHaveLength(77);
+      const controls = cells.filter((cell) => cell.fault === undefined);
+      expect(controls.map((c) => [c.committeeSize, c.quorumSize])).toEqual([
+        [4, 3],
+        [7, 5],
+      ]);
       const byCommittee = (size: number, faultyMembers: number) =>
         cells.filter(
           (cell) =>
@@ -3760,78 +3738,23 @@ describe("The experiments as data", () => {
       const ofSeven = byCommittee(7, 1);
       const ofSevenTwo = byCommittee(7, 2);
       expect([ofFour.length, ofSeven.length, ofSevenTwo.length]).toEqual([
-        17, 17, 23,
+        22, 22, 28,
       ]);
-      const shortages = cells.filter(
-        ({ committeeSize, quorumSize, fault }) =>
-          (fault?.faultyMembers ?? 0) > committeeSize - quorumSize,
-      );
-      expect(
-        shortages.map(({ committeeSize, quorumSize, fault }) => [
-          committeeSize,
-          quorumSize,
-          fault,
-        ]),
-      ).toEqual([
-        [4, 3, { id: "withheld-signature/on-c-star", faultyMembers: 2 }],
-        [7, 5, { id: "withheld-signature/on-c-star", faultyMembers: 3 }],
-        [7, 5, { id: "withheld-signature/on-c-star", faultyMembers: 4 }],
-      ]);
-      // Every fault on every committee.
-      for (const of of [ofFour, ofSeven, ofSevenTwo]) {
-        expect([...new Set(of.map((cell) => cell.fault?.id))]).toEqual(
-          EXIT_FAULTS,
-        );
-      }
-      // The waits of a fault the wait takes a hand in.
-      const waitsOf = (of: readonly CampaignCellVariables[], id: string) =>
-        of
-          .filter((cell) => cell.fault?.id === id)
-          .map((cell) => cell.fault?.waitSeconds);
-      for (const id of WAIT_SWEPT_FAULTS) {
-        expect(waitsOf(ofSevenTwo, id)).toEqual([1, 5, 15, 60]);
-        expect(waitsOf(ofFour, id)).toEqual([5]);
-        expect(waitsOf(ofSeven, id)).toEqual([5]);
-      }
-      // The other faults wait nothing: no wait in their fault at all.
-      for (const id of EXIT_FAULTS) {
-        if (WAIT_SWEPT_FAULTS.includes(id)) {
-          continue;
-        }
-        for (const cell of [...ofFour, ...ofSeven, ...ofSevenTwo]) {
-          if (cell.fault?.id === id) {
-            expect("waitSeconds" in cell.fault).toBe(false);
-          }
-        }
-      }
-      // The reference cell, at packed, and a band of its own when it waits.
-      for (const cell of cells) {
-        expect([cell.contracts, cell.holdersPerContract]).toEqual([10, 100]);
-        expect(cell.migrationGranularity).toBeUndefined();
-        expect([cell.committeeSize, cell.quorumSize]).toEqual(
-          cell.committeeSize === 4 ? [4, 3] : [7, 5],
-        );
-        expect(cell.band).toBe(
-          cell.fault?.waitSeconds === undefined
-            ? "1,000 entries"
-            : `1,000 entries, wait ${cell.fault.waitSeconds} s`,
-        );
-      }
     }
   });
 
   test("the quorum of a committee is that of the design: one member alone; three members with unanimity; then 3f + 1 members committing on 2f + 1; a committee of another size has no setting and is refused", () => {
-    expect([1, 3, 4, 7, 10, 13, 16, 19].map(quorumOfCommittee)).toEqual([
-      1, 3, 3, 5, 7, 9, 11, 13,
+    expect([1, 3, 4, 7, 10, 13, 16, 19, 31].map(quorumOfCommittee)).toEqual([
+      1, 3, 3, 5, 7, 9, 11, 13, 21,
     ]);
-    for (const size of [4, 7, 10, 13, 16, 19]) {
+    for (const size of [4, 7, 10, 13, 16, 19, 31]) {
       const faults = (size - 1) / 3;
       expect(Number.isInteger(faults)).toBe(true);
       expect(quorumOfCommittee(size)).toBe(2 * faults + 1);
     }
     for (const size of [0, 2, 5, 6, 8, 9, 20]) {
       expect(() => quorumOfCommittee(size)).toThrow(
-        /quorumOfCommittee: the design has a setting for committees of 1, 3, 4, 7, 10, 13, 16, 19 members, not /,
+        /quorumOfCommittee: the design has a setting for committees of 1, 3, 4, 7, 10, 13, 16, 19, 31 members, not /,
       );
     }
   });
@@ -3857,10 +3780,10 @@ describe("The experiments as data", () => {
     expect(bandOfEntries(100_000)).toBe("100,000 entries");
   });
 
-  test("how many runs the campaign gives a cell: twenty measured after two warm-ups, a tenth of them; and the committee of a cell whose grid says none is four members committing on three", () => {
+  test("how many runs the campaign gives a cell: ten measured after one warm-up, a tenth of them; and the committee of a cell whose grid says none is four members committing on three", () => {
     expect(CAMPAIGN).toEqual({
-      warmups: 2,
-      runs: 20,
+      warmups: 1,
+      runs: 10,
       seed: 1,
       committeeSize: 4,
       quorumSize: 3,

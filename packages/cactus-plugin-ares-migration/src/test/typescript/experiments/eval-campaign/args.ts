@@ -84,8 +84,9 @@ directory --report-dir names.
           chunk, until every experiment asked for is settled; a cell that
           fails does not stop the others: it is tried once more at the end
           [--experiment <${NUMBERS_IN_A_USAGE}|all>] [--ledger <${LEDGERS_IN_A_USAGE}>]
-          [--chunk-minutes <n>] [--max-hours <h>] [--only <text>]
-          [--remeasure <text>] [--max-load <n>] [--runs <n>]
+          [--chunk-minutes <n>] [--max-hours <h>] [--max-blocks <n>]
+          [--max-batches <n>] [--workers <n>] [--cores <n>]
+          [--only <text>] [--remeasure <text>] [--max-load <n>] [--runs <n>]
           [--report-dir <dir>]
   render  checks what its steps need, then writes the tables under D/csv,
           the extrapolation, the figures and the tables of the paper
@@ -149,7 +150,17 @@ directory --report-dir names.
                              the machine when left out. No run is skipped
                              and none is measured again for it
   --runs <n>                 run, report: measured repetitions per cell
-                             (positive whole number); 20 when left out
+                             (positive whole number); 10 when left out
+  --workers <n>              run: parallel worker processes running disjoint
+                             blocks concurrently (positive whole number); 1
+                             when left out
+  --cores <n>                run: logical CPU cores allocated (pinned via
+                             taskset on Linux and split across --workers);
+                             all calibrated cores when left out
+  --max-blocks <n>           run: maximum blocks (cells) to settle in this
+                             invocation before exiting with 4 if more remain
+  --max-batches <n>          run: maximum chunk batches to execute in this
+                             invocation before exiting with 4 if more remain
   --out-dir <dir>            render: where the figures and the tables go;
                              D/output when left out
   --skip-post-process        render: the tables under D/csv are not written
@@ -254,8 +265,16 @@ export interface RunOptions {
   readonly remeasure: string | undefined;
   /** The 1-minute load at or above which a measured run is noted; undefined for the number of logical processors. */
   readonly maxLoad: number | undefined;
-  /** Measured repetitions per cell; undefined for `CAMPAIGN.runs` (20). */
+  /** Measured repetitions per cell; undefined for `CAMPAIGN.runs` (10). */
   readonly runs: number | undefined;
+  /** Optional disjoint parallel worker count (`>= 1`). */
+  readonly workers?: number;
+  /** Optional logical CPU core count (`>= 1`) allocated / pinned across workers. */
+  readonly cores?: number;
+  /** Optional cap on blocks (cells) settled in this invocation (`>= 1`). */
+  readonly maxBlocks?: number;
+  /** Optional cap on chunk batches executed in this invocation (`>= 1`). */
+  readonly maxBatches?: number;
 }
 
 /** What report was asked for. */
@@ -303,6 +322,10 @@ export interface AllOptions {
   readonly remeasure: string | undefined;
   readonly maxLoad: number | undefined;
   readonly runs: number | undefined;
+  readonly workers?: number;
+  readonly cores?: number;
+  readonly maxBlocks?: number;
+  readonly maxBatches?: number;
   readonly outDir: string | undefined;
   readonly skipPostProcess: boolean;
 }
@@ -437,6 +460,26 @@ const OPTIONS: readonly OptionSpec[] = [
     of: ["run", "report", "all"],
     read: positiveInteger("runs"),
   },
+  {
+    name: "--workers",
+    of: RUN,
+    read: positiveInteger("workers"),
+  },
+  {
+    name: "--cores",
+    of: RUN,
+    read: positiveInteger("cores"),
+  },
+  {
+    name: "--max-blocks",
+    of: RUN,
+    read: positiveInteger("blocks"),
+  },
+  {
+    name: "--max-batches",
+    of: RUN,
+    read: positiveInteger("batches"),
+  },
   { name: "--out-dir", of: RENDER, read: text },
   { name: "--skip-post-process", of: RENDER },
   { name: "--apply", of: ["clean"] },
@@ -537,7 +580,11 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         smoke: flagOf("--smoke"),
         python: textOf("--python"),
       };
-    case "run":
+    case "run": {
+      const workers = numberOrTextOf("--workers") as number | undefined;
+      const cores = numberOrTextOf("--cores") as number | undefined;
+      const maxBlocks = numberOrTextOf("--max-blocks") as number | undefined;
+      const maxBatches = numberOrTextOf("--max-batches") as number | undefined;
       return {
         help: false,
         command,
@@ -553,7 +600,12 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         remeasure: textOf("--remeasure"),
         maxLoad: numberOrTextOf("--max-load") as number | undefined,
         runs: numberOrTextOf("--runs") as number | undefined,
+        ...(workers === undefined ? {} : { workers }),
+        ...(cores === undefined ? {} : { cores }),
+        ...(maxBlocks === undefined ? {} : { maxBlocks }),
+        ...(maxBatches === undefined ? {} : { maxBatches }),
       };
+    }
     case "report":
       return {
         help: false,
@@ -582,7 +634,11 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         skipPostProcess: flagOf("--skip-post-process"),
         python: textOf("--python"),
       };
-    case "all":
+    case "all": {
+      const workers = numberOrTextOf("--workers") as number | undefined;
+      const cores = numberOrTextOf("--cores") as number | undefined;
+      const maxBlocks = numberOrTextOf("--max-blocks") as number | undefined;
+      const maxBatches = numberOrTextOf("--max-batches") as number | undefined;
       return {
         help: false,
         command,
@@ -601,8 +657,13 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         remeasure: textOf("--remeasure"),
         maxLoad: numberOrTextOf("--max-load") as number | undefined,
         runs: numberOrTextOf("--runs") as number | undefined,
+        ...(workers === undefined ? {} : { workers }),
+        ...(cores === undefined ? {} : { cores }),
+        ...(maxBlocks === undefined ? {} : { maxBlocks }),
+        ...(maxBatches === undefined ? {} : { maxBatches }),
         outDir: textOf("--out-dir"),
         skipPostProcess: flagOf("--skip-post-process"),
       };
+    }
   }
 }

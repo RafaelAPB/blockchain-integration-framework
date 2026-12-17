@@ -446,16 +446,14 @@ describe("The hashing of the chaincode", () => {
       }
       for (const tx of plan.transactions) {
         state = accepted(
-          rules.stageEscrow(
+          rules.storeBatchEscrow(
             hashing,
             state,
             plan.cStar,
             plan.dStar,
-            tx.index,
-            tx,
-            tx.proof,
+            rules.singleEntryBatch(hashing, tx, tx.index, tx.proof, "packed"),
           ),
-          "stage",
+          "storeBatch",
         );
       }
       for (const member of record) {

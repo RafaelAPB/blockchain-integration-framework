@@ -69,11 +69,10 @@ function expectCleanRun(run: EvalRunResult): void {
   );
   // The baseline of the single operator is taken on a node alone.
   expect(run.baseline !== null).toBe(onNode);
-  // The staging took the form of the level: one stage call per entry at
-  // packed, and one stageBatch per block of entries at digest and packed
-  // digest, so fewer calls than entries.
-  if (evalGranularityOf(vars) !== "packed") {
-    expect(run.stageCall.stageBatchCount).toBe(run.stageCall.count);
+  // Staging uses storeBatch across all granularities: fewer calls than entries
+  // whenever batchSize > 1 and scope > 1.
+  expect(run.stageCall.stageBatchCount).toBe(run.stageCall.count);
+  if (run.throughputs.stagedTxCount > 1) {
     expect(run.stageCall.count).toBeLessThan(run.throughputs.stagedTxCount);
   }
 }

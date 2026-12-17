@@ -150,18 +150,35 @@ function stateCache(): string {
   return mkdtempSync(join(tmpdir(), "ares-anvil-"));
 }
 
+export interface LocalEvmNodeOptions {
+  /** Optional in-memory historical state cache size before Anvil spills tries to disk. */
+  readonly maxPersistedStates?: number;
+}
+
 /** Starts a local node on a port that the system chooses. */
 export async function startLocalEvmNode(
   chainId: number = LOCAL_CHAIN_ID,
+  options?: LocalEvmNodeOptions,
 ): Promise<LocalEvmNode> {
   const anvil = findAnvil();
   if (anvil === null) {
     throw new Error("anvil (Foundry) is not installed");
   }
   const cache = stateCache();
+  const extraArgs =
+    options?.maxPersistedStates !== undefined
+      ? ["--max-persisted-states", String(options.maxPersistedStates)]
+      : [];
   const node = spawn(
     anvil,
-    [...ANVIL_ARGUMENTS, "--chain-id", String(chainId), "--cache-path", cache],
+    [
+      ...ANVIL_ARGUMENTS,
+      "--chain-id",
+      String(chainId),
+      "--cache-path",
+      cache,
+      ...extraArgs,
+    ],
     {
       stdio: ["ignore", "pipe", "pipe"],
     },

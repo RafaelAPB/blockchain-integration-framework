@@ -139,6 +139,24 @@ export interface EvalScenarioVariables {
    * latest value of each key when omitted.
    */
   readonly migrationGranularity?: MigrationGranularity;
+  /** Maximum leaves per staging batch (`batchSize`). */
+  readonly batchSize?: number;
+  /** @deprecated Alias for `batchSize`. */
+  readonly stageBatchSize?: number;
+  /** Number of parallel staging callers (`>= 1`). */
+  readonly stagingCallers?: number;
+  /** When true, callers submit all batches without coordination (B7 duplicate-caller check). */
+  readonly duplicateStagingCallers?: boolean;
+  /** Default true; set false to disable automatic aligned-half splitting. */
+  readonly allowBatchHalving?: boolean;
+  /** Optional extra view check mode (`"equal"` or `"none"`). */
+  readonly viewCheck?: "equal" | "none";
+  /** Member execution mode (`"in-process"` default or `"multiprocess"`). */
+  readonly memberExecutionMode?: "in-process" | "multiprocess";
+  /** One-way IPC message delay (ms) in `"multiprocess"` mode. */
+  readonly messageDelayMs?: number;
+  /** Optional target global timeout height offset above deployment height. */
+  readonly globalTimeoutHeight?: number;
 }
 
 /** What the builder of a scenario takes beside the variables of the cell. */
@@ -587,6 +605,9 @@ export async function buildEvalScenario(
       committee: participants,
       quorum: variables.quorumSize,
       migrationGranularity,
+      ...(variables.globalTimeoutHeight === undefined
+        ? {}
+        : { globalTimeoutHeight: variables.globalTimeoutHeight }),
     },
   });
 
@@ -674,6 +695,15 @@ export async function buildEvalScenario(
     },
     escrowCodeDigest: ARES_ESCROW_CODE_DIGEST,
     migrationGranularity,
+    ...((variables.batchSize ?? variables.stageBatchSize) === undefined
+      ? {}
+      : { batchSize: variables.batchSize ?? variables.stageBatchSize }),
+    ...(variables.viewCheck === undefined
+      ? {}
+      : { viewCheck: variables.viewCheck }),
+    ...(variables.globalTimeoutHeight === undefined
+      ? {}
+      : { timeouts: { deltaGHeight: variables.globalTimeoutHeight } }),
   } satisfies AresConfig;
   const invitation = migrationInvitation(proposal);
   const config: AresConfig = {

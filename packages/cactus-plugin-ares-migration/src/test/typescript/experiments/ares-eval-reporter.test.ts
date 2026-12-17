@@ -234,13 +234,9 @@ async function nodeLookingScenario(variables: EvalEnvVariables): Promise<{
       await escrow.prepare(...args);
       record("prepare");
     },
-    stage: async (...args: Parameters<ITargetLedger["stage"]>) => {
-      await escrow.stage(...args);
-      record("stage");
-    },
-    stageBatch: async (...args: Parameters<ITargetLedger["stageBatch"]>) => {
-      await escrow.stageBatch(...args);
-      record("stageBatch");
+    storeBatch: async (...args: Parameters<ITargetLedger["storeBatch"]>) => {
+      await escrow.storeBatch(...args);
+      record("storeBatch");
     },
     claim: async (...args: Parameters<ITargetLedger["claim"]>) => {
       await escrow.claim(...args);
@@ -422,16 +418,17 @@ describe("Eval reporter: phases come from the typed run events", () => {
       const phases = run.phaseLatencyMs;
       expect(run).toMatchObject({
         vetted: true,
-        complaintCount: 0,
+        challengeCount: 0,
         costs: { deploymentGas: null, deploymentTxHash: null },
       });
       expect(phases.closure).toBeGreaterThan(0);
+      expect(phases.viewCheck).toBeGreaterThan(0);
       expect(phases.prepare).toBeGreaterThan(0);
       expect(phases.verification).toBeGreaterThan(0);
       // Each phase does real work, so no phase boundary is missing.
       expect(phases.agree).toBeGreaterThan(0);
       expect(phases.extract).toBeGreaterThan(0);
-      expect(phases.consolidate).toBeGreaterThan(0);
+      expect(phases.consolidate).toBeGreaterThanOrEqual(0);
       expect(phases.endorseCStar).toBeGreaterThan(0);
       expect(phases.endorseDStar).toBeGreaterThan(0);
       expect(phases.stage).toBeGreaterThan(0);
@@ -450,6 +447,7 @@ describe("Eval reporter: phases come from the typed run events", () => {
         phases.agree +
           phases.extract +
           phases.closure +
+          phases.viewCheck +
           phases.consolidate +
           phases.endorseCStar +
           phases.endorseDStar +
@@ -488,8 +486,8 @@ describe("Eval reporter: phases come from the typed run events", () => {
     expect(run.phaseLatencyMs.agree).toBeGreaterThan(0);
     expect(run).toMatchObject({
       vetted: false,
-      complaintCount: 0,
-      phaseLatencyMs: { closure: 0, prepare: 0, verification: 0 },
+      challengeCount: 0,
+      phaseLatencyMs: { closure: 0, viewCheck: 0, prepare: 0, verification: 0 },
     });
     expect(run.phaseLatencyMs.extract).toBe(0);
     expect(run.phaseLatencyMs.consolidate).toBe(0);
@@ -1950,8 +1948,8 @@ describe("Eval reporter: what a run costs on the target", () => {
       // then the five claims, which the costs of the run leave out.
       expect(costs.map((cost) => cost.entryPoint)).toEqual([
         "prepare",
-        "stageBatch",
-        "stageBatch",
+        "storeBatch",
+        "storeBatch",
         "approve",
         "commit",
         "claim",
@@ -2560,12 +2558,8 @@ describe("Eval reporter: the post-conditions of each level of granularity", () =
       // The staging calls: one stage per entry at packed; one stageBatch per
       // block at digest and packed digest, and no stage at all. Each block
       // is one timed staging call, counted under the staging phase.
-      expect(run.stageCall.stageBatchCount).toBe(
-        level === "packed" ? 0 : run.stageCall.count,
-      );
-      expect(run.stageCall.count).toBe(
-        level === "packed" ? cell.entries : cell.blocks,
-      );
+      expect(run.stageCall.stageBatchCount).toBe(run.stageCall.count);
+      expect(run.stageCall.count).toBe(cell.blocks);
       expect(run.phaseLatencyMs.stage).toBeGreaterThan(0);
     },
   );
@@ -2960,7 +2954,7 @@ describe("Eval reporter: the operation log of a cell", () => {
         // transactions, both stageBatch, and no stage.
         expect(calls.filter((line) => line.method === "stage")).toEqual([]);
         expect(
-          calls.filter((line) => line.method === "stageBatch"),
+          calls.filter((line) => line.method === "storeBatch"),
         ).toHaveLength(2);
         const ofClaims = lines.filter(
           (line) =>

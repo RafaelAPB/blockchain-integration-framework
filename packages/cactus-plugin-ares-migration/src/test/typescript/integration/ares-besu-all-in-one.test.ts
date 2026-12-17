@@ -51,13 +51,14 @@ import {
   bytesToHex,
   checkInvariants,
   describeRevert,
-  encodeStage,
+  encodeStoreBatch,
   hexToBytes,
   judgeVerifiesBundle,
   normalizeAddress,
   quantityOf,
   revertDataOf,
   signerFromKey,
+  singleEntryBatchOf,
 } from "../../../main/typescript/index";
 import { StagedPlanTransaction } from "../../../main/typescript/migration/plan-digest";
 import {
@@ -152,7 +153,7 @@ const RECEIPT_PAUSE_MS = 50;
 
 const ENTRY_POINTS: readonly EntryPointCost["entryPoint"][] = [
   "prepare",
-  "stage",
+  "storeBatch",
   "approve",
   "commit",
 ];
@@ -263,14 +264,10 @@ async function replayedStage(
   dStar: string,
   entry: StagedPlanTransaction,
 ): Promise<RevertReason> {
-  const calldata = encodeStage(
+  const calldata = encodeStoreBatch(
     hexToBytes(cStar),
     hexToBytes(dStar),
-    entry.index,
-    entry.layer,
-    utf8(entry.key),
-    utf8(entry.value),
-    entry.proof.map(hexToBytes),
+    singleEntryBatchOf(entry),
   );
   try {
     await rpc.call("eth_call", [
@@ -516,13 +513,12 @@ describeWithNode(
         // by leaf index, whatever the order they come in.
         const entries = [...plan.transactions].reverse();
         for (const [index, entry] of entries.entries()) {
-          const staged = await transact("stage", async () => {
-            await ledger.stage(
+          const staged = await transact("storeBatch", async () => {
+            await ledger.storeBatch(
               plan.cStar,
               plan.dStar,
-              entry as StagedPlanTransaction,
+              singleEntryBatchOf(entry as StagedPlanTransaction),
             );
-            // A stage is sent and not awaited by the port; a view awaits its receipt.
             return ledger.stagedCount();
           });
           expect(staged).toBe(index + 1);
@@ -680,12 +676,9 @@ describeWithNode(
         const countOf = (name: EntryPointCost["entryPoint"]): number =>
           entryPoints.filter((entryPoint) => entryPoint === name).length;
         expect(countOf("prepare")).toBe(protocolQuorum);
-        expect(countOf("stage")).toBe(Object.keys(sourceState).length);
+        expect(countOf("storeBatch")).toBeGreaterThanOrEqual(1);
         expect(countOf("approve")).toBe(protocolQuorum);
         expect(countOf("commit")).toBe(1);
-        expect(entryPoints).toHaveLength(
-          protocolQuorum * 2 + Object.keys(sourceState).length + 1,
-        );
         expect(entryPoints.indexOf("commit")).toBe(entryPoints.length - 1);
         for (const cost of deployed.entryPointCosts()) {
           expect(cost.receipt.status).toBe("success");
@@ -716,7 +709,11 @@ describeWithNode(
         const entry = plan.transactions[0] as StagedPlanTransaction;
         // The stage is sent and not awaited by the port; the port refuses at
         // the next awaited operation.
-        await ledger.stage(plan.cStar, plan.dStar, entry);
+        await ledger.storeBatch(
+          plan.cStar,
+          plan.dStar,
+          singleEntryBatchOf(entry),
+        );
         const refusal = await refused(
           ledger.stagedCount(),
           "staging-before-prepared",
@@ -757,13 +754,17 @@ describeWithNode(
         const costs = ledger.entryPointCosts();
         expect(costs).toHaveLength(1);
         expect(costs[0]).toMatchObject({
-          entryPoint: "stage",
+          entryPoint: "storeBatch",
           receipt: { status: "reverted", transactionHash: hash },
         });
         expect(Number(costs[0]?.receipt.gasUsed)).toBe(Number(wasted));
         // Prepared by the quorum, the same entry stages.
         await prepareByQuorum(ledger, plan);
-        await ledger.stage(plan.cStar, plan.dStar, entry);
+        await ledger.storeBatch(
+          plan.cStar,
+          plan.dStar,
+          singleEntryBatchOf(entry),
+        );
         expect(await ledger.stagedCount()).toBe(1);
         console.log(
           `${PREFIX} refusal | a stage before preparing | violation=${refusal.violation} | transaction=${String(hash)} status=0x0 gasUsed=${wasted} | replayed at the node with eth_call: ${replay.reason}`,

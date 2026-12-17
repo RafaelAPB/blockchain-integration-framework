@@ -69,7 +69,7 @@ from fit import fit_line  # noqa: E402
 # ---- The names of the campaign ----------------------------------------------
 
 LEDGER_ORDER = ("simulated", "node")
-LEDGER_LABEL = {"simulated": "simulated pair", "node": "local node"}
+LEDGER_LABEL = {"simulated": "EVM–Fabric", "node": "EVM–EVM"}
 
 LEVEL_ORDER = ("full", "packed", "digest", "packed-digest")
 LEVEL_LABEL = {"packed-digest": "packed digest"}
@@ -78,15 +78,14 @@ ASSET_ORDER = ("token", "oracle")
 DEFAULT_ASSET = "oracle"
 
 # The phases of a run whose latency runs.csv holds, in the order of the
-# table, and the name of each in the paper. The endorsement of the view
-# (c*) and that of the plan (d*) are two rounds of one phase.
+# table, and the name of each in the paper.
 PHASES = (
     ("agreeMs", "Agreement"),
-    ("extractMs", "Extraction"),
+    ("extractMs", "View extraction"),
     ("consolidateMs", "Consolidation"),
-    ("endorseCStarMs", "c* endorsement"),
-    ("endorseDStarMs", "d* endorsement"),
-    ("stageMs", "Staging"),
+    ("endorseCStarMs", "H(V*) endorsement"),
+    ("endorseDStarMs", "P_root endorsement"),
+    ("stageMs", "Batch storage"),
     ("approveMs", "Approvals"),
     ("approvalRoundMs", "Approval round"),
     ("commitMs", "Commit"),
@@ -94,12 +93,10 @@ PHASES = (
     ("totalMs", "Total"),
 )
 
-# The entry points of the escrow whose gas runs.csv holds, in the order the
-# contract of the tables names them.
+# The entry points of the escrow whose gas runs.csv holds.
 ENTRY_POINTS = (
     ("gasPrepare", "Prepare"),
-    ("gasStage", "Stage"),
-    ("gasStageBatch", "StageBatch"),
+    ("gasStoreBatch", "StoreBatch"),
     ("gasClaim", "Claim"),
     ("gasApprove", "Approve"),
     ("gasCommit", "Commit"),
@@ -988,9 +985,13 @@ GAS_RUNS = (
     "conflicts",
     "abortAt",
     "keyCount",
-    *(column for column, _ in ENTRY_POINTS),
+    "gasPrepare",
+    "gasClaim",
+    "gasApprove",
+    "gasCommit",
     "claimCount",
     "claimGasTotal",
+    "targetGasTotal",
 )
 
 # The columns of runs.csv where a cost in USD stands beside a gas: a column
@@ -1033,7 +1034,15 @@ def usd_per_gas(runs: Sequence[Row]) -> float | None:
 
 
 def gas_of(run: Row, column: str) -> float | None:
-    """The gas of an entry point of the escrow in a run. The run claims nothing in its own name: the claims of the users come after it, and their gas is a column of its own, which the claim stands for here."""
+    """The gas of an entry point of the escrow in a run. Supports both unified gasStoreBatch and legacy gasStage/gasStageBatch."""
+    if column == "gasStoreBatch":
+        if "gasStoreBatch" in run and run["gasStoreBatch"] != "":
+            return number(run["gasStoreBatch"])
+        s1 = number(run.get("gasStage"))
+        s2 = number(run.get("gasStageBatch"))
+        if s1 is None and s2 is None:
+            return None
+        return (s1 or 0.0) + (s2 or 0.0)
     if column != "gasClaim":
         return number(run[column])
     own = number(run["gasClaim"])

@@ -104,7 +104,7 @@ function reportingEscrow(
       if (typeof value !== "function") {
         return value;
       }
-      const entryPoints = ["prepare", "stage", "approve", "commit"];
+      const entryPoints = ["prepare", "storeBatch", "approve", "commit"];
       if (typeof property !== "string" || !entryPoints.includes(property)) {
         return (value as (...args: unknown[]) => unknown).bind(owner);
       }
@@ -246,13 +246,12 @@ describe("The operation log of a run", () => {
     const calls = operations.filter(isCall);
     const escrow = calls.filter((call) => call.kind === "escrow-call");
     const methods = new Set(escrow.map((call) => call.method));
-    for (const method of ["prepare", "stage", "approve", "commit"]) {
+    for (const method of ["prepare", "storeBatch", "approve", "commit"]) {
       expect(methods.has(method)).toBe(true);
     }
-    // One stage per key of the scope, of no member in particular.
-    const stages = escrow.filter((call) => call.method === "stage");
-    expect(stages).toHaveLength(2);
-    expect(stages.every((call) => call.member === null)).toBe(true);
+    const stages = escrow.filter((call) => call.method === "storeBatch");
+    expect(stages).toHaveLength(1);
+    expect(stages.every((call) => call.member === "M1")).toBe(true);
     // Every member prepares and approves, in its own name.
     for (const method of ["prepare", "approve"]) {
       const named = escrow.filter((call) => call.method === method);
@@ -277,8 +276,9 @@ describe("The operation log of a run", () => {
       expect(call).not.toHaveProperty("refusal");
       expect(call).not.toHaveProperty("failure");
     }
-    // An escrow in memory sends no transaction: the log holds no receipt.
-    expect(operations.filter(isReceipt)).toEqual([]);
+    expect(
+      operations.filter(isReceipt).map((receipt) => receipt.entryPoint),
+    ).toEqual(["storeBatch", "approve", "approve", "commit"]);
   });
 
   test("the two reads that assemble the evidence at the end of the run are logged, and told apart from the calls of the protocol", async () => {
@@ -321,8 +321,8 @@ describe("The operation log of a run", () => {
     expect(refused).toHaveLength(1);
     expect(refused[0]).toMatchObject({
       kind: "escrow-call",
-      method: "stage",
-      member: null,
+      method: "storeBatch",
+      member: "M1",
       outcome: "refused",
     });
     expect(ESCROW_VIOLATIONS).toContain(refused[0]?.refusal);
@@ -444,8 +444,7 @@ describe("The operation log of a run", () => {
     expect(receipts.map((receipt) => receipt.entryPoint)).toEqual([
       "prepare",
       "prepare",
-      "stage",
-      "stage",
+      "storeBatch",
       "approve",
       "approve",
       "commit",
@@ -454,8 +453,6 @@ describe("The operation log of a run", () => {
     expect(receipts.map((receipt) => receipt.gasUsed)).toEqual(
       receipts.map((_, index) => 1_001 + index),
     );
-    // The receipt is reported before the call returns: its line comes
-    // first, and the line of the call follows it.
     receipts.forEach((receipt) => {
       expect(operations[receipt.seq]).toMatchObject({
         kind: "escrow-call",
@@ -463,9 +460,8 @@ describe("The operation log of a run", () => {
         outcome: "answered",
       });
     });
-    // Every transaction the escrow took is both a call and a receipt.
     const transactions = escrow.filter((call) =>
-      ["prepare", "stage", "approve", "commit"].includes(call.method),
+      ["prepare", "storeBatch", "approve", "commit"].includes(call.method),
     );
     expect(transactions).toHaveLength(receipts.length);
   });
@@ -483,15 +479,16 @@ describe("The operation log of a run", () => {
     expect(receipts.map((receipt) => receipt.entryPoint)).toEqual([
       "prepare",
       "prepare",
-      "stage",
-      "stage",
+      "storeBatch",
       "approve",
       "approve",
       "commit",
     ]);
     const lastTransactionCall = operations
       .filter(isCall)
-      .filter((call) => ["prepare", "stage", "approve"].includes(call.method))
+      .filter((call) =>
+        ["prepare", "storeBatch", "approve"].includes(call.method),
+      )
       .at(-1);
     // Every call of a transaction was logged before the first receipt was.
     for (const receipt of receipts.slice(0, -1)) {
@@ -523,7 +520,7 @@ describe("The operation log of a run", () => {
     // The ledger reports a reverted transaction on its own: the run logs
     // what the ledger hands over, whoever called the ledger.
     (listeners[0] as (receipt: EscrowReceipt) => void)({
-      entryPoint: "stage",
+      entryPoint: "storeBatch",
       transactionHash: "0x" + "ab".repeat(32),
       status: "reverted",
       gasUsed: 21_000,
@@ -535,7 +532,7 @@ describe("The operation log of a run", () => {
         timestamp: expect.any(Number),
         run: RUN,
         kind: "escrow-receipt",
-        entryPoint: "stage",
+        entryPoint: "storeBatch",
         transactionHash: `0x${"ab".repeat(32)}`,
         status: "reverted",
         gasUsed: 21_000,
@@ -574,25 +571,25 @@ describe("The summaries of the operation log", () => {
     );
     expect(counts["phase-started"]).toBe(6);
     expect(counts["reader-call"]).toBe(2);
-    expect(counts["escrow-receipt"]).toBeUndefined();
+    expect(counts["escrow-receipt"]).toBeDefined();
   });
 
   test("the receipts of the escrow are gathered by entry point: the transactions, the reverted among them, and their gas", () => {
     const receipts = [
       receipt("prepare", 100),
       receipt("prepare", 300),
-      receipt("stage", 10),
-      receipt("stage", 20),
-      receipt("stage", 30),
+      receipt("storeBatch", 10),
+      receipt("storeBatch", 20),
+      receipt("storeBatch", 30),
       receipt("commit", 1_000),
     ];
     expect(escrowReceiptsByEntryPoint(receipts)).toEqual({
       prepare: { mined: 2, reverted: 0, gasUsed: 400 },
-      stage: { mined: 3, reverted: 0, gasUsed: 60 },
+      storeBatch: { mined: 3, reverted: 0, gasUsed: 60 },
       commit: { mined: 1, reverted: 0, gasUsed: 1_000 },
     });
     expect(formatEscrowGas(receipts)).toBe(
-      "prepare: 2 tx, 200 gas each; stage: 3 tx, 20 gas each; commit: 1 tx, 1,000 gas each; total 1,460 gas",
+      "prepare: 2 tx, 200 gas each; storeBatch: 3 tx, 20 gas each; commit: 1 tx, 1,000 gas each; total 1,460 gas",
     );
   });
 
@@ -601,44 +598,44 @@ describe("The summaries of the operation log", () => {
     const receipts = [
       receipt("prepare"),
       receipt("prepare"),
-      receipt("stage"),
-      receipt("stage"),
+      receipt("storeBatch"),
+      receipt("storeBatch"),
       receipt("approve"),
       receipt("commit"),
     ];
     expect(escrowReceiptsByEntryPoint(receipts)).toEqual({
       prepare: { mined: 2, reverted: 0, gasUsed: null },
-      stage: { mined: 2, reverted: 0, gasUsed: null },
+      storeBatch: { mined: 2, reverted: 0, gasUsed: null },
       approve: { mined: 1, reverted: 0, gasUsed: null },
       commit: { mined: 1, reverted: 0, gasUsed: null },
     });
     expect(formatEscrowGas(receipts)).toBe(
-      "prepare: 2 tx, no gas metered; stage: 2 tx, no gas metered; approve: 1 tx, no gas metered; commit: 1 tx, no gas metered; total not metered",
+      "prepare: 2 tx, no gas metered; storeBatch: 2 tx, no gas metered; approve: 1 tx, no gas metered; commit: 1 tx, no gas metered; total not metered",
     );
     // One entry point without gas among metered ones: no total either.
     expect(
       formatEscrowGas([
         receipt("prepare", 100),
-        receipt("stage"),
-        receipt("stage"),
+        receipt("storeBatch"),
+        receipt("storeBatch"),
       ]),
     ).toBe(
-      "prepare: 1 tx, 100 gas each; stage: 2 tx, no gas metered; total not metered",
+      "prepare: 1 tx, 100 gas each; storeBatch: 2 tx, no gas metered; total not metered",
     );
   });
 
   test("a transaction that reverted counts as one, and its gas as spent", () => {
     const receipts = [
-      receipt("stage", 10),
-      receipt("stage", 50_000, "reverted"),
+      receipt("storeBatch", 10),
+      receipt("storeBatch", 50_000, "reverted"),
       receipt("commit", 1_000),
     ];
     expect(escrowReceiptsByEntryPoint(receipts)).toEqual({
-      stage: { mined: 1, reverted: 1, gasUsed: 50_010 },
+      storeBatch: { mined: 1, reverted: 1, gasUsed: 50_010 },
       commit: { mined: 1, reverted: 0, gasUsed: 1_000 },
     });
     expect(formatEscrowGas(receipts)).toBe(
-      "stage: 2 tx (1 reverted), 25,005 gas each; commit: 1 tx, 1,000 gas each; total 51,010 gas",
+      "storeBatch: 2 tx (1 reverted), 25,005 gas each; commit: 1 tx, 1,000 gas each; total 51,010 gas",
     );
   });
 

@@ -498,6 +498,56 @@ def measured(table: Table) -> Table:
         else:
             none |= conflicts == "0"
         rows = rows.take(np.flatnonzero(none))
+    # Exclude auxiliary sub-sweeps (batch-size, duplicate/multi-caller,
+    # viewCheck=none, multiprocess) from primary size/committee panels.
+    if rows.has("packedBatching"):
+        rows = rows.take(np.flatnonzero(rows.texts("packedBatching") != "true"))
+    if rows.has("duplicateStagingCallers"):
+        rows = rows.take(
+            np.flatnonzero(rows.texts("duplicateStagingCallers") != "true")
+        )
+    for bs_col in ("batchSize", "stageBatchSize"):
+        if rows.has(bs_col):
+            bs = rows.texts(bs_col)
+            rows = rows.take(np.flatnonzero(np.isin(bs, ("", "16", "16.0"))))
+    if rows.has("stagingCallers"):
+        wc = rows.texts("stagingCallers")
+        rows = rows.take(np.flatnonzero(np.isin(wc, ("", "1", "1.0"))))
+    if rows.has("viewCheck"):
+        rows = rows.take(np.flatnonzero(rows.texts("viewCheck") != "none"))
+    if rows.has("memberExecutionMode"):
+        rows = rows.take(
+            np.flatnonzero(rows.texts("memberExecutionMode") != "multiprocess")
+        )
+    return rows
+
+
+def measured_all(table: Table) -> Table:
+    """Committed measured runs without faults, including batch/caller/multiprocess sub-sweeps."""
+    if not table.has("status"):
+        return table.empty()
+    rows = select(table, status="committed")
+    if rows.has("run"):
+        runs = rows.texts("run")
+        rows = rows.take(
+            np.flatnonzero(
+                np.array(
+                    [name.rsplit("/", 1)[-1].startswith("run-") for name in runs],
+                    dtype=bool,
+                )
+            )
+        )
+    for column in ("fault", "abortAt"):
+        if rows.has(column):
+            rows = rows.take(np.flatnonzero(empty(rows.column(column))))
+    if rows.has("conflicts"):
+        conflicts = rows.column("conflicts")
+        none = empty(conflicts)
+        if conflicts.dtype.kind in "fiu":
+            none |= conflicts == 0
+        else:
+            none |= conflicts == "0"
+        rows = rows.take(np.flatnonzero(none))
     return rows
 
 

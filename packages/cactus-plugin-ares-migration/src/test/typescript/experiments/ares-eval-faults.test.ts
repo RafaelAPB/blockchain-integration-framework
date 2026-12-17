@@ -302,7 +302,7 @@ function behindSlowStaging(
 ): ITargetLedger {
   return new Proxy(escrow, {
     get(target, property, receiver) {
-      if (property !== "stage" && property !== "stageBatch") {
+      if (property !== "storeBatch") {
         return Reflect.get(target, property, receiver);
       }
       return async (...args: unknown[]): Promise<unknown> => {

@@ -7,9 +7,13 @@
 #
 #   ARES_EXPERIMENTS  experiment number (`1`..`4`), `all`, or comma-separated
 #                     list such as `1,2,3` (empty = CLI default)
-#   ARES_RUNS         measured repetitions per block, e.g. `3` or `20`
+#   ARES_RUNS         measured repetitions per block, e.g. `3` or `10`
 #   ARES_LEDGER       optional default ledger (`simulated` or `node`)
 #   ARES_REPORT_DIR   optional default `--report-dir`
+#   ARES_WORKERS      optional parallel worker count (`--workers <n>`)
+#   ARES_CORES        optional CPU core count (`--cores <n>`)
+#   ARES_MAX_BLOCKS   optional block cap per invocation (`--max-blocks <n>`)
+#   ARES_MAX_BATCHES  optional chunk-batch cap per invocation (`--max-batches <n>`)
 #
 # Explicit CLI flags always take precedence over environment defaults.
 
@@ -48,6 +52,20 @@ case "$SUBCOMMAND" in
     fi
     if [ -n "${ARES_RUNS:-}" ] && ! has_flag "--runs" "$@"; then
       EXTRA_ARGS+=("--runs" "${ARES_RUNS}")
+    fi
+    if [ "$SUBCOMMAND" != "report" ]; then
+      if [ -n "${ARES_WORKERS:-}" ] && ! has_flag "--workers" "$@"; then
+        EXTRA_ARGS+=("--workers" "${ARES_WORKERS}")
+      fi
+      if [ -n "${ARES_CORES:-}" ] && ! has_flag "--cores" "$@"; then
+        EXTRA_ARGS+=("--cores" "${ARES_CORES}")
+      fi
+      if [ -n "${ARES_MAX_BLOCKS:-}" ] && ! has_flag "--max-blocks" "$@"; then
+        EXTRA_ARGS+=("--max-blocks" "${ARES_MAX_BLOCKS}")
+      fi
+      if [ -n "${ARES_MAX_BATCHES:-}" ] && ! has_flag "--max-batches" "$@"; then
+        EXTRA_ARGS+=("--max-batches" "${ARES_MAX_BATCHES}")
+      fi
     fi
 
     if [ -n "${ARES_EXPERIMENTS:-}" ] && ! has_flag "--experiment" "$@"; then

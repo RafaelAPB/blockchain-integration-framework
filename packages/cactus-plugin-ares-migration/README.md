@@ -76,16 +76,17 @@ The paths below are relative to `src/main/typescript/`. Library consumers
 should import from `@hyperledger-cacti/cactus-plugin-ares-migration`, not
 from an internal module path.
 
-| Path | Content |
-|---|---|
-| `index.ts`, `public-api.ts`, `plugin-ares-migration.ts`, `plugin-factory-ares-migration.ts` | Public entry point, Cacti plugin and factory. |
-| `protocol/` | `run.ts` drives Agreement, Initialization and Migration. This module also owns configuration, application domains, code pins and member state transitions. |
-| `views/` | Source reads at the cut-off, BUNGEE snapshot projection, proof verification, view transport and consolidation. |
-| `migration/` | Plan generation, the target escrow port and rules, and the single-operator baseline. `escrow-rules.ts` and `plan-digest.ts` are byte-identical to their Fabric chaincode copies. |
-| `cryptography/` | Canonical encoding, hashing, member signatures and Merkle proofs. |
-| `evidence/` | Signed records, run and operation logs, the public-key verifier (`judge.ts`) and invariant checks. |
-| `ledgers/`, `chains/` | In-memory ledgers, EVM JSON-RPC and simulated Besu/Fabric adapters, oracle/token liveness helpers and the chain registry. |
-| `contracts/`, `chaincode/ares-kv/` | Solidity source and target contracts, and the standalone Fabric chaincode. |
+| Provider | Component | Package paths |
+|---|---|---|
+| Ares | Engine (views; plan) | `views/`, `migration/` |
+| Ares | Ares plugin, with orchestrator `AresMigrationRun` | `plugin-ares-migration.ts`, `protocol/` |
+| Ares | Verifier (blame) | `evidence/` |
+| Ares | EVM client (JSON-RPC) | `ledgers/evm/` |
+| Ares | Migrator, `AresEscrow`, read through `IMigratedState` | `contracts/AresEscrow.sol`, `contracts/IMigratedState.sol`, and `chaincode/ares-kv/` on Fabric |
+| Hyperledger Cacti | BUNGEE view model | Projected by `views/bungee-view.ts` |
+| Hyperledger Cacti | Ledger connectors (Besu; Fabric) | Reached through the facades of `ledgers/besu/` and `ledgers/fabric/` |
+| Evaluation | Evaluation harness, `AresPlainStore` baseline, and evaluation ledgers | `src/test/typescript/experiments/`, `contracts/AresPlainStore.sol`, `ledgers/besu/simulated-besu-ledger.ts`, `ledgers/fabric/simulated-fabric-ledger.ts`, `src/test/typescript/utils/local-evm-node.ts` |
+| User application | Source contracts implementing `IMigratable` and target applications reading `IMigratedState` | Sample contracts `AresMigrationToken`, `AresKVStore`, and `AresMigratedToken` |
 
 The plan-generator and simulated-escrow pins identify an exact build, including
 its implementation files. Use the pins from the build that will run the
@@ -307,32 +308,33 @@ No call is made on a budget that is spent: the round, or the run, ends on its bu
 
 ## 8. Migration granularity
 
-On the EVM escrow, only bound member accounts can call `prepare` and
-`approve`. Anyone can relay `stage` or `stageBatch`: the tuple must match
-what the quorum prepared and each leaf must prove membership in the endorsed
-plan. `commit()` takes no arguments and cannot expose an incomplete plan.
-`claim` is open only after commit at packed digest and checks the opening.
+On the EVM escrow (`AresEscrow`), only bound member accounts can call `prepare` and
+`approve`. Any account can call `storeBatch`, `commit` (while `block.number <= globalTimeout`),
+and `claim` (after commit at `packed-digest`): the tuple must match what the quorum prepared
+and each aligned batch must prove membership in `P_root` (`dStar`).
 Final reads are gated by commit; the diagnostic staged-content getters are
 not confidential and remain a deviation from the paper.
 
-The configuration names what the escrow stores for each entry of the plan, under `migrationGranularity`.
+The configuration names what the escrow stores for each plan entry under `migrationGranularity`,
+and how many plan entries a batch holds at most under `batchSize` (a power of two, `16` by default).
 
-| Level | Stored for each entry | Entry point |
+| Level | Stored for each plan entry | Entry points |
 |---|---|---|
-| `packed` (the default) | The key and the value. | `stage` |
-| `digest` | The key identifier and the digest of the entry, in a block with one proof. | `stageBatch` |
-| `packed-digest` | One bit, in a block with one proof; the user writes the value by claiming the entry after the commit. | `stageBatch`, `claim` |
+| `packed` (the default) | The key and the value, stored in aligned batches up to `batchSize`. | `storeBatch` |
+| `digest` | The key identifier and the 32-byte leaf digest, stored in aligned batches up to `batchSize`. | `storeBatch` |
+| `packed-digest` | One staged mark per leaf during the run; the user writes `(key, value)` after commit. | `storeBatch`, `claim` |
 | `full` | The whole history. Refused: no history is replayed. | none |
 
-A block is aligned and complete, and holds at most `stageBatchSize` entries, sixteen by default.
-At `digest` a block carries the body of each of its entries, the bytes its leaf hashes: the layer, the key and the digest of the value.
-The escrow hashes each body as it is and reads the key out of it, so that the identifier it stores is bound to the leaf whose digest it stores under it.
-A block whose keys are exchanged among its entries does not build the root that its proof names, and is refused with `proof-invalid`.
-At packed digest the users claim their entries after the run, outside its timed window and after its costs were taken: each claim is a transaction of its own, logged like a call of the run, and its cost stands apart from the costs of the run in the report.
+An aligned batch starts at a multiple of its power-of-two size and holds at most `batchSize` plan entries.
+At `packed` and `digest` a batch carries the body of each of its plan entries (with the value at `packed` and the digest of the value at `digest`); the escrow hashes each body and checks that the leaves build the subtree root verified against `P_root`.
+At `packed-digest` the batch carries its subtree root and sibling path only, and users call `claim` after commit.
+Use `node -r ts-node/register/transpile-only scripts/eval/plan-batches.ts` to inspect calldata bytes, estimated gas, and the largest fitting `batchSize` under target block gas limits and EIP-7825 (`16,777,216` gas).
 
 ## 9. Migratable contracts
 
-A contract of the source that implements `IMigratable` (`IMigrationCapable` is retained as a compatibility alias) is a source of a migration:
+### 9.1 The source: implementing `IMigratable`
+
+A contract on the source takes part in a migration by implementing `IMigratable` (`IMigrationCapable` is retained as a compatibility alias), as illustrated by the sample contracts `AresMigrationToken` and `AresKVStore`:
 
 ```solidity
 error WriteWhileFrozen();
@@ -345,6 +347,7 @@ interface IMigratable {
     event Decommissioned(uint64 height);
     function freeze() external;
     function unfreeze() external;
+    function freezeHeight() external view returns (uint64);
     function isFrozen() external view returns (bool);
     function snapshot() external returns (bytes32 root, uint256 entryCount);
     function snapshotState() external view returns (bytes32 root, uint256 entryCount, uint64 height);
@@ -353,17 +356,31 @@ interface IMigratable {
 }
 ```
 
-`freeze()` pauses application writes (`WriteWhileFrozen()`) while keeping `snapshot()` and `decommission()` callable; `unfreeze()` resumes writes if the migration aborts before target commit.
-`snapshot()` commits the state of the contract as it stands (while open or frozen), with the height of its transaction.
-The members read the scope against that root, at the cut-off height.
-`decommission()` closes the contract for writes and unfreezes for good; the anchor calls it once the target has committed, and proves the closure with a write the contract refuses.
-After the decommission a write to the token reverts with `WriteAfterDecommission()`, and a `put` to the key-value store with `NamespaceMigrated()`: the anchor proves the closure with a transfer on the token and with a `put` on the store.
+- `snapshot()` commits the Merkle root and count of the contract's entries at the transaction height; readers extract the entries (`getAll()`) at the cut-off height against `snapshotState()`.
+- `freeze()` and `unfreeze()` pause (`WriteWhileFrozen()`) and resume user writes around a migration; `AresMigrationRun` itself never freezes the source, and lifts a deployment's freeze only once `globalTimeout` (`δ_G`) has passed without a commit.
+- `decommission()` (`decommissionSource`, Protocol 3 step 3.9) closes the source contract permanently after the commit record is published, verified by a probe write that reverts (`WriteAfterDecommission()` / `NamespaceMigrated()`).
 
-`AresKVStore` and `AresMigrationToken` implement `IMigratable` (and `IMigrationCapable`).
-The token is a minimal ERC-20 whose transfers write a constant number of slots; its `getAll()` answers in the wire format of the key-value store, so that one reader serves both.
+### 9.2 The target: reading `IMigratedState`
 
-Several contracts may form one source.
-The key of each entry is then qualified by the name of its contract, `<name>/<key>`, and the view commits to one root over all of them, each contract held to its own snapshot.
+After `commit()`, `AresEscrow` serves the migrated table through the read-only interface `IMigratedState` (mirrored on Fabric by `FinalGet`, `FinalHas`, and `FinalVerify` on `AresKV`):
+
+```solidity
+interface IMigratedState {
+    function isCommitted() external view returns (bool);
+    function granularity() external view returns (uint8);
+    function commitRecord()
+        external
+        view
+        returns (bytes32 cStar, bytes32 dStar, address[] memory approvers, uint256 transactionCount);
+    function finalGet(bytes calldata key) external view returns (bytes memory);
+    function finalHas(bytes calldata key) external view returns (bool);
+    function finalVerify(bytes calldata key, uint32 layer, bytes calldata value) external view returns (bool);
+}
+```
+
+`AresMigratedToken` demonstrates the target-application pattern without bulk copying:
+- At `packed` (`0`), and at `packed-digest` (`2`) once a holder's entry is claimed on `AresEscrow`, `balanceOf` reads `finalGet(key)` when `finalHas(key)` holds, and the holder's migrated balance is imported into `_balances` once (`_imported[holder] = true`), preserving any tokens already received locally.
+- At `digest` (`1`), a holder proves its plaintext balance once via `activateDigestBalance(holder, layer, rawDecimalBalance)`, which checks `finalVerify(key, layer, rawDecimalBalance)` in `O(1)` and adds the proven balance to `_balances[holder]`.
 
 ## 10. Using the core as a library
 
@@ -554,16 +571,14 @@ call `shutdown()` themselves.
 
 ## 11. Known limits
 
-- The committee runs in one process.
-  Endorsements are assembled in that process; a committee spread over several nodes is not part of the package.
+- By default, the committee runs in one process (`memberExecutionMode: "in-process"`); the evaluation harness also ships a child-process committee mode (`memberExecutionMode: "multiprocess"`, `multiprocess-runner.ts`) that spawns one OS process per member over IPC with configurable one-way wire delays (`messageDelayMs`). Distributed P2P networking across remote hosts and distributed key generation / threshold signature schemes (DKG/TSS) remain out of scope for this PoC: joint target control is realized via the `Q`-of-`N` multisignature `AresEscrow` contract (Invariant I2).
+- At `packed-digest`, `AresEscrow.sol` keeps per-leaf `mapping(uint256 => bool)` slots rather than bit-packing 256 leaves per EVM word; the `256x` slot-compression bound is reported analytically in `extrapolation-batching.csv`.
 - The Besu and Fabric ledgers of the demos and of the evaluation cells are simulated facades, built over the shapes the connectors put on the wire.
   The gas they report is a documented model (the header of `simulated-besu-ledger.ts`), and a refused call burns none of it.
   The EVM node path is the real one: it sends signed transactions and reads their receipts.
 - The adapters stop at simulation where the code says `TODO-MVP`: the registry constructs simulated facades where no facade is injected, the re-grant of `ORACLE_ROLE` at a redeploy is recorded rather than sent, and a real Fabric connector does not serve the roots of past heights cheaply.
-- The Fabric chaincode is compiled by the suites, and its rules, its hashing and its tree are run against those of the core; it has not been deployed to a Fabric network by them.
-- The leader is the only staging relayer in this driver. A refused staging
-  transaction aborts the run; an omitted leaf prevents a complete commit.
-  Another member is not automatically selected to retry it.
+- The Fabric chaincode (`ares-kv.ts`) stores staged and claimed entries under per-leaf composite keys (`ares.staged`, `ares.claimed`, `ares.keyLeaf`) for `O(1)` `Commit` and `FinalGet`. It is compiled by the suites, and its rules, its hashing and its tree are run against those of the core; it has not been deployed to a live Fabric network by them.
+- Batch submission (`applyBatch`) is an open procedure: if the primary writer stalls past `deltaWMs`, a backup committee member in `Migrating` takes over remaining batches (including partial-block overlap) under `deltaMMs`, and `Commit` is bounded on-chain by `globalTimeoutHeight` (`deltaGHeight`). Source freezes (`IMigratable.unfreeze`) may only be lifted after an abort once target height strictly exceeds `deltaGHeight`.
 - The source anchor decommissions the application **once**, after the target
   commit. The sample token and key-value store allow anyone to call
   `freeze()`, `unfreeze()`, `snapshot()`, and `decommission()`. They are
@@ -642,6 +657,8 @@ yarn eval:run --experiment 1 --ledger simulated --report-dir ../../local/reports
 yarn eval:run --experiment 1 --ledger simulated --report-dir ../../local/reports/eval/campaign --chunk-minutes 60
 # the cells whose name contains a text: here the cell of 1,000 entries in one contract, at its three levels
 yarn eval:run --experiment 1 --ledger simulated --report-dir ../../local/reports/eval/campaign --only token-H1000-K0-C1-N4-Q3
+# cap one runner invocation to at most 4 blocks or 1 sweep batch
+yarn eval:run --experiment 1 --ledger simulated --report-dir ../../local/reports/eval/campaign --max-blocks 4 --max-batches 1
 ```
 
 A campaign has a directory of its own, given to the runner by `--report-dir`.
@@ -835,6 +852,8 @@ yarn campaign:all --report-dir ../../local/reports/eval/campaign
 # or one step at a time
 yarn campaign:setup --report-dir ../../local/reports/eval/campaign
 yarn campaign:run --report-dir ../../local/reports/eval/campaign --experiment 1 --ledger simulated
+# run with explicit parallelism / CPU core allocation and bounded block / batch counts
+yarn campaign:run --report-dir ../../local/reports/eval/campaign --experiment 1 --workers 4 --cores 8 --max-blocks 12 --max-batches 3
 yarn campaign:render --report-dir ../../local/reports/eval/campaign
 yarn campaign:report --report-dir ../../local/reports/eval/campaign
 
@@ -846,7 +865,7 @@ yarn campaign:clean --apply
 | Subcommand | What it does | Options |
 |---|---|---|
 | `setup` | Checks what the campaign needs and reports it; makes the directory of the reports and writes `setup.json` there | `--report-dir`, `--install`, `--smoke`, `--python` |
-| `run` | Runs the experiments chunk after chunk, until every experiment asked for is settled | `--report-dir`, `--experiment`, `--ledger`, `--chunk-minutes`, `--max-hours`, `--only`, `--remeasure`, `--max-load`, `--runs` |
+| `run` | Runs the experiments chunk after chunk, until every experiment asked for is settled | `--report-dir`, `--experiment`, `--ledger`, `--chunk-minutes`, `--max-hours`, `--max-blocks`, `--max-batches`, `--workers`, `--cores`, `--only`, `--remeasure`, `--max-load`, `--runs` |
 | `render` | Writes the tables of CSV, the extrapolation, the figures and the tables of the paper | `--report-dir`, `--out-dir`, `--skip-post-process`, `--python` |
 | `report` | Prints, per experiment and per ledger, a markdown table of where its blocks stand: the blocks done, those that remain and the time they are estimated at from their probes; it starts nothing | `--report-dir`, `--experiment`, `--ledger`, `--only`, `--runs` |
 | `clean` | Lists the caches of states that anvil kept on the disk, under its directory by default and under the temporary directory of the system, and says what holds each; with `--apply`, stops the anvils of the package whose parent is gone and removes the directories that no anvil holds | `--apply` |
@@ -860,7 +879,9 @@ The table of `setup` names that Node: through Yarn it is the Node of Yarn, and t
 A campaign keeps one Node from its first block to its last; the manifest of each block records it.
 The command starts one chunk after the other and reads the state of each experiment between two chunks, so an invocation that was stopped is taken up where it stopped.
 A block that fails does not stop the others: it is tried once more at the end.
-`--max-hours` bounds one invocation.
+`--max-hours` bounds one invocation by wall-clock hours, `--max-blocks <n>` caps how many blocks (cells) settle in one invocation, and `--max-batches <n>` caps how many chunk batches execute in one invocation; when any budget is reached while selected blocks remain, the command exits with `4` and resumes from the saved state when repeated.
+`--workers <n>` (`>= 1`, default `1`) partitions pending blocks across `n` parallel worker processes and merges their reports, manifests, operation logs, `registry.jsonl`, and `experiment-<k>-state.json` back into `D`.
+`--cores <n>` (`>= 1`) selects up to `n` calibrated logical processors (fastest cores first on hybrid CPUs), pinning the runner via `taskset` on Linux/WSL 2 and splitting those cores disjointly across `--workers`.
 It is looked at before each chunk, and a chunk that began is allowed to end.
 `--only` keeps the blocks whose name holds a text, which is how one block runs alone.
 A sweep takes the blocks of the line while their runs fit what remains of the chunk, and the first block even when its runs do not fit.
@@ -917,17 +938,20 @@ DOCKER_BUILDKIT=1 docker build \
 docker run --rm cacti-ares-eval-runner setup --smoke
 
 # run or resume a campaign chunk with reports persisted on the host
-# (which experiments run and for how many measured runs can be passed via
-# --experiment / --runs or container env ARES_EXPERIMENTS / ARES_RUNS)
+# (experiments, runs, parallelism/cores, and block/batch caps can be passed via
+# CLI flags or container env ARES_EXPERIMENTS / ARES_RUNS / ARES_WORKERS /
+# ARES_CORES / ARES_MAX_BLOCKS / ARES_MAX_BATCHES)
 mkdir -p local/reports/campaign
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -e ARES_EXPERIMENTS="3" \
   -e ARES_RUNS="3" \
+  -e ARES_WORKERS="2" \
+  -e ARES_CORES="4" \
   -v "$(pwd)/local/reports:/opt/cacti/local/reports" \
   cacti-ares-eval-runner \
   run --report-dir /opt/cacti/local/reports/campaign \
-  --ledger simulated --chunk-minutes 15 --max-load 5
+  --ledger simulated --chunk-minutes 15 --max-blocks 10 --max-batches 2 --max-load 5
 
 # inspect campaign progress (read-only) or clean orphaned anvil state caches
 docker run --rm \
@@ -1088,7 +1112,7 @@ Every binary and library version in `eval-runner.Dockerfile`, `setup.ts`, `found
 | Foundry (`forge`, `anvil`) | `1.5.1` (`$HOME/.foundry/bin` and `PATH`) | `eval-runner.Dockerfile` (`FOUNDRY_VERSION`), `src/test/typescript/utils/local-evm-node.ts` |
 | Solidity compiler | `0.8.20` (`evm_version = "paris"`, `optimizer = true`, `optimizer_runs = 200`, `isolate = false`) | `foundry.toml` |
 | Python & plotting stack | `3.14.6` (`matplotlib==3.11.2`, `numpy==2.5.5`, `pillow==13.0.0`) | `scripts/eval/requirements.txt` |
-| Per-block schedule | `SEED=1`, `2` warm-up runs + `20` measured runs (or `--runs <n>`) + `1` invariant-checked twin run | `CAMPAIGN` in `src/test/typescript/experiments/utils/experiments.ts` |
+| Per-block schedule | `SEED=1`, `1` warm-up run + `10` measured runs (or `--runs <n>`) + `1` invariant-checked twin run | `CAMPAIGN` in `src/test/typescript/experiments/utils/experiments.ts` |
 | Gas & USD reference constants | `0.061 gwei` per gas, `1,437 USD` per ETH (read on Etherscan at 09:16 UTC) | `GAS_PRICE_GWEI`, `ETH_USD` in `src/test/typescript/experiments/utils/eval-csv.ts` |
 
 ### Deterministic vs. hardware-dependent measurements
@@ -1097,7 +1121,7 @@ Every binary and library version in `eval-runner.Dockerfile`, `setup.ts`, `found
 - **Hardware-dependent**: wall-clock phase latencies (`agreeMs`, `extractMs`, `closureMs`, `consolidateMs`, `endorseCStarMs`, `endorseDStarMs`, `prepareMs`, `stageMs`, `verificationMs`, `approveMs`, `commitMs`, `migrationOtherMs`) and throughput depend on CPU, memory, and disk I/O. When measuring latency:
   1. Run one heavy process at a time on an otherwise idle machine (1-minute load `< 5.0` before starting, swap `< 2 GB`).
   2. Pass `--max-load 5` so any measured run that starts at or above a 1-minute load of `5.0` is flagged in `campaign.log` and `<block>.manifest.json` (`notes`).
-  3. Keep at least **3 GB** of free disk space per full campaign (~17 MB of operation logs per block across 182 distinct blocks), and verify `eval.ts clean` reports `0B` of orphaned Anvil state caches before starting.
+  3. Keep at least **6 GB** of free disk space per full campaign (covering up to 10,000-entry shapes and 31-member committees), and verify `eval.ts clean` reports `0B` of orphaned Anvil state caches before starting. On Windows + WSL 2, keep both the checkout and `--report-dir` on native Linux `ext4` (`~/...`), never under `/mnt/c` (`setup` warns if a 9P mount is detected, and writes `hardware.json` + `hardware-setup.md` with calibrated P/E processor pinning). You may pass `--workers <n>` and `--cores <n>` to `eval.ts run` to partition disjoint blocks across parallel worker processes pinned to calibrated CPU slices, and `--max-blocks <n>` / `--max-batches <n>` to bound each invocation by block or chunk-batch count.
   4. Start from a clean git tree (`git status --porcelain` prints nothing) so manifests record a reproducible revision (`software.dirty: false`).
 
 ### Option A: Containerized reproduction (Docker)

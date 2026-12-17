@@ -17,6 +17,7 @@ import {
   judgeVerifiesBundle,
   keccak256Hashing,
   readEscrowSnapshot,
+  singleEntryBatchOf,
   validateSignedViewStructure,
 } from "../../../main/typescript/index";
 import { SimulatedKvLedgerCore } from "../../../main/typescript/ledgers/simulated/simulated-kv-core";
@@ -280,14 +281,22 @@ describe("The escrow and the simulated ledgers hold such keys", () => {
       );
     }
     for (const transaction of tree.transactions) {
-      await target.stage(C_STAR, tree.root, transaction);
+      await target.storeBatch(
+        C_STAR,
+        tree.root,
+        singleEntryBatchOf(transaction),
+      );
     }
     // Staging another transaction under a staged key is refused as usual.
     await expect(
-      target.stage(C_STAR, tree.root, {
-        ...tree.transactions[0],
-        value: "forged",
-      }),
+      target.storeBatch(
+        C_STAR,
+        tree.root,
+        singleEntryBatchOf({
+          ...tree.transactions[0],
+          value: "forged",
+        }),
+      ),
     ).rejects.toThrow(/already-staged|proof-invalid/);
     for (const memberId of ESCROW_COMMITTEE.slice(0, ESCROW_QUORUM)) {
       await target.approve(memberId, C_STAR, tree.root);

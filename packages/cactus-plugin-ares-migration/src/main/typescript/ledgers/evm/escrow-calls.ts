@@ -7,20 +7,23 @@
 
 import { decodeOutput, encodeArguments, encodeCall } from "./abi";
 import { hexToBytes } from "./hex";
-import { StagedPlanBatch } from "../../migration/escrow-rules";
+import {
+  DEFAULT_GLOBAL_TIMEOUT_HEIGHT,
+  StagedPlanBatch,
+} from "../../migration/escrow-rules";
 
 /** The signatures of the escrow, as the contract declares them. */
 export const ESCROW_SIGNATURES = {
-  constructor: "constructor(address[],uint256,uint8)",
+  constructor: "constructor(address[],uint256,uint8,uint256)",
   prepare: "prepare(bytes32,bytes32,uint256,uint256)",
-  stage: "stage(bytes32,bytes32,uint256,uint32,bytes,bytes,bytes32[])",
-  stageBatch:
-    "stageBatch(bytes32,bytes32,uint256,uint256,bytes32,bytes[],bytes32[])",
+  storeBatch:
+    "storeBatch(bytes32,bytes32,uint256,uint256,bytes32,bytes[],bytes32[])",
   claim: "claim(bytes32,bytes32,uint256,uint32,bytes,bytes,bytes32[])",
   approve: "approve(bytes32,bytes32)",
   commit: "commit()",
   phase: "phase()",
   granularity: "granularity()",
+  globalTimeout: "globalTimeout()",
   preparedTuple: "preparedTuple()",
   preparers: "preparers(bytes32,bytes32,uint256,uint256)",
   approvalQuorum: "approvalQuorum()",
@@ -38,6 +41,8 @@ export const ESCROW_SIGNATURES = {
   approvalCount: "approvalCount()",
   approvers: "approvers()",
   finalGet: "finalGet(bytes)",
+  finalHas: "finalHas(bytes)",
+  finalVerify: "finalVerify(bytes,uint32,bytes)",
   finalCount: "finalCount()",
   finalKeyAt: "finalKeyAt(uint256)",
   activationCount: "activationCount()",
@@ -71,19 +76,21 @@ export interface CommitRecordOnChain {
 
 /**
  * The creation code of the escrow followed by the arguments of its
- * constructor: the committee, the quorum, and the code of the granularity
- * the escrow stores (the value of its enum Granularity).
+ * constructor: the committee, the quorum, the code of the granularity
+ * the escrow stores, and the global timeout height (delta_G).
  */
 export function encodeDeployment(
   bytecode: Uint8Array,
   members: readonly string[],
   quorum: number,
   granularityCode: number,
+  globalTimeoutHeight: number | bigint = DEFAULT_GLOBAL_TIMEOUT_HEIGHT,
 ): Uint8Array {
   const data = encodeArguments(ESCROW_SIGNATURES.constructor, [
     members,
     BigInt(quorum),
     BigInt(granularityCode),
+    BigInt(globalTimeoutHeight),
   ]);
   const out = new Uint8Array(bytecode.length + data.length);
   out.set(bytecode);
@@ -106,34 +113,13 @@ export function encodePrepare(
   ]);
 }
 
-/** stage(c*, d*, leafIndex, layer, key, value, proof) */
-export function encodeStage(
-  cStar: Uint8Array,
-  dStar: Uint8Array,
-  leafIndex: number,
-  layer: number,
-  key: Uint8Array,
-  value: Uint8Array,
-  proof: readonly Uint8Array[],
-): Uint8Array {
-  return encodeCall(ESCROW_SIGNATURES.stage, [
-    cStar,
-    dStar,
-    BigInt(leafIndex),
-    BigInt(layer),
-    key,
-    value,
-    proof,
-  ]);
-}
-
-/** stageBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof) */
-export function encodeStageBatch(
+/** storeBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof) */
+export function encodeStoreBatch(
   cStar: Uint8Array,
   dStar: Uint8Array,
   batch: StagedPlanBatch,
 ): Uint8Array {
-  return encodeCall(ESCROW_SIGNATURES.stageBatch, [
+  return encodeCall(ESCROW_SIGNATURES.storeBatch, [
     cStar,
     dStar,
     BigInt(batch.firstIndex),
@@ -191,6 +177,25 @@ export function encodePreparers(
 /** The calldata of `stagedGet(key)`. */
 export function encodeStagedGet(key: Uint8Array): Uint8Array {
   return encodeCall(ESCROW_SIGNATURES.stagedGet, [key]);
+}
+
+/** The calldata of `finalGet(key)`. */
+export function encodeFinalGet(key: Uint8Array): Uint8Array {
+  return encodeCall(ESCROW_SIGNATURES.finalGet, [key]);
+}
+
+/** The calldata of `finalHas(key)`. */
+export function encodeFinalHas(key: Uint8Array): Uint8Array {
+  return encodeCall(ESCROW_SIGNATURES.finalHas, [key]);
+}
+
+/** The calldata of `finalVerify(key, layer, value)`. */
+export function encodeFinalVerify(
+  key: Uint8Array,
+  layer: number,
+  value: Uint8Array,
+): Uint8Array {
+  return encodeCall(ESCROW_SIGNATURES.finalVerify, [key, BigInt(layer), value]);
 }
 
 /** commit(), which takes no argument */

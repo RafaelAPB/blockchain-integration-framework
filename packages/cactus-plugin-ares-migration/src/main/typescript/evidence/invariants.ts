@@ -3,25 +3,24 @@
  *
  * {@link checkInvariants} re-validates every applicable paper invariant on a
  * (possibly mid-flight) run state. I2 (migrator binding) is checked before
- * signing in Agreement; I3 at view acceptance; I7 by the bounded calls
- * and signed terminal records. A static snapshot alone cannot prove a wait
- * was bounded.
+ * signing in Agreement; I1 height/root binding at view acceptance; I6 by the
+ * bounded calls, global timeout height, and signed terminal records.
  *
  *   - I1 (configuration binding): the bundle's cfgDigest recomputes
  *     from cfg and every quorum-endorsed decision in D is bound to it;
- *   - I6 (all-or-nothing delivery): activation is exactly-once,
+ *   - I5 (all-or-nothing delivery): activation is exactly-once,
  *     committed ⟺ commit record present, staged state never readable as
  *     final before the commit, a committed escrow was prepared with the
  *     endorsed pair and the size of the plan, by the quorum of distinct
  *     members that endorsed both digests, its approvals are distinct
  *     committee members, and it committed on the quorum of them;
- *   - I5 (endorsement binding): committed runs hold Q_e DISTINCT
+ *   - I4 (endorsement binding): committed runs hold Q_e DISTINCT
  *     valid committee signatures over digest(cfg), over c* and over d*; no
  *     member is migrating or committed before both E* and E_d hold that
  *     quorum; every approval on the escrow comes from a member with a valid
  *     endorsement of both digests; and every endorsed decision's quorum
  *     re-verifies;
- *   - I4 (deterministic consolidation): Merge recomputed from the
+ *   - I3 (deterministic consolidation): Merge recomputed from the
  *     evidence's accepted views and D reproduces the recorded (view*, c*)
  *     exactly - or aborts when the run has no consolidated view;
  *   - the delivered state of a committed run is the consolidated view, each
@@ -120,7 +119,7 @@ export function checkInvariants(runState: AresRunState): void {
     }
   }
 
-  // ---- I5: the endorsement lists ----------------------------------
+  // ---- I4: the endorsement lists ----------------------------------
   // The members with a valid endorsement of each digest; null when the run
   // has not reached that digest.
   const validEndorsersOf = (
@@ -160,17 +159,17 @@ export function checkInvariants(runState: AresRunState): void {
     ).quorumMet;
     if (!cfgQuorumMet) {
       violations.push(
-        "I5: committed run without a Q_e quorum of valid config endorsements",
+        "I4: committed run without a Q_e quorum of valid config endorsements",
       );
     }
     if (!hasQuorum(cStarEndorsers)) {
       violations.push(
-        "I5: committed run without a Q_e quorum of valid c* endorsements",
+        "I4: committed run without a Q_e quorum of valid c* endorsements",
       );
     }
     if (!hasQuorum(dStarEndorsers)) {
       violations.push(
-        "I5: committed run without a Q_e quorum of valid d* endorsements",
+        "I4: committed run without a Q_e quorum of valid d* endorsements",
       );
     }
   }
@@ -188,12 +187,12 @@ export function checkInvariants(runState: AresRunState): void {
     );
     if (!evaluation.quorumMet) {
       violations.push(
-        `I5: decision for key ${endorsed.record.conflictKey} claims quorum that does not re-verify`,
+        `I4: decision for key ${endorsed.record.conflictKey} claims quorum that does not re-verify`,
       );
     }
   }
 
-  // ---- I6: all-or-nothing delivery ----------------------------------------
+  // ---- I5: all-or-nothing delivery ----------------------------------------
   const escrow = runState.escrow;
   if (escrow !== undefined) {
     const activations = escrow.activationCount;
@@ -307,7 +306,7 @@ export function checkInvariants(runState: AresRunState): void {
     for (const prepare of escrow.preparers) {
       if (!committee.has(prepare)) {
         violations.push(
-          `I5: the escrow records an prepare of ${prepare}, who is not in cfg.committee`,
+          `I4: the escrow records an prepare of ${prepare}, who is not in cfg.committee`,
         );
       } else if (
         cStarEndorsers === null ||
@@ -316,7 +315,7 @@ export function checkInvariants(runState: AresRunState): void {
         !dStarEndorsers.has(prepare)
       ) {
         violations.push(
-          `I5: ${prepare} prepared the escrow with (c*, d*) without a valid endorsement of both digests`,
+          `I4: ${prepare} prepared the escrow with (c*, d*) without a valid endorsement of both digests`,
         );
       }
     }
@@ -325,7 +324,7 @@ export function checkInvariants(runState: AresRunState): void {
         `ESCROW: the escrow is prepared on ${escrow.preparers.length} prepares, quorum Q_e = ${quorum}`,
       );
     }
-    // I5 on the escrow: one approval per member, each from a member
+    // I4 on the escrow: one approval per member, each from a member
     // of the committee that validly endorsed both digests.
     if (new Set(escrow.approvals).size !== escrow.approvals.length) {
       violations.push("ESCROW: an approval is recorded twice on the escrow");
@@ -333,7 +332,7 @@ export function checkInvariants(runState: AresRunState): void {
     for (const approver of escrow.approvals) {
       if (!committee.has(approver)) {
         violations.push(
-          `I5: the escrow records an approval of ${approver}, who is not in cfg.committee`,
+          `I4: the escrow records an approval of ${approver}, who is not in cfg.committee`,
         );
       } else if (
         cStarEndorsers === null ||
@@ -342,17 +341,17 @@ export function checkInvariants(runState: AresRunState): void {
         !dStarEndorsers.has(approver)
       ) {
         violations.push(
-          `I5: ${approver} approved (c*, d*) on the escrow without a valid endorsement of both digests`,
+          `I4: ${approver} approved (c*, d*) on the escrow without a valid endorsement of both digests`,
         );
       }
     }
   }
 
-  // ---- I4: merge determinism inputs --------------------------------
+  // ---- I3: merge determinism inputs --------------------------------
   if (evidence.consolidatedView !== null && evidence.cStarDigest !== null) {
     if (evidence.consolidatedView.digest !== evidence.cStarDigest) {
       violations.push(
-        "I4: recorded c* differs from the recorded consolidated view digest",
+        "I3: recorded c* differs from the recorded consolidated view digest",
       );
     }
     try {
@@ -363,13 +362,13 @@ export function checkInvariants(runState: AresRunState): void {
       });
       if (recomputed.digest !== evidence.cStarDigest) {
         violations.push(
-          "I4: deterministic Merge over the evidence does not reproduce the recorded c*",
+          "I3: deterministic Merge over the evidence does not reproduce the recorded c*",
         );
       }
     } catch (error) {
       if (error instanceof MergeAbortedError) {
         violations.push(
-          `I4: deterministic Merge aborted over the recorded inputs (${error.kind})`,
+          `I3: deterministic Merge aborted over the recorded inputs (${error.kind})`,
         );
       } else {
         throw error;
@@ -380,7 +379,7 @@ export function checkInvariants(runState: AresRunState): void {
     evidence.cStarDigest !== null
   ) {
     violations.push(
-      "I4: consolidated view and c* must be recorded together or not at all",
+      "I3: consolidated view and c* must be recorded together or not at all",
     );
   }
 
@@ -453,7 +452,7 @@ export function checkInvariants(runState: AresRunState): void {
         );
       }
     }
-    // I5: a member moves to migrating only once it holds Q_e
+    // I4: a member moves to migrating only once it holds Q_e
     // signatures on both digests.
     const migrating = machines.some(
       (machine) =>
@@ -463,12 +462,12 @@ export function checkInvariants(runState: AresRunState): void {
     if (migrating) {
       if (!hasQuorum(cStarEndorsers)) {
         violations.push(
-          "I5: a member is migrating without a Q_e quorum of valid c* endorsements",
+          "I4: a member is migrating without a Q_e quorum of valid c* endorsements",
         );
       }
       if (!hasQuorum(dStarEndorsers)) {
         violations.push(
-          "I5: a member is migrating without a Q_e quorum of valid d* endorsements",
+          "I4: a member is migrating without a Q_e quorum of valid d* endorsements",
         );
       }
     }

@@ -21,7 +21,7 @@ import {
   InMemoryTargetLedger,
   SignedView,
   SourceDecommission,
-  StagedPlanTransaction,
+  StagedPlanBatch,
   acceptSignedView,
   buildMerkleTree,
   buildPlanTree,
@@ -35,6 +35,7 @@ import {
   keccak256Hex,
   mergeViews,
   readEscrowSnapshot,
+  singleEntryBatchOf,
   sourceCommitmentView,
 } from "../../../main/typescript/index";
 
@@ -108,12 +109,13 @@ class DeferredTarget extends InMemoryTargetLedger {
     );
   }
 
-  public stage(
+  public storeBatch(
     cStar: string,
     dStar: string,
-    transaction: StagedPlanTransaction,
+    batch: StagedPlanBatch,
+    callerId?: string,
   ): Promise<void> {
-    return deferred(() => super.stage(cStar, dStar, transaction));
+    return deferred(() => super.storeBatch(cStar, dStar, batch, callerId));
   }
 
   public approve(
@@ -246,7 +248,11 @@ describe("The ledger ports are asynchronous", () => {
       target.preparers(C_STAR, plan.root, plan.leafCount, plan.depth),
     ).resolves.toEqual(["M1", "M2"]);
     await expect(
-      target.stage(C_STAR, plan.root, plan.transactions[0]),
+      target.storeBatch(
+        C_STAR,
+        plan.root,
+        singleEntryBatchOf(plan.transactions[0]),
+      ),
     ).resolves.toBeUndefined();
     await expect(target.isStaged(0)).resolves.toBe(true);
     await expect(
@@ -459,7 +465,11 @@ describe("checkInvariants takes a plain escrow snapshot", () => {
     ]);
     await target.prepare("M1", C_STAR, plan.root, plan.leafCount, plan.depth);
     await target.prepare("M2", C_STAR, plan.root, plan.leafCount, plan.depth);
-    await target.stage(C_STAR, plan.root, plan.transactions[0]);
+    await target.storeBatch(
+      C_STAR,
+      plan.root,
+      singleEntryBatchOf(plan.transactions[0]),
+    );
 
     const staged = await readEscrowSnapshot(target);
     expect(Object.keys(staged).sort()).toEqual([

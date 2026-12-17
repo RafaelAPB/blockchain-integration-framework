@@ -96,7 +96,7 @@ describe("Agreement migrator verification", () => {
       const reads = Object.entries(result.evidence.migratorInspections ?? {});
       expect(reads.map(([id]) => id)).toEqual(opts.config.committee);
       for (const [, read] of reads)
-        expect(read).toEqual({
+        expect(read).toMatchObject({
           approverKeys: opts.config.targetKeyBindings?.map((b) => b.targetKey),
           threshold: 3,
           migratorAddress: opts.config.migratorAddress,

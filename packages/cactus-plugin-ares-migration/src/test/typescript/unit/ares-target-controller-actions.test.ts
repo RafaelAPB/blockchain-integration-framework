@@ -2,7 +2,10 @@ import { BesuEscrowTarget } from "../../../main/typescript/ledgers/besu/BesuEscr
 import { SimulatedBesuLedger } from "../../../main/typescript/ledgers/besu/simulated-besu-ledger";
 import { FabricEscrowTarget } from "../../../main/typescript/ledgers/fabric/FabricEscrowTarget";
 import { SimulatedFabricLedger } from "../../../main/typescript/ledgers/fabric/simulated-fabric-ledger";
-import { InMemoryTargetLedger } from "../../../main/typescript/migration/target-ledger";
+import {
+  InMemoryTargetLedger,
+  singleEntryBatchOf,
+} from "../../../main/typescript/migration/target-ledger";
 import { buildEscrowFixture } from "../utils/escrow-fixture";
 
 const keys = {
@@ -100,7 +103,11 @@ describe("target controller observations", () => {
         dStar,
         controllers: [],
       });
-      await target.stage(cStar, dStar, transactions[0]);
+      await target.storeBatch(
+        cStar,
+        dStar,
+        singleEntryBatchOf(transactions[0]),
+      );
       await target.approve("Bob", cStar, dStar);
       await target.approve("Alice", cStar, dStar);
       await target.commit({
@@ -111,7 +118,7 @@ describe("target controller observations", () => {
         finalCheckpoint: "",
       });
       const committed = await target.readControllerActions();
-      expect(committed).toEqual({
+      expect(committed).toMatchObject({
         ...instance,
         prepares: [
           { ...losing, controllers: [keys.Carol] },

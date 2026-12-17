@@ -69,8 +69,9 @@ import {
   encodePreparers,
   encodeCommit,
   encodeDeployment,
-  encodeStage,
-  encodeStageBatch,
+  encodeFinalHas,
+  encodeFinalVerify,
+  encodeStoreBatch,
   encodeStagedGet,
   encodeView,
 } from "./escrow-calls";
@@ -144,6 +145,8 @@ export interface EvmReceipt {
   readonly fee: bigint;
   /** The address of the contract a deployment created. */
   readonly contractAddress: string | null;
+  /** Number of logs emitted by the transaction, when returned by the node. */
+  readonly logCount?: number;
 }
 
 /**
@@ -340,6 +343,7 @@ interface RpcReceipt {
   readonly gasUsed?: unknown;
   readonly effectiveGasPrice?: unknown;
   readonly contractAddress?: unknown | null;
+  readonly logs?: unknown;
 }
 
 /** A transaction sent, and the receipt that is still to come. */
@@ -512,10 +516,11 @@ export class JsonRpcEscrow {
     if (expectedCode !== undefined && expectedCode.toLowerCase() !== digest) {
       throw new MigratorInspectionRefusal("unexpected-runtime-digest");
     }
-    const [members, threshold, phase] = await Promise.all([
+    const [members, threshold, phase, globalTimeout] = await Promise.all([
       view(ESCROW_SIGNATURES.committee),
       view(ESCROW_SIGNATURES.approvalQuorum),
       view(ESCROW_SIGNATURES.phase),
+      view(ESCROW_SIGNATURES.globalTimeout),
     ]);
     let fresh = false;
     if (decodePhase(phase) === "OPEN") {
@@ -530,6 +535,7 @@ export class JsonRpcEscrow {
       runtimeCodeDigest: digest,
       approverKeys: decodeAddressList(members).map(normalizeAddress),
       threshold: Number(decodeUint(threshold)),
+      globalTimeoutHeight: Number(decodeUint(globalTimeout)),
       fresh,
     };
   }
@@ -558,6 +564,22 @@ export class JsonRpcEscrow {
       await this.rpc.call("eth_blockNumber"),
       "the block number",
     );
+  }
+
+  /** The gas limit of the latest block, when reported by the node. */
+  async blockGasLimit(): Promise<bigint | null> {
+    const block = await this.rpc.call<Record<string, unknown> | null>(
+      "eth_getBlockByNumber",
+      ["latest", false],
+    );
+    if (
+      block === null ||
+      typeof block !== "object" ||
+      typeof block.gasLimit !== "string"
+    ) {
+      return null;
+    }
+    return quantityOf(block.gasLimit, "the block gas limit");
   }
 
   /** The nonce the node holds for the next transaction of `address`, pending ones included. */
@@ -766,6 +788,7 @@ export class JsonRpcEscrow {
         receipt.contractAddress.length > 0
           ? normalizeAddress(receipt.contractAddress)
           : null,
+      ...(Array.isArray(receipt.logs) ? { logCount: receipt.logs.length } : {}),
     };
   }
 
@@ -917,8 +940,9 @@ export class JsonRpcEscrow {
   }
 
   /**
-   * Deploys the escrow with a committee, a quorum and the code of the
-   * granularity it stores; returns its address and the receipt.
+   * Deploys the escrow with a committee, a quorum, the code of the
+   * granularity it stores, and the global timeout height; returns its
+   * address and the receipt.
    */
   async deploy(
     deployer: EvmSigner,
@@ -926,11 +950,18 @@ export class JsonRpcEscrow {
     members: readonly string[],
     quorum: number,
     granularityCode: number,
+    globalTimeoutHeight?: number | bigint,
   ): Promise<{ readonly address: string; readonly receipt: EvmReceipt }> {
     const sent = await this.signAndSend(
       deployer,
       null,
-      encodeDeployment(creationCode, members, quorum, granularityCode),
+      encodeDeployment(
+        creationCode,
+        members,
+        quorum,
+        granularityCode,
+        globalTimeoutHeight,
+      ),
     );
     const receipt = await sent.receipt;
     const expected = contractAddress(deployer.address, sent.nonce);
@@ -960,40 +991,12 @@ export class JsonRpcEscrow {
     );
   }
 
-  /** stage(c*, d*, index, layer, key, value, proof), by anyone; the receipt is awaited where it is needed. */
-  stage(
-    writer: EvmSigner,
-    escrow: string,
-    cStar: Uint8Array,
-    dStar: Uint8Array,
-    transaction: StagedCall,
-    key: Uint8Array,
-    value: Uint8Array,
-    gasLimit?: bigint,
-  ): Promise<EvmSubmission> {
-    return this.submit(
-      writer,
-      escrow,
-      encodeStage(
-        cStar,
-        dStar,
-        transaction.index,
-        transaction.layer,
-        key,
-        value,
-        transaction.proof.map(hexToBytes),
-      ),
-      gasLimit,
-    );
-  }
-
   /**
-   * stageBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof),
-   * by anyone: a block of entries with one proof, each entry at digest the
-   * body its leaf hashes. Submitted like a stage: the receipt is awaited
-   * where it is needed.
+   * storeBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof),
+   * by anyone: an aligned batch of entries (from 1 upwards) with one proof.
+   * Submitted asynchronously: the receipt is awaited where it is needed.
    */
-  stageBatch(
+  storeBatch(
     writer: EvmSigner,
     escrow: string,
     cStar: Uint8Array,
@@ -1004,7 +1007,7 @@ export class JsonRpcEscrow {
     return this.submit(
       writer,
       escrow,
-      encodeStageBatch(cStar, dStar, batch),
+      encodeStoreBatch(cStar, dStar, batch),
       gasLimit,
     );
   }
@@ -1059,6 +1062,28 @@ export class JsonRpcEscrow {
   /** `granularity()`: the value of the contract's enum Granularity. */
   granularity(escrow: string): Promise<number> {
     return this.view(escrow, ESCROW_SIGNATURES.granularity, decodeGranularity);
+  }
+
+  /** `globalTimeout()`: the last target block height at which commit() executes. */
+  globalTimeout(escrow: string): Promise<bigint> {
+    return this.view(escrow, ESCROW_SIGNATURES.globalTimeout, decodeUint);
+  }
+
+  /** Batched `isStaged(i)` reads for `[firstIndex, firstIndex + count)`. */
+  async areStaged(
+    escrow: string,
+    firstIndex: number,
+    count: number,
+    batchSize?: number,
+  ): Promise<boolean[]> {
+    if (count <= 0) {
+      return [];
+    }
+    const calls = Array.from({ length: count }, (_, offset) =>
+      encodeCall(ESCROW_SIGNATURES.isStaged, [BigInt(firstIndex + offset)]),
+    );
+    const outputs = await this.views(escrow, calls, batchSize);
+    return outputs.map(decodeBool);
   }
 
   /** `claimedCount()` */
@@ -1169,6 +1194,21 @@ export class JsonRpcEscrow {
   /** `stagedGet(key)`: the value staged for a key, empty when none. */
   stagedGet(escrow: string, key: Uint8Array): Promise<Uint8Array> {
     return this.view(escrow, encodeStagedGet(key), decodeBytes);
+  }
+
+  /** `finalHas(key)` */
+  finalHas(escrow: string, key: Uint8Array): Promise<boolean> {
+    return this.view(escrow, encodeFinalHas(key), decodeBool);
+  }
+
+  /** `finalVerify(key, layer, value)` */
+  finalVerify(
+    escrow: string,
+    key: Uint8Array,
+    layer: number,
+    value: Uint8Array,
+  ): Promise<boolean> {
+    return this.view(escrow, encodeFinalVerify(key, layer, value), decodeBool);
   }
 
   /** `finalGet(key)`: the final value of a key, empty when absent and until the commit. */

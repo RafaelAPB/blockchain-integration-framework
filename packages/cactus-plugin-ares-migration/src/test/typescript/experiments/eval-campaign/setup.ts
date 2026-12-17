@@ -32,9 +32,11 @@ import {
 import os from "node:os";
 import path from "node:path";
 
+import { readSoftware } from "../utils/eval-environment";
 import { cellName, formatDuration } from "../utils/eval-runner";
 import { RUNNER_LAUNCH, chunkArguments, smallestCell } from "./campaign";
 import { EXIT, exitOfSignal } from "./codes";
+import { readMemoryAndOsDetails, writeHardwareManifest } from "./hardware";
 import {
   CAPTURE_TIMEOUT_MS,
   Launch,
@@ -398,7 +400,8 @@ export function checkReportDir(reportDir: string): CheckRow {
       "give with --report-dir a directory that can be written",
     );
   }
-  return row("Reports", reportDir, true);
+  const osDetails = readMemoryAndOsDetails(reportDir);
+  return row("Reports", reportDir, true, osDetails.slowWslMountWarning ?? "");
 }
 
 /**
@@ -842,6 +845,16 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
         checks: rows,
       };
       writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
+      if (options.run === undefined) {
+        writeHardwareManifest(
+          reportDir,
+          readSoftware({
+            packageRoot: options.packageRoot,
+            path: options.pathValue,
+          }),
+          options.pathValue,
+        );
+      }
     }
     return {
       code: passes ? EXIT.settled : EXIT.refused,

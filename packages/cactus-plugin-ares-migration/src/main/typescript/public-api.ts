@@ -37,7 +37,7 @@
  *                                       EntryNotarization,
  *                                       notarizationDigest
  *   Migration granularity of the escrow   -> MigrationGranularity, migrationGranularityOf,
- *                                       stageBatchSizeOf, deliveredValueOf,
+ *                                       batchSizeOf, deliveredValueOf,
  *                                       EscrowDeployment.migrationGranularity
  *   Migratable contracts             -> IMigratable, IMigratableContract,
  *                                       MigrationCapableContract,
@@ -123,6 +123,7 @@ export * from "./ledgers/evm/json-rpc-client";
 export * from "./ledgers/evm/escrow-calls";
 export * from "./ledgers/evm/json-rpc-escrow";
 export * from "./ledgers/evm/json-rpc-target-ledger";
+export * from "./ledgers/evm/json-rpc-migrated-token";
 export * from "./ledgers/evm/persisting-json-rpc-client";
 export * from "./ledgers/evm/json-rpc-kv-store";
 // A contract that implements IMigrationCapable: the reader and the anchor over one or several.

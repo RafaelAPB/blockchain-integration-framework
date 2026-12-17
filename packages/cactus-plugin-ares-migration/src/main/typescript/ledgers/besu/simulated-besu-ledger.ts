@@ -67,6 +67,8 @@ import {
 import {
   GRANULARITY_CODES,
   PrepareTuple,
+  finalHas,
+  finalVerify,
   isStaged,
   stagedGet,
 } from "../../migration/escrow-rules";
@@ -962,29 +964,12 @@ export class SimulatedBesuLedger implements IBesuLedgerFacade {
             parseCount(params[3], "depth"),
           ),
         );
-      case "stage": {
-        this.expectSend(invocationType, methodName);
-        this.expectArity(params, 7, methodName);
-        const layer = parseCount(params[3], "layer");
-        const key = params[4];
-        const value = params[5];
-        return this.send(
-          request,
-          await this.core.escrowStage(params[0], params[1], {
-            layer,
-            key,
-            value,
-            index: parseCount(params[2], "leafIndex"),
-            proof: parseStringArray(params[6], "proof"),
-          }),
-        );
-      }
-      case "stageBatch": {
+      case "storeBatch": {
         this.expectSend(invocationType, methodName);
         this.expectArity(params, 7, methodName);
         return this.send(
           request,
-          await this.core.escrowStageBatch(params[0], params[1], {
+          await this.core.escrowStoreBatch(params[0], params[1], {
             firstIndex: parseCount(params[2], "firstIndex"),
             blockSize: parseCount(params[3], "blockSize"),
             blockRoot: params[4],
@@ -1103,6 +1088,9 @@ export class SimulatedBesuLedger implements IBesuLedgerFacade {
       case "granularity":
         this.expectArity(params, 0, methodName);
         return this.call(String(GRANULARITY_CODES[state.migrationGranularity]));
+      case "globalTimeout":
+        this.expectArity(params, 0, methodName);
+        return this.call(String(state.globalTimeoutHeight));
       case "claimedCount":
         this.expectArity(params, 0, methodName);
         return this.call(String(Object.keys(state.claimed).length));
@@ -1173,6 +1161,24 @@ export class SimulatedBesuLedger implements IBesuLedgerFacade {
             ? stagedGet(keccak256Hashing, state, params[0] ?? "") ?? ""
             : "",
         );
+      case "finalHas":
+        this.expectArity(params, 1, methodName);
+        return this.call(
+          String(finalHas(keccak256Hashing, state, params[0] ?? "")),
+        );
+      case "finalVerify":
+        this.expectArity(params, 3, methodName);
+        return this.call(
+          String(
+            finalVerify(
+              keccak256Hashing,
+              state,
+              params[0] ?? "",
+              parseCount(params[1] ?? "0", "layer"),
+              params[2] ?? "",
+            ),
+          ),
+        );
       // Facade conveniences: the final state and the staged entries at once.
       case "finalGetAll": {
         this.expectArity(params, 0, methodName);
@@ -1216,10 +1222,14 @@ export class SimulatedBesuLedger implements IBesuLedgerFacade {
   ): BesuInvokeResponse {
     const gasUsed = estimateGas(request, tx);
     this.gasByTxId.set(tx.txId, gasUsed);
+    if (this.core.migrationGranularity !== null) {
+      this.core.deployedEscrow().setTargetHeight(this.core.currentHeight);
+    }
     return {
       success: true,
       gasUsed,
       transactionHash: tx.txId,
+      ...(tx.changed === undefined ? {} : { callOutput: String(tx.changed) }),
     };
   }
 

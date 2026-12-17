@@ -123,11 +123,15 @@ export interface TokenBalanceProbe {
   readonly ok: boolean;
 }
 
+import type { MigratedTokenTransferMetrics } from "./evm/json-rpc-migrated-token";
+
 /** Result of the post-migration checks of the token scenario. */
 export interface TokenLivenessReport {
   readonly sampledBalances: readonly TokenBalanceProbe[];
   /** Every sampled balance on the target equals the balance of the source. */
   readonly balancesServeSource: boolean;
+  /** Optional on-chain `AresMigratedToken` transfer check on EVM targets (Part G). */
+  readonly onChainTransfer?: MigratedTokenTransferMetrics;
   readonly ok: boolean;
 }
 
@@ -144,22 +148,24 @@ export interface ITokenLivenessScenario {
   };
   readonly expectedFinalState: Readonly<Record<string, string>>;
   readonly target: {
-    readonly target: Pick<ITargetLedger, "finalState">;
+    readonly target: Pick<ITargetLedger, "finalState"> &
+      Partial<Pick<ITargetLedger, "finalGet" | "isCommitted">>;
   };
   readonly settledFinalState?: () => Promise<ReadonlyMap<
     string,
     string
   > | null>;
+  /** Optional on-chain transfer check over `AresMigratedToken` + `IMigratedState` (Part G). */
+  readonly checkOnChainTransfer?: () => Promise<MigratedTokenTransferMetrics>;
 }
 
 /**
- * Post-migration checks of the token scenario: the balances the target
- * holds are the balances the source held. Samples a deterministic subset of
- * the scope and requires the target-side lookup to return the balance of
- * the source for each. Lookups go through the target escrow's finalGetAll
- * surface: the whole final state is read for them, through the reading of
- * the scenario for a reader outside a run where it has one, as nothing is
- * measured any more.
+ * Post-migration checks of the token scenario:
+ *  1. Off-chain check: the balances the target holds match the source
+ *     (via O(1) `finalGet(key)` or `settledFinalState`).
+ *  2. On-chain check (when `checkOnChainTransfer` is provided): deploys
+ *     `AresMigratedToken` over `IMigratedState`, activates a digest balance if
+ *     needed, executes cold and warm transfers, and verifies resulting balances.
  */
 export async function checkTokenLiveness(
   scenario: ITokenLivenessScenario,
@@ -172,18 +178,47 @@ export async function checkTokenLiveness(
     );
   }
   const sampleSize = Math.max(1, options.sampleSize ?? 3);
-  const finalState = await (scenario.settledFinalState !== undefined
-    ? scenario.settledFinalState()
-    : scenario.target.target.finalState());
   const scope = scenario.config.scope;
   const indices = sampleIndicesOf(scope.length, sampleSize);
-  const sampledBalances = indices.map((index) => {
-    const key = scope[index] as string;
-    const expected = scenario.expectedFinalState[key] as string;
-    const served = finalState === null ? undefined : finalState.get(key);
-    return { key, expected, served, ok: served === expected };
-  });
+  const targetPort = scenario.target.target;
+  let sampledBalances: TokenBalanceProbe[];
+  if (
+    scenario.settledFinalState === undefined &&
+    typeof targetPort.finalGet === "function"
+  ) {
+    sampledBalances = [];
+    for (const index of indices) {
+      const key = scope[index] as string;
+      const expected = scenario.expectedFinalState[key] as string;
+      const raw = await targetPort.finalGet(key);
+      const served = raw ?? undefined;
+      sampledBalances.push({ key, expected, served, ok: served === expected });
+    }
+  } else {
+    const finalState = await (scenario.settledFinalState !== undefined
+      ? scenario.settledFinalState()
+      : targetPort.finalState());
+    sampledBalances = indices.map((index) => {
+      const key = scope[index] as string;
+      const expected = scenario.expectedFinalState[key] as string;
+      const served = finalState === null ? undefined : finalState.get(key);
+      return { key, expected, served, ok: served === expected };
+    });
+  }
   const balancesServeSource =
     sampledBalances.length > 0 && sampledBalances.every((probe) => probe.ok);
-  return { sampledBalances, balancesServeSource, ok: balancesServeSource };
+  const onChainTransfer =
+    scenario.checkOnChainTransfer !== undefined
+      ? await scenario.checkOnChainTransfer()
+      : undefined;
+  const ok =
+    balancesServeSource &&
+    (onChainTransfer === undefined ||
+      onChainTransfer.balancesMatchAfterTransfer);
+  return {
+    sampledBalances,
+    balancesServeSource,
+    ...(onChainTransfer === undefined ? {} : { onChainTransfer }),
+    ok,
+  };
 }

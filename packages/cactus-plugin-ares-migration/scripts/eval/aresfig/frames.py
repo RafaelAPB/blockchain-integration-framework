@@ -1143,6 +1143,25 @@ def _stack(
 # ---- The statistics of a panel ---------------------------------------------------
 
 
+_OPTIONAL_PHASE_COLUMNS = ("viewCheckMs", "decommissionMs")
+
+
+def _active_phases(rows: io.Table | None) -> tuple[style.Band, ...]:
+    """Returns PHASES filtered to bands present in ``rows``, keeping Campaign-1 tables exact when new sub-phases are absent."""
+    if rows is None:
+        return style.PHASES
+    kept: list[style.Band] = []
+    for band in style.PHASES:
+        if band.columns and all(col in _OPTIONAL_PHASE_COLUMNS for col in band.columns):
+            if not any(
+                rows.has(col) and bool(np.any(np.isfinite(rows.numbers(col))))
+                for col in band.columns
+            ):
+                continue
+        kept.append(band)
+    return tuple(kept)
+
+
 def _band_values(rows: io.Table, band: style.Band) -> np.ndarray:
     """The value of a band for each run: the sum of its columns, and nan where none of them holds a number."""
     if not band.columns:
@@ -1150,18 +1169,21 @@ def _band_values(rows: io.Table, band: style.Band) -> np.ndarray:
     values = np.zeros(len(rows))
     held = np.zeros(len(rows), dtype=bool)
     for column in band.columns:
+        if not rows.has(column):
+            continue
         numbers = rows.numbers(column)
         values += np.nan_to_num(numbers, nan=0.0)
         held |= ~np.isnan(numbers)
     return np.where(held, values, np.nan)
 
 
-def _stack_phases(rows: io.Table) -> Stack | None:
+def _stack_phases(rows: io.Table, phases: Sequence[style.Band] | None = None) -> Stack | None:
     """The phases of a group of runs as one stack: the median of each band over the runs and, for what no phase names, what the medians of the phases leave of the median of the run end to end."""
     total = io.stats(rows.numbers("totalMs"))
     if total is None:
         return None
-    heights = [io.median(_band_values(rows, band)) or 0.0 for band in style.PHASES[:-1]]
+    bands = style.PHASES if phases is None else phases
+    heights = [io.median(_band_values(rows, band)) or 0.0 for band in bands[:-1]]
     outside = max(0.0, total.median - sum(heights))
     return Stack((*heights, outside), total, io.cell_count(rows), len(rows))
 
@@ -1342,7 +1364,10 @@ def _ledgers_in(table: io.Table) -> list[str]:
 # ---- The frame of the cost -------------------------------------------------------
 
 _LATENCY_COLUMNS = ("totalMs", "baselineLatencyMs") + tuple(
-    column for band in style.PHASES for column in band.columns
+    column
+    for band in style.PHASES
+    for column in band.columns
+    if column not in _OPTIONAL_PHASE_COLUMNS
 )
 
 # The room a group of stacks leaves after them where a value is read beside
@@ -1394,11 +1419,12 @@ def _latency(
     entries = io.entries(rows)
     rows = rows.take(np.flatnonzero(~np.isnan(entries)))
     entries = entries[~np.isnan(entries)]
+    phases = _active_phases(rows)
     stacks: dict[tuple[str, float], Stack] = {}
     for (level, size), group in io.groups(
         rows, {"level": io.levels(rows), "entries": entries}
     ):
-        stack = _stack_phases(rows.take(group))
+        stack = _stack_phases(rows.take(group), phases)
         if stack is not None and str(level) in levels and float(size) in sizes:
             stacks[(str(level), float(size))] = stack
     if not stacks:
@@ -1424,7 +1450,7 @@ def _latency(
     )
     data: list[tuple] = []
     for (level, size), stack in _by_level(stacks.items()):
-        for band, height in zip(style.PHASES, stack.heights):
+        for band, height in zip(phases, stack.heights):
             data.append(
                 (
                     ledger,
@@ -1483,7 +1509,7 @@ def _latency(
                 axes,
                 left,
                 width,
-                style.PHASES,
+                phases,
                 stack.heights,
                 _level_colour(palette, level),
             )
@@ -1658,9 +1684,16 @@ def _throughput(
     )
 
 
-_GAS_COLUMNS = tuple(column for band in style.ENTRY_POINTS for column in band.columns) + (
-    "targetGasTotal",
-)
+GAS_PRICE_ETH = 0.061e-9
+
+
+def _first_missing_gas(table: io.Table) -> str | None:
+    if not table.has("targetGasTotal"):
+        return "targetGasTotal"
+    for band in style.ENTRY_POINTS:
+        if band.columns and not any(table.has(col) for col in band.columns):
+            return band.columns[0]
+    return None
 
 
 def _gas(
@@ -1672,22 +1705,15 @@ def _gas(
     sizes: Sequence[float],
     notes: list[str],
 ) -> Prepared | Skipped:
-    """The panel of the gas per entry on the local node by entry point and by level, with what it costs in USD on the axis at the right.
-
-    Gas is the gas of the receipts of the target, and only the local EVM
-    node meters it. The cost in USD is read off the table, at the price the
-    post-processing computed it (eval-csv.ts): a figure holds no price of
-    its own, and its axis takes round ticks of its own. The axis of the
-    entries and the places of the levels are those of the panels above it.
-    """
+    """The panel of the gas per entry on EVM–EVM by entry point and by level, with what it costs in ETH on the axis at the right."""
     slug = "gas"
     shows = (
-        "the gas per entry on the local node by entry point and by level, "
-        "with its cost in USD on the axis at the right"
+        "the gas per entry on EVM–EVM by entry point and by level, "
+        "with its cost in ETH on the axis at the right"
     )
     if runs is None:
         return Skipped(letter, slug, shows, "no table of the measured runs")
-    missing = _first_missing(runs, _GAS_COLUMNS)
+    missing = _first_missing_gas(runs)
     if missing is not None:
         return Skipped(letter, slug, shows, f"runs.csv has no column {missing}")
     node = io.select(runs, ledger="node", committee=committee)
@@ -1775,15 +1801,11 @@ def _gas(
         _entries_axis(axes, sizes, _entries_room(sizes))
         _linear_values(axes, 0.0, top * 1.07, "Gas per entry (gas)")
         _grid(axes)
-        if usd is not None:
-            # The axis in USD spans the same heights, at the price of the
-            # table, and takes the round ticks of its own numbers: a tick of
-            # it need not stand at a tick in gas.
-            twin = _twin(axes, "black", "Cost per entry (USD)")
-            low, high = axes.get_ylim()
-            twin.set_ylim(low * usd, high * usd)
-            twin.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 5, 10]))
-            twin.yaxis.set_major_formatter(FuncFormatter(tick_text))
+        twin = _twin(axes, "black", "Cost per entry (ETH)")
+        low, high = axes.get_ylim()
+        twin.set_ylim(low * GAS_PRICE_ETH, high * GAS_PRICE_ETH)
+        twin.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 5, 10]))
+        twin.yaxis.set_major_formatter(FuncFormatter(tick_text))
         return []
 
     return Prepared(
@@ -1805,12 +1827,17 @@ def _offset(count: int, at: int) -> float:
     return (at - (count - 1) / 2) * (0.78 / count)
 
 
-def _sweep_stacks(runs: io.Table, sweeps: Sequence[Sweep]) -> dict[tuple[int, int], Stack]:
+def _sweep_stacks(
+    runs: io.Table,
+    sweeps: Sequence[Sweep],
+    phases: Sequence[style.Band] | None = None,
+) -> dict[tuple[int, int], Stack]:
     """The stack of phases of every size of every sweep, by (sweep, size)."""
+    bands = _active_phases(runs) if phases is None else phases
     stacks = {}
     for at, sweep in enumerate(sweeps):
         for size, rows in sweep.by_size.items():
-            stack = _stack_phases(runs.take(rows))
+            stack = _stack_phases(runs.take(rows), bands)
             if stack is not None:
                 stacks[(at, size)] = stack
     return stacks
@@ -1870,11 +1897,12 @@ def _committee(
         "high",
         "cv",
     )
+    phases = _active_phases(runs)
     data: list[tuple] = []
     for (at, size), stack in sorted(stacks.items()):
         sweep = sweeps[at]
         where = (sweep.ledger, sweep.level, sweep.contracts, sweep.holders, sweep.keys, size)
-        for band, height in zip(style.PHASES, stack.heights):
+        for band, height in zip(phases, stack.heights):
             data.append((*where, band.key, height, None, None, stack.total.cv))
         total = stack.total
         data.append((*where, "total", total.median, total.low, total.high, total.cv))
@@ -1890,7 +1918,7 @@ def _committee(
                 axes,
                 left,
                 0.78 / count,
-                style.PHASES,
+                phases,
                 stack.heights,
                 _level_colour(palette, sweep.level),
             )
@@ -1948,7 +1976,10 @@ def _committee(
 
 
 _PHASE_COLUMNS = ("totalMs",) + tuple(
-    column for band in style.PHASES for column in band.columns
+    column
+    for band in style.PHASES
+    for column in band.columns
+    if column not in _OPTIONAL_PHASE_COLUMNS
 )
 
 
@@ -1980,13 +2011,14 @@ def _committee_cost(
     missing = _first_missing(runs, _PHASE_COLUMNS)
     if missing is not None:
         return Skipped(letter, slug, shows, f"runs.csv has no column {missing}")
+    active_phases = _active_phases(runs)
     fits: list[tuple[int, style.Band, io.Fit]] = []
     # The phases and what remains of the migration span have a line; what no
     # phase names has no column to fit.
     for at, sweep in enumerate(sweeps):
         if len(sweep.by_size) < 2:
             continue
-        for band in style.PHASES[:-1]:
+        for band in active_phases[:-1]:
             points = []
             for size, rows in sorted(sweep.by_size.items()):
                 value = io.median(_band_values(runs.take(rows), band))
@@ -2010,7 +2042,7 @@ def _committee_cost(
     # A row for each band a line was fitted through, in the order of a stack.
     bands = [
         band
-        for band in style.PHASES[:-1]
+        for band in active_phases[:-1]
         if any(fitted is band for _, fitted, _ in fits)
     ]
     ends = [fit.fixed_interval or (fit.fixed, fit.fixed) for _, _, fit in fits]
@@ -2161,7 +2193,7 @@ def cost(tables: io.Tables, palette: style.Palette) -> Frame:
     # of its own, and each has a second axis or a line of its own.
     groups: list[Group] = []
     if any(isinstance(panel, Prepared) for panel in (panels[0], panels[1], panels[4])):
-        groups.append(("Phase", [_band_handle(band) for band in style.PHASES]))
+        groups.append(("Phase", [_band_handle(band) for band in _active_phases(phase_runs)]))
         groups.append(
             (
                 "Granularity",
@@ -3118,7 +3150,14 @@ def exit(tables: io.Tables, palette: style.Palette) -> Frame:
 
 
 # The methods of the escrow by which a run stages its entries.
-STAGING_METHODS = ("stage", "stageBatch")
+STAGING_METHODS = (
+    "storeBatch",
+    "stage",
+    "stageBatch",
+    "StoreBatch",
+    "Stage",
+    "StageBatch",
+)
 
 # A duration that spans this many times from the least to the greatest is
 # read on a logarithmic axis.
@@ -3359,18 +3398,20 @@ def _phases_by_committee(
             f"the sweep {_sweep_name(sweep)} is in no panel of a committee: "
             "another sweep of its ledger has more runs"
         )
+    active_phases = _active_phases(runs)
     lines: dict[str, dict[int, tuple[float, ...]]] = {}
     for ledger, (_, sweep) in chosen.items():
         lines[ledger] = {
-            size: stack.heights for (_, size), stack in _sweep_stacks(runs, [sweep]).items()
+            size: stack.heights
+            for (_, size), stack in _sweep_stacks(runs, [sweep], active_phases).items()
         }
     sizes = sorted({size for heights in lines.values() for size in heights})
     drawn = [
         at
-        for at, band in enumerate(style.PHASES)
+        for at, band in enumerate(active_phases)
         if any(heights[at] > 0 for heights in lines.values() for heights in heights.values())
     ]
-    for at, band in enumerate(style.PHASES):
+    for at, band in enumerate(active_phases):
         if at not in drawn:
             notes.append(
                 f"no sweep by the committee holds a positive latency for {band.label}: "
@@ -3394,7 +3435,7 @@ def _phases_by_committee(
             chosen[ledger][1].holders,
             chosen[ledger][1].keys,
             size,
-            style.PHASES[at].key,
+            active_phases[at].key,
             heights[at],
         )
         for ledger, heights in sorted(lines.items())
@@ -3402,14 +3443,8 @@ def _phases_by_committee(
         for at in drawn
     ]
 
-    # What stands outside the phases is drawn first and a little larger,
-    # with a marker of a white face: where it lies together with another
-    # band, the filled marker of that one stands on it, and the two stay
-    # seen.
-    hollow = [at for at in drawn if style.PHASES[at].key == "outside"]
-    # Two bands whose medians lie together at every size: the index says how
-    # near, as their markers cover one another.
-    under, over = (_place(style.PHASES, "other"), _place(style.PHASES, "outside"))
+    hollow = [at for at in drawn if active_phases[at].key == "outside"]
+    under, over = (_place(active_phases, "other"), _place(active_phases, "outside"))
     if under in drawn and over in drawn:
         for ledger, heights in sorted(lines.items()):
             both = [
@@ -3425,7 +3460,7 @@ def _phases_by_committee(
             ):
                 notes.append(
                     f"on the {style.LEDGER_LABEL.get(ledger, ledger)}, the medians of "
-                    f"{style.PHASES[under].label} and of {style.PHASES[over].label} lie "
+                    f"{active_phases[under].label} and of {active_phases[over].label} lie "
                     f"within {tick_text(math.ceil(farthest))} ms of one another at every "
                     f"size of the committee: in ({letter}) their markers cover one another"
                 )
@@ -3437,7 +3472,7 @@ def _phases_by_committee(
             for at in [one for one in drawn if one in hollow] + [
                 one for one in drawn if one not in hollow
             ]:
-                band = style.PHASES[at]
+                band = active_phases[at]
                 outside = at in hollow
                 held = sorted(
                     (size, values[at])
@@ -3469,9 +3504,9 @@ def _phases_by_committee(
         ]
         _log_axis(axes, values, "Latency (ms)")
         return [
-            _line(style.PHASES[at], face="white", size=HOLLOW_MARK)
+            _line(active_phases[at], face="white", size=HOLLOW_MARK)
             if at in hollow
-            else _line(style.PHASES[at])
+            else _line(active_phases[at])
             for at in drawn
         ]
 

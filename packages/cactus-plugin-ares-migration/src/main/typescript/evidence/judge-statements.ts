@@ -30,7 +30,10 @@ export function matchesInvitation(
     cfg.sourceLedgerId === invitation.sourceLedgerId &&
     cfg.targetLedgerId === invitation.targetLedgerId &&
     !!cfg.migratorAddress &&
-    cfg.migratorAddress === invitation.migratorAddress &&
+    (invitation.migratorAddress === undefined ||
+      cfg.migratorAddress === invitation.migratorAddress) &&
+    (invitation.endorsementQuorumSize === undefined ||
+      cfg.endorsementQuorumSize === invitation.endorsementQuorumSize) &&
     migrationInstanceDigest(cfg) === invitation.instanceDigest
   );
 }

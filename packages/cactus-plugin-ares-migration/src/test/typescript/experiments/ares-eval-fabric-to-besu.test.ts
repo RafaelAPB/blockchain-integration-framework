@@ -63,21 +63,15 @@ function expectCleanRun(run: EvalRunResult): void {
   // Besu target: gas accounting is present, and staging and the commit were
   // paid for. Staging is one stage per entry at packed, and one stageBatch
   // per block of entries at digest and packed digest.
-  const staging = evalGranularityOf(vars) === "packed" ? "stage" : "stageBatch";
   expect(run.costs.targetGasTotal).not.toBeNull();
-  expect(run.costs.targetGasByMethod?.[staging]).toBeGreaterThan(0);
+  expect(run.costs.targetGasByMethod?.storeBatch).toBeGreaterThan(0);
   expect(run.costs.targetGasByMethod?.commit).toBeGreaterThan(0);
-  // At packed digest the claims of the users were paid for too, apart from
-  // the gas of the run: they are the driver's, after the run.
   if (evalGranularityOf(vars) === "packed-digest") {
     expect(run.claims.gasTotal).toBeGreaterThan(0);
     expect(run.costs.targetGasByMethod).not.toHaveProperty("claim");
   }
-  // The staging took the form of the level: one stage call per entry at
-  // packed, and one stageBatch per block of entries at digest and packed
-  // digest, so fewer calls than entries.
-  if (evalGranularityOf(vars) !== "packed") {
-    expect(run.stageCall.stageBatchCount).toBe(run.stageCall.count);
+  expect(run.stageCall.stageBatchCount).toBe(run.stageCall.count);
+  if (run.throughputs.stagedTxCount > 1) {
     expect(run.stageCall.count).toBeLessThan(run.throughputs.stagedTxCount);
   }
 }

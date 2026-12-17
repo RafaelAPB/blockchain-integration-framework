@@ -77,6 +77,14 @@ import {
 } from "../utils/eval-runner";
 import { EXIT, exitOfSignal } from "./codes";
 import {
+  calibrateLogicalProcessors,
+  mergeWorkerReportDirs,
+  partitionCellsAcrossWorkers,
+  pinnedLaunch,
+  selectCalibratedCores,
+  splitCoresAcrossWorkers,
+} from "./hardware";
+import {
   Launch,
   ProcessResult,
   SignalSource,
@@ -168,13 +176,17 @@ export interface ChunkRequest {
   readonly maxLoad?: number;
   /** Measured repetitions per cell; `CAMPAIGN.runs` when omitted. */
   readonly runs?: number;
+  /** Optional cap on blocks (cells) settled in this chunk (`>= 1`). */
+  readonly maxBlocks?: number;
+  /** Optional cap on sweep batches in this chunk (`>= 1`). */
+  readonly maxBatches?: number;
   readonly reportDir: string;
 }
 
 /**
  * The arguments of the runner for one chunk. The selection is the same for
- * every chunk of an invocation; --remeasure, --max-load and --runs are
- * passed on when they were asked for.
+ * every chunk of an invocation; --remeasure, --max-load, --runs, --max-blocks
+ * and --max-batches are passed on when they were asked for.
  */
 export function chunkArguments(request: ChunkRequest): readonly string[] {
   return [
@@ -193,6 +205,12 @@ export function chunkArguments(request: ChunkRequest): readonly string[] {
       ? []
       : ["--max-load", String(request.maxLoad)]),
     ...(request.runs === undefined ? [] : ["--runs", String(request.runs)]),
+    ...(request.maxBlocks === undefined
+      ? []
+      : ["--max-blocks", String(request.maxBlocks)]),
+    ...(request.maxBatches === undefined
+      ? []
+      : ["--max-batches", String(request.maxBatches)]),
     "--report-dir",
     request.reportDir,
   ];
@@ -477,6 +495,14 @@ export interface CampaignOptions {
   readonly maxLoad?: number;
   /** Measured repetitions per cell; `CAMPAIGN.runs` when undefined. */
   readonly runs?: number;
+  /** Optional disjoint parallel workers (`>= 1`). */
+  readonly workers?: number;
+  /** Optional logical CPU core count (`>= 1`) allocated / pinned across workers. */
+  readonly cores?: number;
+  /** Optional cap on blocks (cells) settled in this invocation (`>= 1`). */
+  readonly maxBlocks?: number;
+  /** Optional cap on chunk batches executed in this invocation (`>= 1`). */
+  readonly maxBatches?: number;
   /** How the runner is started; the runner with Node when omitted. */
   readonly launch?: Launch;
   /** The clock, in milliseconds since the epoch; Date.now when omitted. */
@@ -611,10 +637,119 @@ export async function runCampaign(
   const now = options.now ?? Date.now;
   const out = options.out ?? (() => undefined);
   const err = options.err ?? (() => undefined);
-  const launch = options.launch ?? RUNNER_LAUNCH;
+  const baseLaunch = options.launch ?? RUNNER_LAUNCH;
   const chunkMinutes = options.chunkMinutes ?? DEFAULT_CHUNK_MINUTES;
   const reportDir = path.resolve(options.reportDir);
   makeReportDir(reportDir);
+  const workerCount = Math.max(1, options.workers ?? 1);
+  const launch =
+    workerCount === 1 && options.cores !== undefined
+      ? (() => {
+          const calibration = calibrateLogicalProcessors();
+          return pinnedLaunch(
+            baseLaunch,
+            selectCalibratedCores(calibration, options.cores),
+            calibration,
+          );
+        })()
+      : baseLaunch;
+  if (workerCount > 1) {
+    const calibration = calibrateLogicalProcessors();
+    const activeCores = selectCalibratedCores(calibration, options.cores);
+    const coreSlices = splitCoresAcrossWorkers(activeCores, workerCount);
+    const selections = selectionsAskedFor(
+      options.experiments,
+      options.ledger,
+      options.only,
+      options.runs,
+    );
+    const pendingCells = selections.flatMap((s) => {
+      const state = readState(
+        path.join(reportDir, stateFileName(s.experiment)),
+        s.experiment,
+      );
+      return s.cells.filter((cell) => !isSettled(recordOf(state, cell), cell));
+    });
+    const cappedCells =
+      options.maxBlocks === undefined
+        ? pendingCells
+        : pendingCells.slice(0, options.maxBlocks);
+    if (cappedCells.length > 0) {
+      const buckets = partitionCellsAcrossWorkers(cappedCells, workerCount);
+      const workerDirs = buckets.map((_, idx) =>
+        path.join(reportDir, "workers", `worker-${idx}`),
+      );
+      const perWorkerMaxBatches =
+        options.maxBatches === undefined
+          ? undefined
+          : Math.max(1, Math.ceil(options.maxBatches / buckets.length));
+      const outcomes = await Promise.all(
+        buckets.map(async (bucket, idx) => {
+          const workerDir = workerDirs[idx];
+          const names = [...new Set(bucket.map(cellName))];
+          const cappedNames =
+            perWorkerMaxBatches === undefined
+              ? names
+              : names.slice(0, perWorkerMaxBatches);
+          let lastOutcome: CampaignOutcome | null = null;
+          for (const name of cappedNames) {
+            lastOutcome = await runCampaign({
+              ...options,
+              workers: 1,
+              cores: undefined,
+              maxBlocks: undefined,
+              maxBatches: 1,
+              reportDir: workerDir,
+              only: name,
+              launch: pinnedLaunch(
+                baseLaunch,
+                coreSlices[idx] ?? [],
+                calibration,
+              ),
+            });
+            if (
+              lastOutcome.code !== EXIT.settled &&
+              lastOutcome.code !== EXIT.budgetSpent
+            ) {
+              return lastOutcome;
+            }
+          }
+          return lastOutcome;
+        }),
+      );
+      mergeWorkerReportDirs(workerDirs, reportDir);
+      const fatalOutcome = outcomes.find(
+        (o): o is CampaignOutcome =>
+          o !== null && o.code !== EXIT.settled && o.code !== EXIT.budgetSpent,
+      );
+      if (fatalOutcome !== undefined) {
+        return fatalOutcome;
+      }
+      const remainingAfter = selections.reduce((sum, s) => {
+        const state = readState(
+          path.join(reportDir, stateFileName(s.experiment)),
+          s.experiment,
+        );
+        return (
+          sum +
+          s.cells.filter((cell) => !isSettled(recordOf(state, cell), cell))
+            .length
+        );
+      }, 0);
+      if (
+        remainingAfter > 0 &&
+        (options.maxBlocks !== undefined || options.maxBatches !== undefined)
+      ) {
+        // Fall through to write the merged campaign-state.json & summary with maxBatches=0 / maxBlocks=0 budget check.
+        return runCampaign({
+          ...options,
+          workers: 1,
+          cores: undefined,
+          maxHours: 0,
+        });
+      }
+    }
+  }
   const logFile = path.join(reportDir, CAMPAIGN_LOG_FILE);
   const stateFile = path.join(reportDir, CAMPAIGN_STATE_FILE);
 
@@ -725,6 +860,18 @@ export async function runCampaign(
     `--chunk-minutes ${String(chunkMinutes)}`,
     ...(options.only === undefined ? [] : [`--only ${options.only}`]),
     ...(options.runs === undefined ? [] : [`--runs ${String(options.runs)}`]),
+    ...(options.workers === undefined
+      ? []
+      : [`--workers ${String(options.workers)}`]),
+    ...(options.cores === undefined
+      ? []
+      : [`--cores ${String(options.cores)}`]),
+    ...(options.maxBlocks === undefined
+      ? []
+      : [`--max-blocks ${String(options.maxBlocks)}`]),
+    ...(options.maxBatches === undefined
+      ? []
+      : [`--max-batches ${String(options.maxBatches)}`]),
     `--report-dir ${reportDir}`,
   ].join(" ");
   const budget =
@@ -817,6 +964,15 @@ export async function runCampaign(
     for (const definition of definitions) {
       refresh(definition.number);
     }
+    const settledBeforeInvocation = definitions.reduce((sum, definition) => {
+      const c = entryOf(definition.number).counts;
+      return sum + c.done + c.tooLong;
+    }, 0);
+    const settledSoFar = (): number =>
+      definitions.reduce((sum, definition) => {
+        const c = entryOf(definition.number).counts;
+        return sum + c.done + c.tooLong;
+      }, 0) - settledBeforeInvocation;
     writeJournal(stateFile, journal);
 
     while (halt === null) {
@@ -843,6 +999,36 @@ export async function runCampaign(
                 code: EXIT.cellFailed,
                 reason: `${failed.length === 1 ? "1 cell is" : `${String(failed.length)} cells are`} still failed after ${failed.length === 1 ? "it was" : "they were"} tried once more: ${named(failed)}`,
               };
+        break;
+      }
+      if (
+        options.maxBlocks !== undefined &&
+        settledSoFar() >= options.maxBlocks
+      ) {
+        const remaining = definitions.reduce(
+          (sum, definition) =>
+            sum + entryOf(definition.number).counts.remaining,
+          0,
+        );
+        halt = {
+          code: EXIT.budgetSpent,
+          reason: `${remaining} ${remaining === 1 ? "cell remains" : "cells remain"} and the block budget of ${String(options.maxBlocks)} is spent; run the command again and it takes up where it stopped`,
+        };
+        break;
+      }
+      if (
+        options.maxBatches !== undefined &&
+        chunksRan.length >= options.maxBatches
+      ) {
+        const remaining = definitions.reduce(
+          (sum, definition) =>
+            sum + entryOf(definition.number).counts.remaining,
+          0,
+        );
+        halt = {
+          code: EXIT.budgetSpent,
+          reason: `${remaining} ${remaining === 1 ? "cell remains" : "cells remain"} and the batch budget of ${String(options.maxBatches)} is spent; run the command again and it takes up where it stopped`,
+        };
         break;
       }
       if (budgetMs !== null && now() - beganAt >= budgetMs) {
@@ -880,6 +1066,10 @@ export async function runCampaign(
       }
       const chunk = entryOf(experiment).chunks.length + 1;
       const remeasure = remeasureFor(experiment);
+      const remainingBlocks =
+        options.maxBlocks === undefined
+          ? undefined
+          : Math.max(1, options.maxBlocks - settledSoFar());
       const args = chunkArguments({
         experiment,
         chunkMinutes,
@@ -888,6 +1078,7 @@ export async function runCampaign(
         remeasure,
         maxLoad: options.maxLoad,
         runs: options.runs,
+        maxBlocks: remainingBlocks,
         reportDir,
       });
       if (remeasure !== undefined) {

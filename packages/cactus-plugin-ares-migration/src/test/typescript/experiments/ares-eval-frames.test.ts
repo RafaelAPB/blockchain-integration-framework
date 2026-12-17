@@ -780,7 +780,10 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
       ).toBe(true);
       expect(index).toContain(`| ${frame} | (${letter}) ${slug} |`);
     }
-    expect(readdirSync(data)).toHaveLength(PANELS.length);
+    const coreFiles = readdirSync(data).filter(
+      (name) => !/^cost-[g-k]-/.test(name),
+    );
+    expect(coreFiles).toHaveLength(PANELS.length);
     // The warm-ups are never drawn, and no cell pools with another asset.
     expect(index).toContain(
       `${CELLS.length} blocks, ${runRows().length - CELLS.length} runs.`,

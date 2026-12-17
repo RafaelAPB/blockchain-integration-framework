@@ -105,9 +105,24 @@ export function startChild(spec: ChildSpec): Child {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const argv = [...spec.prefix, ...spec.args];
+  const mergedEnv: Record<string, string | undefined> = {
+    ...process.env,
+    ...spec.env,
+  };
+  if (
+    spec.command === "node" &&
+    !(mergedEnv.NODE_OPTIONS ?? "").includes("--max-old-space-size=")
+  ) {
+    mergedEnv.NODE_OPTIONS = [
+      mergedEnv.NODE_OPTIONS,
+      "--max-old-space-size=8192",
+    ]
+      .filter((part): part is string => Boolean(part && part.trim() !== ""))
+      .join(" ");
+  }
   const child = spawn(spec.command, argv, {
     cwd: spec.cwd,
-    env: { ...process.env, ...spec.env },
+    env: mergedEnv,
     stdio: STDIO,
   });
   let settled = false;

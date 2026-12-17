@@ -132,6 +132,7 @@ PHASES: tuple[Band, ...] = (
     Band("agree", "Agreement", ("agreeMs",), EDGE, "o"),
     Band("extract", "Extraction", ("extractMs",), EDGE, "s", SLASH),
     Band("closure", "Closure", ("closureMs",), EDGE, "h", UPRIGHT),
+    Band("view-check", "view check", ("viewCheckMs",), EDGE, "p", "//.."),
     Band("consolidate", "Consolidation", ("consolidateMs",), EDGE, "^", BACKSLASH),
     Band(
         "endorse",
@@ -146,20 +147,24 @@ PHASES: tuple[Band, ...] = (
     Band("verification", "Verification", ("verificationMs",), EDGE, "d", "xx.."),
     Band("approve", "Approvals", ("approveMs",), EDGE, "P", PLUS),
     Band("commit", "Commit", ("commitMs",), EDGE, "X", LARGE_RINGS),
-    Band("other", "Other", ("migrationOtherMs",), EDGE, "*", RINGS),
-    Band("outside", "Outside the phases", (), EDGE, "<", DOTS),
+    Band("decommission", "decommissioning", ("decommissionMs",), EDGE, "H", ".."),
+    Band("other", "the rest of the phase", ("migrationOtherMs",), EDGE, "*", RINGS),
+    Band("outside", "post-migration", (), EDGE, "<", DOTS),
 )
 
 # The entry points of the escrow whose gas a run leaves on the target, from
-# the bottom of a stack to its top. A run stages one way, by its level: one
-# entry per transaction at packed, one block at digest and at packed digest.
-# Staging, approvals and commit are named as the phases that time their
-# calls, and take their shape: they read alike in a latency and in a gas.
-# The claims of the users come after a committed run at packed digest, apart
-# from its timed window.
+# the bottom of a stack to its top. Every granularity stores batches via
+# storeBatch (and legacy Campaign-1 reports used gasStage / gasStageBatch).
 ENTRY_POINTS: tuple[Band, ...] = (
     Band("prepare", "Prepare", ("gasPrepare",), EDGE),
-    Band("stage", "Staging", ("gasStage", "gasStageBatch"), EDGE, "s", SLASH),
+    Band(
+        "stage",
+        "Staging",
+        ("gasStoreBatch", "gasStage", "gasStageBatch"),
+        EDGE,
+        "s",
+        SLASH,
+    ),
     Band("approve", "Approvals", ("gasApprove",), EDGE, "^", PLUS),
     Band("commit", "Commit", ("gasCommit",), EDGE, "D", LARGE_RINGS),
     Band("claim", "Claims", ("claimGasTotal",), EDGE, "v", UPRIGHT),
@@ -209,7 +214,7 @@ ASSET_LABEL = {"token": "migration tokens", "oracle": "SATP oracle"}
 
 # The ledgers in the order the runner takes them.
 LEDGER_ORDER = ("simulated", "node")
-LEDGER_LABEL = {"simulated": "simulated pair", "node": "local node"}
+LEDGER_LABEL = {"simulated": "EVM–Fabric", "node": "EVM–EVM"}
 
 # The violations of the exit experiment by their id in the catalogue, in the
 # order of the catalogue (experiments.ts). The rows of the exit panel follow
@@ -232,6 +237,15 @@ FAULT_ORDER = (
     "silent-view",
     "silent-prepare",
     "silent-approve",
+    "duplicate-key-view",
+    "unequal-view",
+    "incomplete-consolidated-view",
+    "primary-writer-takeover",
+    "partial-block-prestage",
+    "silent-leader",
+    "silent-leader/at-agreement",
+    "silent-leader/at-closure",
+    "expired-global-timeout",
 )
 
 # What the catalogue prescribes for a fault, and what a run ended in.
@@ -270,7 +284,13 @@ PALETTE = Palette(
     level_markers={"full": "d", "packed": "o", "digest": "s", "packed-digest": "^"},
     ledger_lines={"simulated": "-", "node": "--"},
     ledger_widths={"simulated": 1.3, "node": 1.7},
-    baseline=Band("baseline", "Single-operator baseline", ("baselineLatencyMs",), GREY, "s"),
+    baseline=Band(
+        "baseline",
+        "single operator on EVM–EVM (baseline)",
+        ("baselineLatencyMs",),
+        GREY,
+        "s",
+    ),
     guides={"red": RED, "gold": GOLD, "green": MAUVE},
 )
 

@@ -37,7 +37,11 @@ import {
   nodeAccount,
 } from "../scenarios/eval-node-scenario";
 import { JsonRpcKvStore } from "../../../../main/typescript/ledgers/evm/json-rpc-kv-store";
-import { plainStoreCreationCode } from "../../utils/local-evm-node";
+import { JsonRpcMigrationToken } from "../../../../main/typescript/ledgers/evm/json-rpc-capable";
+import {
+  contractCreationCode,
+  plainStoreCreationCode,
+} from "../../utils/local-evm-node";
 
 /** The outcome of a run that committed: a baseline is taken after a run, never without one. */
 type CommittedRun = Extract<AresRunOutcome, { status: "committed" }>;
@@ -61,6 +65,10 @@ export interface EvalBaselineResult {
    * key for key and value for value, and wrote no other key.
    */
   readonly finalStateEqualsScope: boolean;
+  /** Native ERC-20 single-operator mint baseline latency (ms), when `ASSET=token`. */
+  readonly tokenLatencyMs?: number;
+  /** Native ERC-20 single-operator mint baseline total gas, when `ASSET=token`. */
+  readonly tokenGasTotal?: number;
 }
 
 /**
@@ -161,6 +169,54 @@ export async function measureNodeBaseline(
   const finalStateEqualsScope =
     receipts.length === keys.length &&
     keys.every((key, index) => served[index] === scope[key]);
+
+  // Native ERC-20 baseline series (Part G): when migrating tokens on a local
+  // node, measure direct single-operator `mint(holder, balance)` onto fresh
+  // target ERC-20 contracts without an escrow.
+  let tokenLatencyMs: number | undefined;
+  let tokenGasTotal: number | undefined;
+  if (scenario.token !== null) {
+    try {
+      const tokenCode = contractCreationCode("AresMigrationToken");
+      const writer = nodeAccount("writer");
+      const targetTokens: JsonRpcMigrationToken[] = [];
+      for (let i = 0; i < scenario.token.tokens.length; i += 1) {
+        const deployed = await JsonRpcMigrationToken.deploy(
+          {
+            ledgerId: scenario.target.ledgerId,
+            url: facade.url,
+            chainId: facade.chainId,
+            deployer: writer,
+            issuer: writer,
+            probeRecipient: nodeAccount("issuer").address,
+            receiptWaiting,
+          },
+          tokenCode,
+        );
+        targetTokens.push(deployed.token);
+      }
+      const tokenStartNs = process.hrtime.bigint();
+      let mintedGas = 0;
+      for (let tIdx = 0; tIdx < scenario.token.tokens.length; tIdx += 1) {
+        const srcToken = scenario.token.tokens[tIdx];
+        const dstToken = targetTokens[tIdx];
+        for (const holder of srcToken.holders) {
+          const mintReceipt = await dstToken.mint(
+            holder.address,
+            holder.balance,
+          );
+          mintedGas += Number(mintReceipt.gasUsed);
+        }
+      }
+      tokenLatencyMs =
+        Number(process.hrtime.bigint() - tokenStartNs) / 1_000_000;
+      tokenGasTotal = mintedGas;
+    } catch {
+      // Leave optional native ERC-20 baseline omitted when mock RPC nodes
+      // in unit tests serve only AresPlainStore selectors.
+    }
+  }
+
   return {
     latencyMs,
     entries: state.size,
@@ -170,5 +226,7 @@ export async function measureNodeBaseline(
       0,
     ),
     finalStateEqualsScope,
+    ...(tokenLatencyMs === undefined ? {} : { tokenLatencyMs }),
+    ...(tokenGasTotal === undefined ? {} : { tokenGasTotal }),
   };
 }

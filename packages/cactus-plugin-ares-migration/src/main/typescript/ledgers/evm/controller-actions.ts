@@ -31,6 +31,12 @@ const memberPreparedTopic = bytesToHex(
   ]),
 );
 
+const committedTopic = bytesToHex(
+  keccak256Hashing.keccak256([
+    Buffer.from("Committed(bytes32,bytes32,address[],uint256)"),
+  ]),
+);
+
 function count(value: bigint): number {
   if (value > BigInt(Number.MAX_SAFE_INTEGER))
     throw new JsonRpcError("Escrow count exceeds the safe integer range");
@@ -115,14 +121,33 @@ async function pinEscrow(rpc: JsonRpcClient, address: string) {
     phase: EscrowPhaseOnChain,
   ): Promise<IControllerCommit["commit"]> => {
     if (phase !== "COMMITTED") return null;
-    const record = decodeCommitRecord(
-      await view(ESCROW_SIGNATURES.commitRecord),
-    );
+    const [recordBytes, commitLogs] = await Promise.all([
+      view(ESCROW_SIGNATURES.commitRecord),
+      rpc
+        .call<unknown>("eth_getLogs", [
+          {
+            address,
+            topics: [committedTopic],
+            fromBlock: "0x0",
+            toBlock: tag,
+          },
+        ])
+        .catch(() => []),
+    ]);
+    const record = decodeCommitRecord(recordBytes);
+    let commitHeight: number | undefined;
+    if (Array.isArray(commitLogs) && commitLogs.length === 1) {
+      const log = commitLogs[0] as Record<string, unknown> | null;
+      if (log?.removed === false && log.blockNumber !== undefined) {
+        commitHeight = count(quantityOf(log.blockNumber, "commit block"));
+      }
+    }
     return {
       cStar: bytesToHex(record.cStar),
       dStar: bytesToHex(record.dStar),
       approvers: record.approvers,
       transactionCount: count(record.transactionCount),
+      ...(commitHeight === undefined ? {} : { commitHeight }),
     };
   };
   const confirmBlock = async () => {

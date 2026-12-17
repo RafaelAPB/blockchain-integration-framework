@@ -56,16 +56,23 @@
 
 import {
   AresConfig,
+  AresTimeouts,
   IMigrationInvitation,
+  ITargetKeyBinding,
   MigrationGranularity,
   RunBudgets,
   digestConfig,
   configuredGranularityOf,
   endorsedNotaryKey,
   runBudgetsOf,
+  timeoutsOf,
   validateAresConfig,
 } from "./ares-cfg";
-import { evaluateB1Bindings } from "../evidence/judge-bindings";
+import {
+  bindTargetKey,
+  evaluateB1Bindings,
+  migrationInvitation,
+} from "../evidence/judge-bindings";
 import { planGeneratorCodeDigest } from "./code-digests";
 import {
   Endorsement,
@@ -85,9 +92,9 @@ import {
   SourceDecommission,
   ViewRejectionReason,
   ViewAcceptance,
-  acceptSignedView,
   canonicalViewOrder,
   validateSignedViewStructure,
+  verifyViewTimed,
   viewEntriesRoot,
   viewHeaderDigest,
 } from "../views/ledger-reader";
@@ -103,6 +110,7 @@ import {
   ConsolidatedView,
   MergeAbortedError,
   mergeViews,
+  missingOwnViewKeys,
 } from "../views/merge";
 import {
   AgreementSignature,
@@ -130,9 +138,12 @@ import {
   AresPlanError,
   MigrationPlan,
   PlanLayer,
+  StagingUnit,
   buildPlanWithDigest,
   checkpointDigest,
+  singleEntryExceedsTargetLimits,
   stagingUnitsOf,
+  storeBatch as storeBatchOnTarget,
 } from "../migration/plan";
 import {
   PreparedPair,
@@ -201,6 +212,12 @@ export interface MemberRuntime {
   /** Locally provisioned invitation and trusted code pin, not fields read from the proposal. */
   readonly expectedInstance?: IMigrationInvitation;
   readonly expectedRuntimeCodeDigest?: string;
+  /** Target controller address (or async responder for step 1.2 dynamic Agreement). */
+  readonly targetControllerKey?:
+    | string
+    | ((
+        invitation: IMigrationInvitation,
+      ) => Promise<string | null> | string | null);
   readonly memberId: string;
   readonly keyPair: MemberKeyPair;
   /** The member's reader of the source state (typically itself). */
@@ -265,9 +282,14 @@ export type AresRunPhase =
   | "plan-endorsement"
   | "migration";
 
-/** Disjoint intervals within extraction (closure) or migration. Verification
+/** Disjoint intervals within extraction (closure, view-check) or migration. Verification
  * occurs once per executed member check, not once per approval collected. */
-export type AresRunSubphase = "closure" | "prepare" | "verification";
+export type AresRunSubphase =
+  | "closure"
+  | "view-check"
+  | "prepare"
+  | "verification"
+  | "decommission";
 
 /**
  * Typed progress events of a run, in emission order. Phase events bracket
@@ -450,10 +472,46 @@ export interface AresRunOptions {
   readonly operationLog?: OperationLog;
   /** Legacy compatibility assertion, not a source of notary authority. */
   readonly notaryPublicKey?: Uint8Array;
+  /** Dynamic step 1.3 deployment callback when targetKeyBindings are collected in step 1.2. */
+  readonly deployDynamicMigrator?: (
+    bindings: readonly ITargetKeyBinding[],
+    quorum: number,
+    globalTimeoutHeight: number,
+  ) => Promise<string>;
+  /** Fault-injection seam for step 2.9 (`V_i <= V*`): overrides the leader's proposed consolidated view. */
+  readonly consolidatedViewOverride?: ConsolidatedView;
+  /** Fault-injection seam for step 3.2 writer take-over after `delta_W`: primary stalls or pre-stages partial sub-blocks. */
+  readonly primaryWriterFault?: {
+    /** Number of staging units the primary submits before stalling on `delta_W`. */
+    readonly stallAfterUnits?: number;
+    /** Optional hook run before stalling (e.g. staging a smaller aligned sub-block). */
+    readonly onStall?: (
+      targetLedger: ITargetLedger,
+      cStarLabel: string,
+      dStarLabel: string,
+      plan: MigrationPlan,
+      nextUnit: StagingUnit,
+    ) => Promise<void>;
+  };
+  /** Optional parallel staging callers (`callers >= 1` for B7 multi-caller sweeps). */
+  readonly stagingCallers?: readonly string[];
+  /** When true, every caller in `stagingCallers` submits all batches without coordination (B7 duplicate-caller test). */
+  readonly duplicateStagingCallers?: boolean;
+  /** Default true; set false in raw batch-size sweeps to disable automatic aligned-half splitting. */
+  readonly allowBatchHalving?: boolean;
+  /** Fault-injection seam for silent-leader member timeouts (`delta_A` at config/agreement, `delta_E` at closure). */
+  readonly leaderFault?:
+    | "silent-at-config"
+    | "silent-at-agreement"
+    | "silent-at-closure";
+  /** Optional frozen source capabilities to unfreeze ONLY if `delta_G` expires without a commit (A2 rule 6). */
+  readonly unfreezeSourcesOnGlobalTimeout?: () => Promise<void>;
+  /** Independent post-run evidence read timeout (ms), decoupled from protocol `delta_*`. */
+  readonly evidenceTimeoutMs?: number;
 }
 
-export type { RunBudgets } from "./ares-cfg";
-export { DEFAULT_RUN_BUDGETS } from "./ares-cfg";
+export type { AresTimeouts, RunBudgets } from "./ares-cfg";
+export { DEFAULT_RUN_BUDGETS, DEFAULT_TIMEOUT_PARAMETERS } from "./ares-cfg";
 
 /**
  * The deadline of a round. It starts with the round's first call, and each
@@ -558,6 +616,15 @@ type LateAnswer = Omit<LateAnswerOperation, keyof OperationBase | "kind">;
  */
 export type AbortPhase = "agreement" | "consolidation" | "migration";
 
+export interface AresRunTimings {
+  /** Per-member duration (ms) of `extractView` (steps 2.1–2.5). */
+  readonly memberExtractMs: Readonly<Record<string, number>>;
+  /** Total mandatory `verifyView` duration (ms) across opened headers. */
+  readonly mandatoryViewCheckMs: number;
+  /** Total tunable (`viewCheck="equal"`) duration (ms) across opened headers. */
+  readonly furtherViewCheckMs: number;
+}
+
 export type AresRunOutcome =
   | {
       readonly status: "committed";
@@ -576,6 +643,7 @@ export type AresRunOutcome =
       readonly sourceDecommission: SourceDecommission | null;
       /** How much of each migrated record the escrow stores (the configuration's migration granularity). */
       readonly migrationGranularity: MigrationGranularity;
+      readonly timings?: AresRunTimings;
     }
   | {
       readonly status: "aborted";
@@ -592,6 +660,7 @@ export type AresRunOutcome =
       readonly stateMachines: readonly MemberStateMachine[];
       /** How much of each migrated record the escrow stores (the configuration's migration granularity). */
       readonly migrationGranularity: MigrationGranularity;
+      readonly timings?: AresRunTimings;
     };
 
 interface AbortDraft {
@@ -628,8 +697,8 @@ class EscrowRefused extends Error {
  * the run with an evidence record.
  */
 export class AresMigrationRun {
-  private readonly config: AresConfig;
-  private readonly cfgDigest: string;
+  private config: AresConfig;
+  private cfgDigest: string;
   // The members as the run drives them: each with the reader the run
   // gave a budget to.
   private members: readonly MemberRuntime[];
@@ -641,12 +710,14 @@ export class AresMigrationRun {
   private readonly targetLedger: ITargetLedger;
   private readonly rounds: QuorumRoundPolicy;
   private readonly budgets: Readonly<RunBudgets>;
+  private readonly timeouts: Readonly<AresTimeouts>;
   // The rounds' deadlines, and the phase the run is in: a ledger that does
   // not answer is named with the phase it was called in.
+  private readonly agreementBudget: RoundBudget;
   private readonly extractionBudget: RoundBudget;
   private readonly prepareBudget: RoundBudget;
   private readonly approvalBudget: RoundBudget;
-  private readonly stagingBudget: RoundBudget;
+  private stagingBudget: RoundBudget;
   private currentPhase: AresRunPhase = "agreement";
   // The ports as given, for the evidence and the snapshots: once the
   // outcome is decided nothing waits on a budget any more.
@@ -655,6 +726,7 @@ export class AresMigrationRun {
   private readonly runLog: IRunLog;
   private readonly viewTransport: IViewTransport;
   private readonly viewOpenings: IViewOpening[] = [];
+  private readonly ownViews = new Map<string, SignedView>();
   /**
    * The members of the agreement record: those whose endorsement of the
    * configuration verifies. They are the committee of the run: every quorum
@@ -677,6 +749,17 @@ export class AresMigrationRun {
   private readonly trace: TraceEvent[] = [];
   private readonly roundStatements: SignedRoundStatement[] = [];
   private readonly sourceProofs = new Map<string, ISourceProof>();
+  private readonly memberExtractionMs = new Map<string, number>();
+  private mandatoryViewCheckMs = 0;
+  private furtherViewCheckMs = 0;
+
+  private currentTimings(): AresRunTimings {
+    return {
+      memberExtractMs: Object.fromEntries(this.memberExtractionMs),
+      mandatoryViewCheckMs: this.mandatoryViewCheckMs,
+      furtherViewCheckMs: this.furtherViewCheckMs,
+    };
+  }
 
   private attestRound(memberId: string, message: JudgeRoundMessage): void {
     this.roundStatements.push({
@@ -743,30 +826,50 @@ export class AresMigrationRun {
     const config = { ...options.config };
     Object.setPrototypeOf(config, Object.getPrototypeOf(options.config));
     this.budgets = runBudgetsOf(config);
+    this.timeouts = timeoutsOf(config);
     config.budgets = this.budgets;
     this.config = Object.freeze(config);
     this.cfgDigest = digestConfig(this.config);
     this.members = options.members;
     this.keyring = options.pubKeyring;
+    const hasExplicitTimeouts = options.config.timeouts !== undefined;
+    this.agreementBudget = new RoundBudget(
+      this.timeouts.deltaAMs,
+      Math.min(this.budgets.portCallMs, this.timeouts.deltaAMs),
+      hasExplicitTimeouts
+        ? "agreement timeout deltaAMs"
+        : "agreement round's budget roundMs",
+    );
     this.extractionBudget = new RoundBudget(
-      this.budgets.roundMs,
-      this.budgets.portCallMs,
-      "extraction round's budget roundMs",
+      this.timeouts.deltaEMs,
+      Math.min(this.budgets.portCallMs, this.timeouts.deltaEMs),
+      hasExplicitTimeouts
+        ? "extraction timeout deltaEMs"
+        : "extraction round's budget roundMs",
     );
     this.prepareBudget = new RoundBudget(
-      this.budgets.roundMs,
-      this.budgets.portCallMs,
-      "preparing round's budget roundMs",
+      this.timeouts.deltaMMs,
+      Math.min(this.budgets.portCallMs, this.timeouts.deltaMMs),
+      hasExplicitTimeouts
+        ? "preparing timeout deltaMMs"
+        : "preparing round's budget roundMs",
     );
     this.approvalBudget = new RoundBudget(
-      this.budgets.roundMs,
-      this.budgets.portCallMs,
-      "approval round's budget roundMs",
+      this.timeouts.deltaMMs,
+      Math.min(this.budgets.portCallMs, this.timeouts.deltaMMs),
+      hasExplicitTimeouts
+        ? "approval timeout deltaMMs"
+        : "approval round's budget roundMs",
     );
+    const stagingWindowMs = hasExplicitTimeouts
+      ? this.timeouts.deltaWMs
+      : this.budgets.stagingMs;
     this.stagingBudget = new RoundBudget(
-      this.budgets.stagingMs,
-      this.budgets.portCallMs,
-      "staging budget stagingMs",
+      stagingWindowMs,
+      Math.min(this.budgets.portCallMs, stagingWindowMs),
+      hasExplicitTimeouts
+        ? "staging window deltaWMs"
+        : "staging budget stagingMs",
     );
     // Every port call of the protocol goes through a budget.
     this.evidenceAnchor = options.sourceAnchor;
@@ -824,221 +927,50 @@ export class AresMigrationRun {
     this.validateRuntimeOrThrow();
     const leaderId = this.config.committee[0];
 
-    // ---- Protocol Agreement -------------------------------------------------
+    // ---- Protocol 1: Agreement (createConfiguration + agree) ----------------
     this.currentPhase = "agreement";
     this.emitEvent({ type: "phase-started", phase: "agreement" });
-    const returns = this.config.targetKeyBindings;
-    if (
-      !Array.isArray(returns) ||
-      returns.length < this.config.endorsementQuorumSize
-    ) {
-      // No eligible CREATE can have this threshold. Do not send it.
-      this.migratorUnavailable = true;
-      return this.abort({
-        phase: "agreement",
-        reason: "insufficient returned bindings",
-        detail: "fewer target key bindings than the invited committee's quorum",
-        keys: [],
-      });
+    const createCfgAbort = await this.createConfiguration();
+    if (createCfgAbort !== null) {
+      return this.abort(createCfgAbort);
     }
-    try {
-      await this.targetLedger.deployMigrator?.();
-    } catch (error) {
-      this.migratorUnavailable = true;
-      if (error instanceof BudgetExceeded) return this.abort(error.draft);
-      return this.abort({
-        phase: "agreement",
-        reason: "migrator-deployment-failed",
-        detail: error instanceof Error ? error.message : String(error),
-        keys: [],
-      });
+    const agreeAbort = await this.agree();
+    if (agreeAbort !== null) {
+      return this.abort(agreeAbort);
     }
-    const configEndorsements = await this.collectConfigEndorsements();
-    const agreementAbort = this.checkQuorum(
-      "agreement",
-      this.cfgDigest,
-      configEndorsements,
-      "insufficient valid config endorsements",
-      this.rounds.configEndorsers ?? this.config.committee,
-      this.config.committee,
-    );
-    if (agreementAbort !== null) {
-      return this.abort(agreementAbort);
-    }
-    // The first of the committee signs the agreement record and drives
-    // Migration. A leader outside the record agreed to no configuration of
-    // this run: it stays Idle like any other member outside it, and the run
-    // cannot stand on what it would have to sign.
-    if (!this.agreementMembers.includes(leaderId)) {
-      return this.abort({
-        phase: "agreement",
-        reason: "leader-outside-agreement",
-        detail: `the leader ${leaderId} is not in the agreement record: its endorsement of the configuration does not verify, and the first of the committee signs the record and drives the migration`,
-        keys: [],
-        members: [leaderId],
-      });
-    }
-    // The committee is agreed: the leader signs its record, (cfg, P), and
-    // the record opens the run's log.
-    const agreementSignature = signDigestHex(
-      agreementRecordDigest(this.cfgDigest, configEndorsements),
-      this.memberOf(leaderId).keyPair.privateKey,
-    );
-    this.runLog.publishAgreement({
-      config: this.config,
-      cfgDigest: this.cfgDigest,
-      endorsements: configEndorsements,
-      leaderId,
-      signature: agreementSignature,
-    });
-    this.produced.agreement = { leaderId, signature: agreementSignature };
-    await this.emitInvariantSnapshot();
-    this.traceEvent(
-      leaderId,
-      "sign",
-      this.cfgDigest,
-      "consortium formed; P collected",
-    );
     this.emitEvent({ type: "phase-finished", phase: "agreement" });
 
-    // ---- Protocol Initialization: extraction ------------------------------
+    // ---- Protocol 2: Extraction (extractView + consolidateViews + endorse) --
     this.currentPhase = "extraction";
     this.emitEvent({ type: "phase-started", phase: "extraction" });
-    const extractionAbort = await this.extractAndPublishViews();
+    const extractionAbort = await this.extractView();
     if (extractionAbort !== null) {
       return this.abort(extractionAbort);
     }
     await this.emitInvariantSnapshot();
     this.emitEvent({ type: "phase-finished", phase: "extraction" });
 
-    // ---- Protocol Initialization: consolidation of the log's views --------
     this.currentPhase = "consolidation";
     this.emitEvent({ type: "phase-started", phase: "consolidation" });
-    const accepted = await this.acceptLogViews();
-    this.produced.acceptedViews = [...accepted.acceptedViews];
-    if (accepted.outcome !== null) {
-      return this.abort(accepted.outcome);
+    const consolidated = await this.consolidateViews();
+    if (consolidated.outcome !== null) {
+      return this.abort(consolidated.outcome);
     }
-    const acceptedViews = accepted.acceptedViews;
-    const consolidation = this.consolidate(acceptedViews);
-    this.produced.endorsedDecisions = [...consolidation.endorsedDecisions];
-    this.produced.failedDecisions = [...consolidation.failedDecisions];
-    if (consolidation.outcome !== null) {
-      return this.abort(consolidation.outcome);
-    }
-    const viewStar = consolidation.consolidatedView;
+    const viewStar = consolidated.consolidatedView;
     const cStar = viewStar.digest;
     this.produced.consolidatedView = viewStar;
     this.produced.cStarDigest = cStar;
     await this.emitInvariantSnapshot();
     this.emitEvent({ type: "phase-finished", phase: "consolidation" });
 
-    // ---- Protocol Initialization: endorsement of c* -----------------------
-    this.currentPhase = "c-star-endorsement";
-    this.emitEvent({ type: "phase-started", phase: "c-star-endorsement" });
-    const cStarEndorsements = this.collectCStarEndorsements(cStar);
-    this.produced.cStarEndorsements = [...cStarEndorsements];
-    this.publish(leaderId, {
-      kind: "c-star",
-      digest: cStar,
-      endorsements: cStarEndorsements,
-    });
-    const cStarAbort = this.checkQuorum(
-      "consolidation",
-      cStar,
-      cStarEndorsements,
-      "insufficient valid endorsements of c*",
-      this.membersIn(MemberPhase.Consolidating),
-      this.agreementMembers,
-    );
-    if (cStarAbort !== null) {
-      return this.abort(cStarAbort);
+    const endorsed = await this.endorse(viewStar, cStar);
+    if (endorsed.abort !== null) {
+      return this.abort(endorsed.abort);
     }
-    await this.emitInvariantSnapshot();
-    this.emitEvent({ type: "phase-finished", phase: "c-star-endorsement" });
+    const { dStar, cStarValid, dStarValid } = endorsed;
 
-    // ---- Protocol Initialization: the plan and its endorsement ------------
-    this.currentPhase = "plan-endorsement";
-    this.emitEvent({ type: "phase-started", phase: "plan-endorsement" });
-    let plan: MigrationPlan;
-    try {
-      plan = buildPlanWithDigest(viewStar, this.config);
-    } catch (error) {
-      if (error instanceof AresPlanError) {
-        return this.abort({
-          phase: "consolidation",
-          reason: "plan-failed",
-          detail: error.message,
-          keys: [],
-        });
-      }
-      throw error;
-    }
-    this.produced.plan = plan;
-    const dStar = digestOfEscrowLabel(plan.tree.root);
-    this.produced.dStarDigest = dStar;
-    const dStarEndorsements = this.collectDStarEndorsements(dStar);
-    this.produced.dStarEndorsements = [...dStarEndorsements];
-    this.publish(leaderId, {
-      kind: "d-star",
-      digest: dStar,
-      endorsements: dStarEndorsements,
-    });
-    const dStarRound = this.evaluateRound(
-      dStar,
-      dStarEndorsements,
-      this.agreementMembers,
-    );
-    if (!dStarRound.quorumMet) {
-      const offered = new Set(
-        this.roundStatements.flatMap((s) =>
-          s.round === "d-star" && s.digest !== dStar ? [s.digest] : [],
-        ),
-      );
-      for (const other of offered) {
-        const foreign = this.evaluateRound(
-          other,
-          dStarEndorsements,
-          this.agreementMembers,
-        );
-        if (foreign.quorumMet) {
-          const signers = new Set(foreign.valid.map((e) => e.memberId));
-          for (const memberId of this.agreementMembers) {
-            if (!signers.has(memberId)) {
-              this.complain(memberId, "endorsed-digest", {
-                expected: dStar,
-                observed: other,
-              });
-            }
-          }
-          break;
-        }
-      }
-      const missing = this.withholding(
-        this.membersIn(MemberPhase.Consolidating),
-        dStarRound,
-      );
-      return this.abort({
-        phase: "consolidation",
-        reason: "insufficient valid endorsements of d*",
-        detail: this.quorumDetail(dStarRound),
-        keys: [],
-        members: missing,
-        waitedFor: missing,
-      });
-    }
-    await this.emitInvariantSnapshot();
-    this.emitEvent({
-      type: "plan-endorsed",
-      dStarDigest: dStar,
-      leafCount: plan.tree.leafCount,
-      depth: plan.tree.depth,
-      endorsementCount: dStarRound.valid.length,
-    });
-    this.emitEvent({ type: "phase-finished", phase: "plan-endorsement" });
-
-    // ---- Protocol Migration ---------------------------------------------------
-    // A member moves to migrating only with E* and with E_d (I5):
+    // ---- Protocol 3: Migration Run (bindPlan, storeBatch, confirmDelivery, finalizePlan, decommissionSource)
+    // A member moves to migrating only with E* and with E_d (I4):
     // both rounds reached Q_e above.
     this.currentPhase = "migration";
     this.emitEvent({ type: "phase-started", phase: "migration" });
@@ -1047,20 +979,11 @@ export class AresMigrationRun {
       leaderId,
       "adopt",
       dStar,
-      "members adopt (view*, c*, P*, d*, E_d)",
+      "members adopt (view*, H(V*), P*, P_root, E_d)",
     );
     let migration: MigrationOutcome;
     try {
-      // The commit record carries the endorsements that verify (E* and
-      // E_d, I5); an endorsement that does not verify stays in the
-      // evidence, where the verifier records it against nobody.
-      migration = await this.migrate(
-        cStar,
-        dStar,
-        this.evaluateRound(cStar, cStarEndorsements, this.agreementMembers)
-          .valid,
-        dStarRound.valid,
-      );
+      migration = await this.runMigration(cStar, dStar, cStarValid, dStarValid);
     } catch (error) {
       // A refusal of the escrow fails closed into an evidence-producing
       // abort that names the refusal. Any other port exception is not a
@@ -1092,10 +1015,245 @@ export class AresMigrationRun {
       stateMachines: this.stateMachines,
       sourceDecommission: migration.sourceDecommission,
       migrationGranularity: configuredGranularityOf(this.config),
+      timings: this.currentTimings(),
     };
   }
 
-  // ---- Agreement --------------------------------------------------------------
+  // ---- Protocol 1: Agreement (createConfiguration, agree) ---------------------
+
+  /**
+   * Protocol 1, steps 1.1–1.4 (`createConfiguration`):
+   * Sends the invitation `(instance, Q, delta_A)`, collects bound keys within
+   * `delta_W`, deploys the migrator (`deployMigrator`), and distributes the
+   * configuration. If a silent leader fails to deliver the configuration
+   * within `delta_A`, waiting members abort naming `"leader"`.
+   */
+  private async createConfiguration(): Promise<AbortDraft | null> {
+    const leaderId = this.config.committee[0];
+    let returns = this.config.targetKeyBindings;
+    // Dynamic steps 1.1-1.4 when targetKeyBindings are collected at runtime.
+    if (
+      returns === undefined &&
+      this.members.some((m) => m.targetControllerKey !== undefined)
+    ) {
+      const invitation = migrationInvitation({
+        ...this.config,
+        migratorAddress: undefined,
+        deltaAMs: this.timeouts.deltaAMs,
+      });
+      const collectionWindow = new RoundBudget(
+        Math.min(this.timeouts.deltaWMs, this.timeouts.deltaAMs),
+        Math.min(
+          this.budgets.portCallMs,
+          this.timeouts.deltaWMs,
+          this.timeouts.deltaAMs,
+        ),
+        "agreement key-collection window deltaWMs",
+      );
+      const collected: ITargetKeyBinding[] = [];
+      for (const member of this.members) {
+        const provider = member.targetControllerKey;
+        if (provider === undefined) {
+          continue;
+        }
+        const budget = collectionWindow.next;
+        if (budget.spent === true) {
+          break;
+        }
+        try {
+          const targetKey =
+            typeof provider === "function"
+              ? await this.withinBudget(
+                  async () => provider(invitation),
+                  budget,
+                  () =>
+                    this.expired(
+                      "member binding",
+                      "targetControllerKey",
+                      [member.memberId],
+                      budget,
+                    ),
+                )
+              : provider;
+          if (typeof targetKey === "string" && targetKey.length > 0) {
+            collected.push(
+              bindTargetKey(invitation, member.keyPair, targetKey),
+            );
+          }
+        } catch (error) {
+          if (error instanceof BudgetExceeded) {
+            continue;
+          }
+          throw error;
+        }
+      }
+      returns = collected;
+      if (returns.length >= this.config.endorsementQuorumSize) {
+        try {
+          const deployedAddress =
+            this.options.deployDynamicMigrator !== undefined
+              ? await this.options.deployDynamicMigrator(
+                  returns,
+                  this.config.endorsementQuorumSize,
+                  this.timeouts.deltaGHeight,
+                )
+              : (await this.targetLedger.deployMigrator?.(),
+                this.config.migratorAddress ??
+                  (await this.targetLedger.inspectMigrator()).migratorAddress);
+          const updated: AresConfig = {
+            ...this.config,
+            migratorAddress: deployedAddress,
+            targetKeyBindings: returns,
+          };
+          Object.setPrototypeOf(
+            updated,
+            Object.getPrototypeOf(this.options.config),
+          );
+          this.config = Object.freeze(updated);
+          this.cfgDigest = digestConfig(this.config);
+          this.runLog.bindExpectedConfig?.(this.config);
+          this.members = this.members.map((member) =>
+            member.expectedInstance !== undefined
+              ? member
+              : { ...member, expectedInstance: invitation },
+          );
+        } catch (error) {
+          this.migratorUnavailable = true;
+          if (error instanceof BudgetExceeded) return error.draft;
+          return {
+            phase: "agreement",
+            reason: "migrator-deployment-failed",
+            detail: error instanceof Error ? error.message : String(error),
+            keys: [],
+          };
+        }
+      }
+    } else if (
+      Array.isArray(returns) &&
+      returns.length >= this.config.endorsementQuorumSize
+    ) {
+      try {
+        await this.targetLedger.deployMigrator?.();
+      } catch (error) {
+        this.migratorUnavailable = true;
+        if (error instanceof BudgetExceeded) return error.draft;
+        return {
+          phase: "agreement",
+          reason: "migrator-deployment-failed",
+          detail: error instanceof Error ? error.message : String(error),
+          keys: [],
+        };
+      }
+    }
+    if (
+      !Array.isArray(returns) ||
+      returns.length < this.config.endorsementQuorumSize
+    ) {
+      // No eligible CREATE can have this threshold. Do not send it.
+      this.migratorUnavailable = true;
+      return {
+        phase: "agreement",
+        reason: "insufficient returned bindings",
+        detail: "fewer target key bindings than the invited committee's quorum",
+        keys: [],
+      };
+    }
+    // Step 1.4 member-side wait on leader for the configuration (`delta_A`).
+    if (this.options.leaderFault === "silent-at-config") {
+      for (const memberId of this.config.committee) {
+        if (memberId === leaderId) continue;
+        this.machineOf(memberId).transitionTo(MemberPhase.Invited);
+        this.abortSingleMember(
+          memberId,
+          "leader",
+          `leader ${leaderId} did not deliver the configuration within delta_A = ${this.timeouts.deltaAMs} ms`,
+          [],
+          [leaderId],
+        );
+      }
+      return {
+        phase: "agreement",
+        reason: "leader",
+        detail: `leader ${leaderId} did not deliver the configuration within delta_A = ${this.timeouts.deltaAMs} ms`,
+        keys: [],
+        members: [leaderId],
+        waitedFor: [leaderId],
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Protocol 1, steps 1.5–1.6 (`agree`):
+   * Members inspect the migrator (including `globalTimeoutHeight == delta_G`)
+   * and sign `digest(cfg)`; the leader collects signatures within `delta_W`
+   * and publishes the signed agreement record within `delta_A`.
+   */
+  private async agree(): Promise<AbortDraft | null> {
+    const leaderId = this.config.committee[0];
+    const configEndorsements = await this.collectConfigEndorsements();
+    const agreementAbort = this.checkQuorum(
+      "agreement",
+      this.cfgDigest,
+      configEndorsements,
+      "insufficient valid config endorsements",
+      this.rounds.configEndorsers ?? this.config.committee,
+      this.config.committee,
+    );
+    if (agreementAbort !== null) {
+      return agreementAbort;
+    }
+    if (!this.agreementMembers.includes(leaderId)) {
+      return {
+        phase: "agreement",
+        reason: "leader-outside-agreement",
+        detail: `the leader ${leaderId} is not in the agreement record: its endorsement of the configuration does not verify, and the first of the committee signs the record and drives the migration`,
+        keys: [],
+        members: [leaderId],
+      };
+    }
+    // Step 1.6 member-side wait on leader for the agreement record (`delta_A`).
+    if (this.options.leaderFault === "silent-at-agreement") {
+      for (const memberId of this.agreementMembers) {
+        if (memberId === leaderId) continue;
+        this.abortSingleMember(
+          memberId,
+          "leader",
+          `leader ${leaderId} did not publish the agreement record within delta_A = ${this.timeouts.deltaAMs} ms`,
+          [],
+          [leaderId],
+        );
+      }
+      return {
+        phase: "agreement",
+        reason: "leader",
+        detail: `leader ${leaderId} did not publish the agreement record within delta_A = ${this.timeouts.deltaAMs} ms`,
+        keys: [],
+        members: [leaderId],
+        waitedFor: [leaderId],
+      };
+    }
+    const agreementSignature = signDigestHex(
+      agreementRecordDigest(this.cfgDigest, configEndorsements),
+      this.memberOf(leaderId).keyPair.privateKey,
+    );
+    this.runLog.publishAgreement({
+      config: this.config,
+      cfgDigest: this.cfgDigest,
+      endorsements: configEndorsements,
+      leaderId,
+      signature: agreementSignature,
+    });
+    this.produced.agreement = { leaderId, signature: agreementSignature };
+    await this.emitInvariantSnapshot();
+    this.traceEvent(
+      leaderId,
+      "sign",
+      this.cfgDigest,
+      "consortium formed; P collected",
+    );
+    return null;
+  }
 
   /** Check the invitation and live deployment using this member's view,
    * without creating an endorsement (or signing a round statement). */
@@ -1269,7 +1427,13 @@ export class AresMigrationRun {
    * is absent or pending takes part in the rounds that follow, and its
    * missing view is on the record.
    */
-  private async extractAndPublishViews(): Promise<AbortDraft | null> {
+  /**
+   * Protocol 2, steps 2.1–2.5 (`extractView`):
+   * Each member of the committee waits until `delta_E` for confirmation depth
+   * past `cutoffHeight`, reads the committed root and states, publishes its
+   * signed header, and sends its view.
+   */
+  private async extractView(): Promise<AbortDraft | null> {
     const record = this.agreementMembers;
     this.openRound("extraction");
     let ended: RoundEnding = "members";
@@ -1285,13 +1449,18 @@ export class AresMigrationRun {
       const member = this.memberOf(memberId);
       machine.transitionTo(MemberPhase.Extracting);
       let view: SignedView;
+      const t0 = performance.now();
       try {
         view = await member.reader.extractView(this.config);
       } catch (error) {
         // A reader that did not answer in time is absent, and the round goes on.
         if (error instanceof BudgetExceeded) {
           this.recordAbsent(memberId, error.budget);
-          machine.transitionTo(MemberPhase.Consolidating);
+          if (this.options.config.timeouts !== undefined) {
+            this.abortSingleMember(memberId, "source", error.budget.name);
+          } else {
+            machine.transitionTo(MemberPhase.Consolidating);
+          }
           continue;
         }
         // A crashing reader is a crash fault: the run aborts with evidence
@@ -1306,8 +1475,10 @@ export class AresMigrationRun {
           members: [member.memberId],
         };
       }
+      this.ownViews.set(memberId, view);
       machine.transitionTo(MemberPhase.Consolidating);
       await this.publishExtractedView(view);
+      this.memberExtractionMs.set(memberId, performance.now() - t0);
     }
     if (this.openAttendance !== null) {
       this.closeRound(ended, []);
@@ -1322,6 +1493,9 @@ export class AresMigrationRun {
     }
     for (const view of this.options.injectedViews ?? []) {
       await this.publishExtractedView(view);
+    }
+    if (this.options.leaderFault === "silent-at-closure") {
+      return null;
     }
     this.emitEvent({ type: "subphase-started", phase: "closure" });
     try {
@@ -1403,9 +1577,68 @@ export class AresMigrationRun {
 
   // ---- Initialization: consolidation of the log's views ----------------------
 
-  /** Verify the leader's closed set, retrieve its openings off-log, and
-   * pass only intrinsically valid views to the deterministic merge. */
-  private async acceptLogViews(): Promise<{
+  /**
+   * Protocol 2, steps 2.6–2.8 (`consolidateViews`):
+   * Verifies the leader's closure record (aborting `"leader"` if the leader
+   * stayed silent past `delta_E`), opens and checks each listed view with
+   * `verifyView` (step 2.7), and merges accepted views with conflict
+   * decisions and scope coverage (step 2.8).
+   */
+  private async consolidateViews(): Promise<{
+    readonly outcome: AbortDraft | null;
+    readonly consolidatedView: ConsolidatedView;
+  }> {
+    const leaderId = this.leaderOf();
+    if (this.options.leaderFault === "silent-at-closure") {
+      for (const memberId of this.agreementMembers) {
+        if (memberId === leaderId) continue;
+        this.abortSingleMember(
+          memberId,
+          "leader",
+          `leader ${leaderId} did not publish the closure record within delta_E = ${this.timeouts.deltaEMs} ms`,
+          [],
+          [leaderId],
+        );
+      }
+      return {
+        outcome: {
+          phase: "consolidation",
+          reason: "leader",
+          detail: `leader ${leaderId} did not publish the closure record within delta_E = ${this.timeouts.deltaEMs} ms`,
+          keys: [],
+          members: [leaderId],
+          waitedFor: [leaderId],
+        },
+        consolidatedView: { entries: [], digest: "" },
+      };
+    }
+    const accepted = await this.openClosedViews();
+    this.produced.acceptedViews = [...accepted.acceptedViews];
+    if (accepted.outcome !== null) {
+      return {
+        outcome: accepted.outcome,
+        consolidatedView: { entries: [], digest: "" },
+      };
+    }
+    const merged = this.mergeAcceptedViews(accepted.acceptedViews);
+    this.produced.endorsedDecisions = [...merged.endorsedDecisions];
+    this.produced.failedDecisions = [...merged.failedDecisions];
+    if (merged.outcome !== null) {
+      return {
+        outcome: merged.outcome,
+        consolidatedView: { entries: [], digest: "" },
+      };
+    }
+    const viewStar =
+      this.options.consolidatedViewOverride ?? merged.consolidatedView;
+    return {
+      outcome: null,
+      consolidatedView: viewStar,
+    };
+  }
+
+  /** Opens the leader's closed header set and runs `verifyView` on each. */
+  private async openClosedViews(): Promise<{
     readonly acceptedViews: readonly SignedView[];
     /** Non-null when the log is incomplete and the run must abort. */
     readonly outcome: AbortDraft | null;
@@ -1543,13 +1776,7 @@ export class AresMigrationRun {
       ) {
         continue;
       }
-      const acceptance = acceptSignedView(
-        view,
-        this.config,
-        commitment,
-        this.keyring,
-        this.notaryPublicKey,
-      );
+      const acceptance = this.verifyView(view, commitment);
       if (
         !acceptance.accepted &&
         acceptance.reason === "view-opening-mismatch"
@@ -1577,7 +1804,7 @@ export class AresMigrationRun {
     return invalid;
   }
 
-  private consolidate(acceptedViews: readonly SignedView[]): {
+  private mergeAcceptedViews(acceptedViews: readonly SignedView[]): {
     /** Non-null when consolidation aborts the run. */
     readonly outcome: AbortDraft | null;
     readonly consolidatedView: ConsolidatedView;
@@ -1716,16 +1943,249 @@ export class AresMigrationRun {
     return offers;
   }
 
-  // ---- Initialization: the endorsement rounds ---------------------------------
+  /** Protocol 2, step 2.7 (`verifyView`): runs mandatory and tunable view checks, emitting the `view-check` subphase. */
+  private verifyView(
+    view: SignedView,
+    commitment: SourceLedgerCommitment,
+  ): ViewAcceptance {
+    const leaderOwn = this.ownViews.get(this.leaderOf());
+    const ownRoot =
+      leaderOwn !== undefined &&
+      leaderOwn.entries.length === this.config.scope.length
+        ? leaderOwn.header.viewRoot
+        : undefined;
+    this.emitEvent({ type: "subphase-started", phase: "view-check" });
+    try {
+      const timed = verifyViewTimed(
+        view,
+        this.config,
+        commitment,
+        this.keyring,
+        this.notaryPublicKey,
+        ownRoot,
+      );
+      this.mandatoryViewCheckMs += timed.mandatoryMs;
+      this.furtherViewCheckMs += timed.furtherCheckMs;
+      return timed.acceptance;
+    } finally {
+      this.emitEvent({ type: "subphase-finished", phase: "view-check" });
+    }
+  }
 
-  private collectCStarEndorsements(cStar: string): readonly Endorsement[] {
+  private abortSingleMember(
+    memberId: string,
+    cause: string,
+    detail: string,
+    keys: readonly string[] = [],
+    waitedFor: readonly string[] = [],
+  ): void {
+    const machine = this.machineOf(memberId);
+    if (!machine.isActive()) {
+      return;
+    }
+    const evidenceDigest = keccak256Hex({
+      memberId,
+      cause,
+      keys,
+    });
+    try {
+      this.publish(memberId, {
+        kind: "abort",
+        cause,
+        detail,
+        waitedFor,
+        keys,
+      });
+    } catch {
+      // Pre-agreement or closed log: state-machine abort still transitions locally.
+    }
+    machine.abort(evidenceDigest);
+  }
+
+  // ---- Protocol 2: Extraction (`endorse`, steps 2.9–2.10) ---------------------
+
+  /**
+   * Protocol 2, steps 2.9–2.10 (`endorse`):
+   * Members verify `V_i <= V*` and endorse `H(V*)` (`cStar`), then derive the
+   * plan `P` and endorse `P_root` (`dStar`).
+   */
+  private async endorse(
+    viewStar: ConsolidatedView,
+    cStar: string,
+  ): Promise<{
+    readonly abort: AbortDraft | null;
+    readonly dStar: string;
+    readonly cStarValid: readonly Endorsement[];
+    readonly dStarValid: readonly Endorsement[];
+  }> {
+    const leaderId = this.config.committee[0];
+    this.currentPhase = "c-star-endorsement";
+    this.emitEvent({ type: "phase-started", phase: "c-star-endorsement" });
+    const cStarEndorsements = this.collectCStarEndorsements(viewStar, cStar);
+    this.produced.cStarEndorsements = [...cStarEndorsements];
+    this.publish(leaderId, {
+      kind: "c-star",
+      digest: cStar,
+      endorsements: cStarEndorsements,
+    });
+    const cStarAbort = this.checkQuorum(
+      "consolidation",
+      cStar,
+      cStarEndorsements,
+      "insufficient valid endorsements of c*",
+      this.membersIn(MemberPhase.Consolidating),
+      this.agreementMembers,
+    );
+    if (cStarAbort !== null) {
+      return {
+        abort: cStarAbort,
+        dStar: "",
+        cStarValid: [],
+        dStarValid: [],
+      };
+    }
+    await this.emitInvariantSnapshot();
+    this.emitEvent({ type: "phase-finished", phase: "c-star-endorsement" });
+
+    this.currentPhase = "plan-endorsement";
+    this.emitEvent({ type: "phase-started", phase: "plan-endorsement" });
+    let plan: MigrationPlan;
+    try {
+      plan = buildPlanWithDigest(viewStar, this.config);
+    } catch (error) {
+      if (error instanceof AresPlanError) {
+        return {
+          abort: {
+            phase: "consolidation",
+            reason: "plan-failed",
+            detail: error.message,
+            keys: [],
+          },
+          dStar: "",
+          cStarValid: [],
+          dStarValid: [],
+        };
+      }
+      throw error;
+    }
+    this.produced.plan = plan;
+    const dStar = digestOfEscrowLabel(plan.tree.root);
+    this.produced.dStarDigest = dStar;
+    const dStarEndorsements = this.collectDStarEndorsements(dStar);
+    this.produced.dStarEndorsements = [...dStarEndorsements];
+    this.publish(leaderId, {
+      kind: "d-star",
+      digest: dStar,
+      endorsements: dStarEndorsements,
+    });
+    const dStarRound = this.evaluateRound(
+      dStar,
+      dStarEndorsements,
+      this.agreementMembers,
+    );
+    if (!dStarRound.quorumMet) {
+      const offered = new Set(
+        this.roundStatements.flatMap((s) =>
+          s.round === "d-star" && s.digest !== dStar ? [s.digest] : [],
+        ),
+      );
+      for (const other of offered) {
+        const foreign = this.evaluateRound(
+          other,
+          dStarEndorsements,
+          this.agreementMembers,
+        );
+        if (foreign.quorumMet) {
+          const signers = new Set(foreign.valid.map((e) => e.memberId));
+          for (const memberId of this.agreementMembers) {
+            if (!signers.has(memberId)) {
+              this.challenge(memberId, "endorsed-digest", {
+                expected: dStar,
+                observed: other,
+              });
+            }
+          }
+          break;
+        }
+      }
+      const missing = this.withholding(
+        this.membersIn(MemberPhase.Consolidating),
+        dStarRound,
+      );
+      return {
+        abort: {
+          phase: "consolidation",
+          reason: "insufficient valid endorsements of d*",
+          detail: this.quorumDetail(dStarRound),
+          keys: [],
+          members: missing,
+          waitedFor: missing,
+        },
+        dStar,
+        cStarValid: [],
+        dStarValid: [],
+      };
+    }
+    await this.emitInvariantSnapshot();
+    this.emitEvent({
+      type: "plan-endorsed",
+      dStarDigest: dStar,
+      leafCount: plan.tree.leafCount,
+      depth: plan.tree.depth,
+      endorsementCount: dStarRound.valid.length,
+    });
+    this.emitEvent({ type: "phase-finished", phase: "plan-endorsement" });
+    return {
+      abort: null,
+      dStar,
+      cStarValid: this.evaluateRound(
+        cStar,
+        cStarEndorsements,
+        this.agreementMembers,
+      ).valid,
+      dStarValid: dStarRound.valid,
+    };
+  }
+
+  private collectCStarEndorsements(
+    viewStar: ConsolidatedView,
+    cStar: string,
+  ): readonly Endorsement[] {
     const endorsers = this.rounds.cStarEndorsers ?? this.config.committee;
+    const acceptedReaders = new Set(
+      this.produced.acceptedViews.map((v) => v.header.readerId),
+    );
     const endorsements: Endorsement[] = [];
     for (const memberId of endorsers) {
       // Only a member of the agreement record signs; one outside it stayed
       // Idle.
       if (!this.machineOf(memberId).isActive()) {
         continue;
+      }
+      // Step 2.9 (`V_i <= V*`): each honest member verifies that `viewStar`
+      // retains every state of its own valid view `V_i`; otherwise it
+      // publishes a challenge naming the closure record and aborts locally.
+      const ownView = this.ownViews.get(memberId);
+      if (ownView !== undefined && acceptedReaders.has(memberId)) {
+        const missing = missingOwnViewKeys(
+          viewStar,
+          ownView,
+          this.produced.endorsedDecisions.map((d) => d.record),
+        );
+        if (missing.length > 0) {
+          const closure = this.runLog.closure;
+          this.challenge(memberId, "view-closure", {
+            closureDigest: closure ? viewClosureDigest(closure) : null,
+            missingKeys: missing,
+          });
+          this.abortSingleMember(
+            memberId,
+            "closure",
+            `consolidated view omits or alters own view keys: ${missing.join(", ")}`,
+            missing,
+          );
+          continue;
+        }
       }
       const member = this.memberOf(memberId);
       // Every correct member computes c* locally (deterministic Merge) and
@@ -1794,46 +2254,61 @@ export class AresMigrationRun {
     return endorsements;
   }
 
-  // ---- Migration ----------------------------------------------------------------
+  // ---- Protocol 3: Migration Run (bindPlan, storeBatch, confirmDelivery, finalizePlan, decommissionSource)
 
   /**
-   * Migration on the escrow, in the order of the protocol: prepare, stage
-   * layer by layer with a checkpoint per layer, approvals once the escrow
-   * holds the whole plan, the single commit, and the burn-on-source as the
-   * last step. Every refusal of the escrow and every protocol condition
-   * that fails becomes the abort that names it.
+   * Protocol 3 (`Migration Run`): executes `bindPlan` (3.1), `storeBatch`
+   * (3.2–3.3), `confirmDelivery` (3.4–3.5), `finalizePlan` (3.6–3.7), and
+   * `decommissionSource` (3.8).
    */
-  private async migrate(
+  private async runMigration(
     cStar: string,
     dStar: string,
     cStarEndorsements: readonly Endorsement[],
     dStarEndorsements: readonly Endorsement[],
   ): Promise<MigrationOutcome> {
-    const leaderId = this.config.committee[0];
     const plan = this.produced.plan;
     if (plan === null) {
-      throw new AresRunError("migrate: the plan is not built");
+      throw new AresRunError("runMigration: the plan is not built");
     }
-    // The escrow knows the endorsed tuple as labels.
-    const tuple = {
+    const tuple: PreparingTuple = {
       cStar: escrowLabelOf(cStar),
       dStar: escrowLabelOf(dStar),
       leafCount: plan.tree.leafCount,
       depth: plan.tree.depth,
     };
-    const leader = [leaderId];
     const soFar = (): MigrationOutcome => ({
       abort: null,
       checkpoints: [...this.produced.checkpoints],
       sourceDecommission: null,
     });
 
-    // Q fixes when the escrow becomes prepared, not which members get to vote.
-    const quorum = this.config.endorsementQuorumSize;
-    // Every member in migrating is a member of the agreement record: one
-    // outside it never left Idle.
-    const round: readonly string[] = this.membersIn(MemberPhase.Migrating);
-    /** The members that answer when the round reaches them; any other member of the round withholds. */
+    // A4, item 10: before bindPlan, verify that a 1-entry batch fits target limits.
+    const granularity = configuredGranularityOf(this.config);
+    const escrowGranularity: EscrowGranularity =
+      granularity === "full" ? "packed" : granularity;
+    const targetLimits =
+      this.evidenceTarget.targetLimits !== undefined
+        ? await this.evidenceTarget.targetLimits().catch(() => undefined)
+        : undefined;
+    const singleEntryProblem = singleEntryExceedsTargetLimits(
+      plan,
+      escrowGranularity,
+      targetLimits,
+    );
+    if (singleEntryProblem !== null) {
+      return {
+        ...soFar(),
+        abort: {
+          phase: "migration",
+          reason: "batch-exceeds-target-limits",
+          detail: singleEntryProblem,
+          keys: [],
+          members: [],
+        },
+      };
+    }
+
     const endorsedBoth = new Set(
       this.membersThatEndorsedBoth(
         cStar,
@@ -1842,16 +2317,73 @@ export class AresMigrationRun {
         dStarEndorsements,
       ),
     );
+
+    const bindOutcome = await this.bindPlan(
+      cStar,
+      dStar,
+      tuple,
+      plan,
+      endorsedBoth,
+      soFar,
+    );
+    if (bindOutcome !== null) {
+      return bindOutcome;
+    }
+
+    const stored = await this.storeBatch(
+      cStar,
+      tuple,
+      plan,
+      escrowGranularity,
+      targetLimits,
+    );
+
+    const deliveryOutcome = await this.confirmDelivery(
+      cStar,
+      dStar,
+      tuple,
+      plan,
+      endorsedBoth,
+      stored.stagingFailure,
+      soFar,
+    );
+    if (deliveryOutcome !== null) {
+      return deliveryOutcome;
+    }
+
+    const finalizeOutcome = await this.finalizePlan(
+      cStar,
+      dStar,
+      tuple,
+      stored.finalCheckpoint,
+      soFar,
+    );
+    if (finalizeOutcome !== null) {
+      return finalizeOutcome;
+    }
+
+    // Step 3.8 (`decommissionSource`): only now that the target has committed
+    // may the source refuse further writes.
+    const sourceDecommission = await this.decommissionSource();
+    return { ...soFar(), sourceDecommission };
+  }
+
+  /** Protocol 3, step 3.1 (`bindPlan`): Prepare round on `(H(V*), P_root, |P|, depth)`. */
+  private async bindPlan(
+    cStar: string,
+    dStar: string,
+    tuple: PreparingTuple,
+    plan: MigrationPlan,
+    endorsedBoth: ReadonlySet<string>,
+    soFar: () => MigrationOutcome,
+  ): Promise<MigrationOutcome | null> {
+    const leaderId = this.config.committee[0];
+    const quorum = this.config.endorsementQuorumSize;
+    const round: readonly string[] = this.membersIn(MemberPhase.Migrating);
     const answering = new Set(this.rounds.preparers ?? endorsedBoth);
-    /** Among `members`, the ones the round would still call: those that answer when reached. */
     const toCall = (members: readonly string[]): readonly string[] =>
       members.filter((memberId) => answering.has(memberId));
     let announced = false;
-    /**
-     * Whether the escrow is prepared with the endorsed tuple. Prepared with
-     * another tuple - by members that reached the quorum on it - is not
-     * prepared for this plan: nothing of the plan would stage.
-     */
     const preparedWithThePlan = async (): Promise<boolean> => {
       if (!(await this.targetLedger.isPrepared())) {
         return false;
@@ -1883,7 +2415,6 @@ export class AresMigrationRun {
         depth: plan.tree.depth,
       });
     };
-    /** The members whose prepare of the endorsed tuple the escrow holds. */
     const recordedOf = async (): Promise<readonly string[]> =>
       this.targetLedger.preparers(
         tuple.cStar,
@@ -1891,12 +2422,6 @@ export class AresMigrationRun {
         tuple.leafCount,
         tuple.depth,
       );
-    /**
-     * The abort of a preparing round that cannot reach its quorum, naming
-     * the members whose prepare is missing: those that withheld it, reached
-     * or not, and those whose call stayed silent. `pending` are the ones the
-     * round would have called after: they withheld nothing.
-     */
     const notPrepared = async (
       pending: readonly string[],
     ): Promise<MigrationOutcome> => {
@@ -1906,7 +2431,6 @@ export class AresMigrationRun {
         (memberId) =>
           !recorded.includes(memberId) && !pending.includes(memberId),
       );
-      // Prepared with another tuple, by members that reached the quorum on it.
       const preparedWith = await this.targetLedger.preparedPair();
       const preparedElsewhere =
         preparedWith.dStar === ""
@@ -1924,14 +2448,12 @@ export class AresMigrationRun {
         },
       };
     };
-    /** How many prepares of the endorsed tuple the escrow holds; zero of none. */
     let recorded = 0;
     this.emitEvent({ type: "subphase-started", phase: "prepare" });
     try {
       this.openRound("prepare");
       for (const [index, memberId] of round.entries()) {
         if (!answering.has(memberId)) {
-          // The member withholds its prepare: it is not waited for.
           continue;
         }
         const budget = this.budgetOf("preparing");
@@ -1968,11 +2490,17 @@ export class AresMigrationRun {
               ),
           );
         } catch (error) {
-          // A call that stayed silent leaves the member absent; the round goes on.
           if (!(error instanceof BudgetExceeded)) {
             throw error;
           }
           this.recordAbsent(memberId, error.budget);
+          if (this.options.config.timeouts !== undefined) {
+            this.abortSingleMember(memberId, "prepare", error.budget.name);
+          }
+          if (recorded >= quorum) {
+            this.closeRound("quorum", toCall(round.slice(index + 1)));
+            break;
+          }
           continue;
         }
         this.attestRound(memberId, {
@@ -1986,8 +2514,6 @@ export class AresMigrationRun {
           digestOfEscrowLabel(preparedTuple.dStar),
           "prepared the escrow with the tuple (c*, d*, leafCount, depth)",
         );
-        // The prepares the escrow recorded for the endorsed tuple so far: an prepare
-        // of another tuple is not among them.
         const recordedSoFar = await recordedOf();
         recorded = recordedSoFar.length;
         this.emitEvent({
@@ -2000,8 +2526,6 @@ export class AresMigrationRun {
       if (this.openAttendance !== null) {
         this.closeRound("members", []);
       }
-      // The run waits until the escrow is prepared, or aborts naming the members
-      // whose prepare of the endorsed tuple is missing: a wrong tuple never prepares it.
       await announcePrepared();
     } finally {
       this.emitEvent({ type: "subphase-finished", phase: "prepare" });
@@ -2014,32 +2538,38 @@ export class AresMigrationRun {
       }
       return notPrepared([]);
     }
+    return null;
+  }
 
-    // The writers stage the plan in batches, each with its leaf indexes and
-    // its proof: at packed the transactions of a layer, in plan order, one
-    // entry per transaction; at digest and packed digest a block of the plan
-    // tree, several entries with one proof. The tree orders the leaves by
-    // their hash, not by layer: a layer's transaction is found in it by content.
-    const inTree = new Map(
-      plan.tree.transactions.map((transaction) => [
-        planContentKey(transaction),
-        transaction,
-      ]),
-    );
-    // The checkpoints form a chain: each is the digest of the one before it
-    // and of the batch it closes, and the first follows c*. The previous
-    // checkpoint is kept as the batches are confirmed, so that a checkpoint
-    // costs one hash; the chain head is c* before the first batch.
+  /**
+   * Protocol 3, steps 3.2–3.3 (`storeBatch`):
+   * Stores all batches of `plan` through the open `storeBatch` procedure with
+   * multi-caller support, automatic target-limit halving, `delta_W` writer
+   * take-over, and sequential checkpoint chaining.
+   */
+  private async storeBatch(
+    cStar: string,
+    tuple: PreparingTuple,
+    plan: MigrationPlan,
+    granularity: EscrowGranularity,
+    targetLimits:
+      | Awaited<ReturnType<NonNullable<ITargetLedger["targetLimits"]>>>
+      | undefined,
+  ): Promise<{
+    readonly stagingFailure: AbortDraft | null;
+    readonly finalCheckpoint: string;
+  }> {
+    const leaderId = this.config.committee[0];
+    const units = stagingUnitsOf(plan, this.config);
+    const callers =
+      this.options.stagingCallers && this.options.stagingCallers.length > 0
+        ? this.options.stagingCallers
+        : [leaderId];
     let previousCheckpoint = cStar;
-    // A ledger may send a staging transaction without waiting for its
-    // receipt, and report a refusal of the escrow at the read that follows
-    // it. The reads that check what the escrow holds staged are guarded as
-    // the staging calls are, so that a refused transaction ends the run in
-    // an abort with evidence rather than in an error. The read cannot tell
-    // which of the transactions sent was refused: the abort names them all.
     const stagedOrRefused = (
       leaf: StagedPlanTransaction,
       sent: readonly StagedPlanTransaction[],
+      byMembers: readonly string[],
     ): Promise<boolean> =>
       this.escrowCall(
         (error) => ({
@@ -2047,100 +2577,20 @@ export class AresMigrationRun {
           reason: `staging-refused:${error.violation}`,
           detail: `after the transactions at leaf indexes ${sent.map((transaction) => transaction.index).join(", ")} were sent, the escrow refused one of them: ${error.message}`,
           keys: sent.map((transaction) => transaction.key),
-          members: leader,
+          members: byMembers,
         }),
         () => this.targetLedger.isStaged(leaf.index),
       );
-    let stagingFailure: AbortDraft | null = null;
-    for (const batch of stagingUnitsOf(plan, this.config)) {
-      const leaves: StagedPlanTransaction[] = [];
-      if (batch.kind === "layer") {
-        for (const transaction of batch.layer.transactions) {
-          const asPlanned = inTree.get(planContentKey(transaction));
-          if (asPlanned === undefined) {
-            throw new AresRunError(
-              `migrate: the plan tree misses a transaction of layer ${batch.layer.index}`,
-            );
-          }
-          leaves.push(asPlanned);
-          // What the writer stages: the plan's transaction, unless the
-          // writer deviates (fault-injection seam).
-          const staged =
-            this.options.writer === undefined
-              ? asPlanned
-              : this.options.writer(asPlanned);
-          if (staged === null) {
-            continue;
-          }
-          await this.escrowCall(
-            (error) => ({
-              phase: "migration",
-              reason: `staging-refused:${error.violation}`,
-              detail: `the transaction of layer ${asPlanned.layer} at leaf index ${asPlanned.index} (key ${asPlanned.key}): ${error.message}`,
-              keys: [asPlanned.key],
-              members: leader,
-            }),
-            () => this.targetLedger.stage(tuple.cStar, tuple.dStar, staged),
-          );
-        }
-      } else {
-        const asPlanned = batch.batch;
-        leaves.push(
-          ...plan.tree.transactions.slice(
-            asPlanned.firstIndex,
-            asPlanned.firstIndex + asPlanned.blockSize,
-          ),
-        );
-        // What the writer stages: the plan's block, unless the writer
-        // deviates (fault-injection seam).
-        const staged =
-          this.options.batchWriter === undefined
-            ? asPlanned
-            : this.options.batchWriter(asPlanned);
-        if (staged !== null) {
-          await this.escrowCall(
-            (error) => ({
-              phase: "migration",
-              reason: `staging-refused:${error.violation}`,
-              detail: `the block at leaf index ${asPlanned.firstIndex} of ${asPlanned.blockSize} entries: ${error.message}`,
-              keys: leaves.map((transaction) => transaction.key),
-              members: leader,
-            }),
-            () =>
-              this.targetLedger.stageBatch(tuple.cStar, tuple.dStar, staged),
-          );
-        }
-      }
-      // A batch is staged once the escrow holds every leaf of it; only then
-      // is the checkpoint recorded (I6). A leaf the writer left out
-      // is named here.
-      const unstaged: StagedPlanTransaction[] = [];
-      for (const leaf of leaves) {
-        if (!(await stagedOrRefused(leaf, leaves))) {
-          unstaged.push(leaf);
-        }
-      }
-      const name =
-        batch.kind === "layer"
-          ? `layer ${batch.layer.index}`
-          : `the block at leaf index ${batch.batch.firstIndex} of ${batch.batch.blockSize} entries`;
-      if (unstaged.length > 0) {
-        stagingFailure = {
-          phase: "migration",
-          reason: "plan-not-fully-staged",
-          detail: `after ${name} was written the escrow holds ${leaves.length - unstaged.length} of its ${leaves.length} transactions; not staged: ${describeLeaves(unstaged)}`,
-          keys: unstaged.map((transaction) => transaction.key),
-          members: leader,
-        };
-        break;
-      }
+    const recordUnitCheckpoint = (
+      batch: StagingUnit,
+      name: string,
+      recorderId: string,
+    ): void => {
       this.emitEvent(
         batch.kind === "layer"
           ? { type: "layer-staged", layer: batch.layer }
           : { type: "batch-staged", batch: batch.batch },
       );
-      // The checkpoint of the batch closes the chain link by link (Invariant
-      // 5): it commits to every batch confirmed so far, in order.
       const checkpointOfBatch = checkpointDigest(
         previousCheckpoint,
         batch.digest,
@@ -2152,7 +2602,6 @@ export class AresMigrationRun {
         dStar: digestOfEscrowLabel(tuple.dStar),
       };
       previousCheckpoint = checkpointOfBatch;
-      // The leader signs what the checkpoint commits to.
       const checkpoint: CheckpointRecord = {
         ...committed,
         recordedBy: leaderId,
@@ -2164,35 +2613,304 @@ export class AresMigrationRun {
       this.produced.checkpoints.push(checkpoint);
       this.publish(leaderId, { kind: "checkpoint", ...committed });
       for (const machine of this.stateMachines) {
-        // Only participating members (in Migrating) record checkpoints.
         if (machine.phase === MemberPhase.Migrating) {
           machine.recordCheckpoint();
         }
       }
       this.emitEvent({ type: "checkpoint-recorded", checkpoint });
       this.traceEvent(
-        leaderId,
+        recorderId,
         "stage",
         batch.digest,
         `${name} staged; checkpoint ${checkpoint.processedPrefixDigest}`,
       );
+    };
+
+    let stagingFailure: AbortDraft | null = null;
+    let takeoverStartIndex: number | null = null;
+    const primaryFault = this.options.primaryWriterFault;
+    for (let unitIdx = 0; unitIdx < units.length; unitIdx += 1) {
+      const batch = units[unitIdx];
+      const callerId = callers[unitIdx % callers.length];
+      if (
+        primaryFault?.stallAfterUnits !== undefined &&
+        unitIdx === primaryFault.stallAfterUnits
+      ) {
+        await primaryFault.onStall?.(
+          this.targetLedger,
+          tuple.cStar,
+          tuple.dStar,
+          plan,
+          batch,
+        );
+        takeoverStartIndex = unitIdx;
+        break;
+      }
+      const name =
+        batch.kind === "layer"
+          ? `layer ${batch.layer.index}`
+          : `the block at leaf index ${batch.batch.firstIndex} of ${batch.batch.blockSize} entries`;
+      let leaves: readonly StagedPlanTransaction[];
+      try {
+        if (
+          this.options.duplicateStagingCallers === true &&
+          callers.length > 1
+        ) {
+          const results = await Promise.all(
+            callers.map((dupCaller) =>
+              this.escrowCall(
+                (error) => ({
+                  phase: "migration",
+                  reason: `staging-refused:${error.violation}`,
+                  detail: `${name} (${dupCaller}): ${error.message}`,
+                  keys:
+                    batch.kind === "layer"
+                      ? batch.layer.transactions.map((tx) => tx.key)
+                      : plan.tree.transactions
+                          .slice(
+                            batch.batch.firstIndex,
+                            batch.batch.firstIndex + batch.batch.blockSize,
+                          )
+                          .map((tx) => tx.key),
+                  members: [dupCaller],
+                }),
+                () =>
+                  storeBatchOnTarget({
+                    targetLedger: this.targetLedger,
+                    cStarLabel: tuple.cStar,
+                    dStarLabel: tuple.dStar,
+                    plan,
+                    unit: batch,
+                    granularity,
+                    targetLimits,
+                    allowBatchHalving: this.options.allowBatchHalving,
+                    callerId: dupCaller,
+                    writer: this.options.writer,
+                    batchWriter: this.options.batchWriter,
+                  }),
+              ),
+            ),
+          );
+          leaves = results[0];
+        } else {
+          leaves = await this.escrowCall(
+            (error) => {
+              const deviatedLeaves =
+                this.options.writer !== undefined && batch.kind === "block"
+                  ? plan.tree.transactions
+                      .slice(
+                        batch.batch.firstIndex,
+                        batch.batch.firstIndex + batch.batch.blockSize,
+                      )
+                      .filter((tx) => this.options.writer!(tx) !== tx)
+                  : [];
+              const blamedKeys =
+                deviatedLeaves.length > 0
+                  ? deviatedLeaves.map((tx) => tx.key)
+                  : batch.kind === "layer"
+                    ? batch.layer.transactions.map((tx) => tx.key)
+                    : plan.tree.transactions
+                        .slice(
+                          batch.batch.firstIndex,
+                          batch.batch.firstIndex + batch.batch.blockSize,
+                        )
+                        .map((tx) => tx.key);
+              const keySuffix =
+                deviatedLeaves.length > 0
+                  ? ` (key ${blamedKeys.join(", ")})`
+                  : "";
+              return {
+                phase: "migration",
+                reason: `staging-refused:${error.violation}`,
+                detail: `${name}${keySuffix}: ${error.message}`,
+                keys: blamedKeys,
+                members: [callerId],
+              };
+            },
+            () =>
+              storeBatchOnTarget({
+                targetLedger: this.targetLedger,
+                cStarLabel: tuple.cStar,
+                dStarLabel: tuple.dStar,
+                plan,
+                unit: batch,
+                granularity,
+                targetLimits,
+                allowBatchHalving: this.options.allowBatchHalving,
+                callerId,
+                writer: this.options.writer,
+                batchWriter: this.options.batchWriter,
+              }),
+          );
+        }
+      } catch (error) {
+        if (
+          error instanceof BudgetExceeded &&
+          (this.options.config.timeouts !== undefined ||
+            this.options.primaryWriterFault !== undefined) &&
+          this.options.writer === undefined &&
+          this.options.batchWriter === undefined &&
+          this.membersIn(MemberPhase.Migrating).some((id) => id !== leaderId)
+        ) {
+          takeoverStartIndex = unitIdx;
+          break;
+        }
+        throw error;
+      }
+      let stagedFlags: readonly boolean[];
+      if (
+        batch.kind === "block" &&
+        this.targetLedger.isStagedBatch !== undefined
+      ) {
+        const start = batch.batch.firstIndex;
+        const size = batch.batch.blockSize;
+        stagedFlags = await this.escrowCall(
+          (error) => ({
+            phase: "migration",
+            reason: `staging-refused:${error.violation}`,
+            detail: `after the transactions at leaf indexes ${leaves.map((transaction) => transaction.index).join(", ")} were sent, the escrow refused one of them: ${error.message}`,
+            keys: leaves.map((transaction) => transaction.key),
+            members: [callerId],
+          }),
+          () => this.targetLedger.isStagedBatch!(start, size),
+        );
+      } else {
+        const checks: boolean[] = [];
+        for (const leaf of leaves) {
+          checks.push(await stagedOrRefused(leaf, leaves, [callerId]));
+        }
+        stagedFlags = checks;
+      }
+      const unstaged = leaves.filter((_, idx) => !stagedFlags[idx]);
+      if (unstaged.length > 0) {
+        stagingFailure = {
+          phase: "migration",
+          reason: "plan-not-fully-staged",
+          detail: `after ${name} was written the escrow holds ${leaves.length - unstaged.length} of its ${leaves.length} transactions; not staged: ${describeLeaves(unstaged)}`,
+          keys: unstaged.map((transaction) => transaction.key),
+          members: [callerId],
+        };
+        break;
+      }
+      recordUnitCheckpoint(batch, name, callerId);
     }
-    // A complaint withholds this member's approval, not the others'.
+
+    // Writer take-over after `delta_W`: a backup member in `Migrating` resets
+    // the staging budget to `delta_M`, inspects what is already staged, and
+    // finishes the remaining units via `storeBatch`.
+    if (takeoverStartIndex !== null) {
+      const backupId =
+        this.membersIn(MemberPhase.Migrating).find((id) => id !== leaderId) ??
+        leaderId;
+      this.stagingBudget = new RoundBudget(
+        this.timeouts.deltaMMs,
+        Math.min(this.budgets.portCallMs, this.timeouts.deltaMMs),
+        "takeover staging timeout deltaMMs",
+      );
+      for (
+        let unitIdx = takeoverStartIndex;
+        unitIdx < units.length;
+        unitIdx += 1
+      ) {
+        const batch = units[unitIdx];
+        const name =
+          batch.kind === "layer"
+            ? `layer ${batch.layer.index}`
+            : `the block at leaf index ${batch.batch.firstIndex} of ${batch.batch.blockSize} entries`;
+        const plannedLeaves =
+          batch.kind === "layer"
+            ? batch.layer.transactions
+                .map((tx) =>
+                  plan.tree.transactions.find(
+                    (candidate) =>
+                      candidate.layer === tx.layer &&
+                      candidate.key === tx.key &&
+                      candidate.value === tx.value,
+                  ),
+                )
+                .filter((tx): tx is StagedPlanTransaction => tx !== undefined)
+            : plan.tree.transactions.slice(
+                batch.batch.firstIndex,
+                batch.batch.firstIndex + batch.batch.blockSize,
+              );
+        const alreadyFlags =
+          batch.kind === "block" &&
+          this.targetLedger.isStagedBatch !== undefined
+            ? await this.targetLedger.isStagedBatch(
+                batch.batch.firstIndex,
+                batch.batch.blockSize,
+              )
+            : await Promise.all(
+                plannedLeaves.map((leaf) =>
+                  this.targetLedger.isStaged(leaf.index),
+                ),
+              );
+        if (!alreadyFlags.every(Boolean)) {
+          await this.escrowCall(
+            (error) => ({
+              phase: "migration",
+              reason: `staging-refused:${error.violation}`,
+              detail: `${name} (takeover by ${backupId}): ${error.message}`,
+              keys: plannedLeaves.map((tx) => tx.key),
+              members: [backupId],
+            }),
+            () =>
+              storeBatchOnTarget({
+                targetLedger: this.targetLedger,
+                cStarLabel: tuple.cStar,
+                dStarLabel: tuple.dStar,
+                plan,
+                unit: batch,
+                granularity,
+                targetLimits,
+                allowBatchHalving: this.options.allowBatchHalving,
+                callerId: backupId,
+              }),
+          );
+        }
+        const unstaged: StagedPlanTransaction[] = [];
+        for (const leaf of plannedLeaves) {
+          if (!(await stagedOrRefused(leaf, plannedLeaves, [backupId]))) {
+            unstaged.push(leaf);
+          }
+        }
+        if (unstaged.length > 0) {
+          stagingFailure = {
+            phase: "migration",
+            reason: "plan-not-fully-staged",
+            detail: `after takeover ${name} the escrow misses ${describeLeaves(unstaged)}`,
+            keys: unstaged.map((tx) => tx.key),
+            members: [backupId],
+          };
+          break;
+        }
+        recordUnitCheckpoint(batch, name, backupId);
+      }
+    }
+    return { stagingFailure, finalCheckpoint: previousCheckpoint };
+  }
+
+  /**
+   * Protocol 3, steps 3.4–3.5 (`confirmDelivery`):
+   * Members verify what the migrator holds (`verifyBeforeApproval`) and
+   * submit `Approve(H(V*), P_root)` or publish a signed `challenge`.
+   */
+  private async confirmDelivery(
+    cStar: string,
+    dStar: string,
+    tuple: PreparingTuple,
+    plan: MigrationPlan,
+    endorsedBoth: ReadonlySet<string>,
+    stagingFailure: AbortDraft | null,
+    soFar: () => MigrationOutcome,
+  ): Promise<MigrationOutcome | null> {
+    const quorum = this.config.endorsementQuorumSize;
     const approvers: readonly string[] = this.membersIn(MemberPhase.Migrating);
-    /** The members that answer when the round reaches them; any other member of the round withholds. */
     const approvingWhenReached = new Set(this.rounds.approvers ?? endorsedBoth);
-    /** Among `members`, the ones the round would still call: those that answer when reached. */
     const yetToApprove = (members: readonly string[]): readonly string[] =>
       members.filter((memberId) => approvingWhenReached.has(memberId));
     this.openRound("approval");
-    /** The approvals the escrow recorded so far, in the order the run collected them. */
     const approving: string[] = [];
-    /**
-     * The abort of an approval round that cannot reach its quorum, naming
-     * the members that did not approve: those that withheld it, reached or
-     * not, and those whose call stayed silent. `pending` are the ones the
-     * round would have called after: they withheld nothing.
-     */
     const notApproved = async (
       pending: readonly string[],
     ): Promise<MigrationOutcome> => {
@@ -2216,7 +2934,6 @@ export class AresMigrationRun {
     };
     for (const [index, memberId] of approvers.entries()) {
       if (!approvingWhenReached.has(memberId)) {
-        // The member withholds its approval: it is not waited for.
         continue;
       }
       const budget = this.budgetOf("approval");
@@ -2255,16 +2972,20 @@ export class AresMigrationRun {
           () => this.targetLedger.approve(memberId, tuple.cStar, tuple.dStar),
         );
       } catch (error) {
-        // A call that stayed silent leaves the member absent; the round goes on.
         if (!(error instanceof BudgetExceeded)) {
           throw error;
         }
         this.recordAbsent(memberId, error.budget);
+        if (this.options.config.timeouts !== undefined) {
+          this.abortSingleMember(memberId, "approvals", error.budget.name);
+        }
+        if (approving.length >= quorum) {
+          this.closeRound("quorum", yetToApprove(approvers.slice(index + 1)));
+          break;
+        }
         continue;
       }
       approving.push(memberId);
-      // The member's own signature over its approval: what the judge
-      // attributes the approval to it by.
       this.produced.approvals.push({
         memberId,
         cStar,
@@ -2292,18 +3013,28 @@ export class AresMigrationRun {
     if (stagingFailure !== null) {
       return { ...soFar(), abort: stagingFailure };
     }
-    // The run waits until Q_e approvals are on the escrow, or aborts naming
-    // the members that did not approve.
     const approved = await readEscrowSnapshot(this.targetLedger);
     if (approved.approvals.length < quorum) {
       return notApproved([]);
     }
+    return null;
+  }
 
-    // The writers submit the commit: the endorsed pair with both endorsement
-    // lists and the checkpoint after the last batch are the core's record;
-    // the escrow takes no argument. The final checkpoint is the last link of
-    // the chain, which the staging recorded.
-    const finalCheckpoint = previousCheckpoint;
+  /**
+   * Protocol 3, steps 3.6–3.7 (`finalizePlan`):
+   * Submits the constant-time `Commit()` transaction (guarded on-chain by
+   * `block.number <= delta_G`) and publishes the signed commit record.
+   */
+  private async finalizePlan(
+    cStar: string,
+    dStar: string,
+    tuple: PreparingTuple,
+    finalCheckpoint: string,
+    soFar: () => MigrationOutcome,
+  ): Promise<MigrationOutcome | null> {
+    const leaderId = this.config.committee[0];
+    const leader = [leaderId];
+    const quorum = this.config.endorsementQuorumSize;
     const records = this.runLog.protocolRecords();
     const agreed = new Set(this.agreementMembers);
     const record: CommitRecord = {
@@ -2353,7 +3084,6 @@ export class AresMigrationRun {
       }),
       () => this.targetLedger.commit(record),
     );
-    // What the escrow holds is the members' proof that the commit executed.
     const escrowCommitRecord = await this.targetLedger.commitRecord();
     this.produced.escrowCommitRecord = escrowCommitRecord;
     if (escrowCommitRecord === null) {
@@ -2382,11 +3112,7 @@ export class AresMigrationRun {
       cStar,
       "leader published the confirmed commit",
     );
-
-    // Burn-on-source: the last step of Migration. Only now that the target
-    // has committed may the source refuse further writes.
-    const sourceDecommission = await this.decommissionSource();
-    return { ...soFar(), sourceDecommission };
+    return null;
   }
 
   /**
@@ -2426,13 +3152,13 @@ export class AresMigrationRun {
     return record;
   }
 
-  private complain(
+  private challenge(
     memberId: string,
     check: ApprovalCheck,
     artifact: unknown,
   ): false {
     this.publish(memberId, {
-      kind: "complaint",
+      kind: "challenge",
       check,
       artifact: keccak256Hex(artifact),
     });
@@ -2452,7 +3178,7 @@ export class AresMigrationRun {
     });
     try {
       if (missingEndorsements !== undefined) {
-        return this.complain(memberId, "endorsed-digest", missingEndorsements);
+        return this.challenge(memberId, "endorsed-digest", missingEndorsements);
       }
       return await this.checkPreparedPlan(memberId, tuple, plan);
     } finally {
@@ -2483,7 +3209,7 @@ export class AresMigrationRun {
       inspection = await read("inspectMigrator", () => port.inspectMigrator());
     } catch (error) {
       if (!(error instanceof MigratorInspectionRefusal)) throw error;
-      return this.complain(memberId, "migrator-address", {
+      return this.challenge(memberId, "migrator-address", {
         ledgerId: port.ledgerId,
         refusal: error.reason,
       });
@@ -2492,7 +3218,7 @@ export class AresMigrationRun {
       port.ledgerId !== this.config.targetLedgerId ||
       inspection.migratorAddress !== this.config.migratorAddress
     ) {
-      return this.complain(memberId, "migrator-address", {
+      return this.challenge(memberId, "migrator-address", {
         ledgerId: port.ledgerId,
         address: inspection.migratorAddress,
       });
@@ -2506,7 +3232,7 @@ export class AresMigrationRun {
       leafCount !== tuple.leafCount ||
       depth !== tuple.depth
     ) {
-      return this.complain(memberId, "prepared-pair", {
+      return this.challenge(memberId, "prepared-pair", {
         ...prepared,
         leafCount,
         depth,
@@ -2517,17 +3243,30 @@ export class AresMigrationRun {
       stagedCount !== leafCount ||
       !(await read("fullyStaged", () => port.fullyStaged()))
     ) {
-      return this.complain(memberId, "staged-leaves", {
+      return this.challenge(memberId, "staged-leaves", {
         ...tuple,
         stagedCount,
       });
     }
-    for (const { index } of plan.tree.transactions) {
-      if (!(await read("isStaged", () => port.isStaged(index)))) {
-        return this.complain(memberId, "staged-leaves", {
+    if (port.isStagedBatch !== undefined && plan.tree.leafCount > 0) {
+      const flags = await read("isStagedBatch", () =>
+        port.isStagedBatch!(0, plan.tree.leafCount),
+      );
+      const missing = flags.findIndex((flag) => !flag);
+      if (missing !== -1) {
+        return this.challenge(memberId, "staged-leaves", {
           ...tuple,
-          missing: index,
+          missing,
         });
+      }
+    } else {
+      for (const { index } of plan.tree.transactions) {
+        if (!(await read("isStaged", () => port.isStaged(index)))) {
+          return this.challenge(memberId, "staged-leaves", {
+            ...tuple,
+            missing: index,
+          });
+        }
       }
     }
     return true;
@@ -2559,10 +3298,16 @@ export class AresMigrationRun {
    * failure can neither abort the run nor escape as an exception: it is
    * recorded in the outcome instead.
    */
+  /**
+   * Protocol 3, step 3.9 (`decommissionSource`): once the target has committed
+   * and published the commit record, the source port closes the source
+   * application so it refuses further writes.
+   */
   private async decommissionSource(): Promise<SourceDecommission | null> {
     if (this.anchor.decommission === undefined) {
       return null;
     }
+    this.emitEvent({ type: "subphase-started", phase: "decommission" });
     try {
       return await this.anchor.decommission();
     } catch (error) {
@@ -2574,6 +3319,8 @@ export class AresMigrationRun {
           error instanceof Error ? error.message : String(error)
         }`,
       };
+    } finally {
+      this.emitEvent({ type: "subphase-finished", phase: "decommission" });
     }
   }
 
@@ -2589,7 +3336,10 @@ export class AresMigrationRun {
           "escrow-call",
           "finalState",
           null,
-          () => this.evidenceTarget.finalState(),
+          () =>
+            this.evidenceTarget.settledFinalState !== undefined
+              ? this.evidenceTarget.settledFinalState()
+              : this.evidenceTarget.finalState(),
           true,
         ),
       null,
@@ -2845,6 +3595,16 @@ export class AresMigrationRun {
       evidenceDigest,
       `${draft.phase}: ${draft.reason} (${draft.detail})`,
     );
+    // A2 rule 6: lift a source freeze ONLY once the target has passed delta_G
+    // without a commit (so no subsequent commit can ever succeed).
+    if (
+      draft.reason === "commit-refused:commit-after-global-timeout" &&
+      this.options.unfreezeSourcesOnGlobalTimeout !== undefined
+    ) {
+      await this.options
+        .unfreezeSourcesOnGlobalTimeout()
+        .catch(() => undefined);
+    }
     const evidence = await this.assembleEvidence();
     await this.emitInvariantSnapshot();
     this.emitEvent({
@@ -2867,6 +3627,7 @@ export class AresMigrationRun {
       targetLedger: this.targetLedger,
       stateMachines: this.stateMachines,
       migrationGranularity: configuredGranularityOf(this.config),
+      timings: this.currentTimings(),
     };
   }
 
@@ -2994,13 +3755,18 @@ export class AresMigrationRun {
     });
   }
 
-  /** Reads a ledger for the evidence; `fallback` when the ledger does not answer within a call's budget. */
+  /** Reads a ledger for the evidence; `fallback` when the ledger does not answer within the evidence budget. */
   private async readForEvidence<T>(
     read: () => Promise<T>,
     fallback: T,
     targetUnavailable = false,
   ): Promise<T> {
-    const budget = this.budgetOf("call");
+    const ms = this.options.evidenceTimeoutMs ?? this.budgets.portCallMs;
+    const budget: CallBudget = {
+      ms,
+      name: "evidence read timeout",
+      by: "call",
+    };
     try {
       return await this.withinBudget(read, budget, () =>
         this.expired("ledger", "read for the evidence", [], budget),
@@ -3111,7 +3877,13 @@ export class AresMigrationRun {
    * round the call belongs to.
    */
   public budgetOf(
-    kind: "call" | "extraction" | "preparing" | "approval" | "staging",
+    kind:
+      | "call"
+      | "agreement"
+      | "extraction"
+      | "preparing"
+      | "approval"
+      | "staging",
   ): CallBudget {
     if (kind === "call") {
       return {
@@ -3121,6 +3893,7 @@ export class AresMigrationRun {
       };
     }
     const round = {
+      agreement: this.agreementBudget,
       extraction: this.extractionBudget,
       preparing: this.prepareBudget,
       approval: this.approvalBudget,
@@ -3219,19 +3992,6 @@ export class AresMigrationRun {
   }
 }
 
-/** The content of a plan transaction: what finds it in the tree, whatever the order of the leaves. */
-function planContentKey(transaction: {
-  readonly layer: number;
-  readonly key: string;
-  readonly value: string;
-}): string {
-  return JSON.stringify([
-    transaction.layer,
-    transaction.key,
-    transaction.value,
-  ]);
-}
-
 /** The leaves of a plan that are not staged, in words, for the detail of an abort. */
 function describeLeaves(unstaged: readonly StagedPlanTransaction[]): string {
   return unstaged
@@ -3280,6 +4040,7 @@ function callOutcomeOf(error: unknown): {
 /** The kinds of budget a ledger call runs under. */
 type CallBudgetKind =
   | "call"
+  | "agreement"
   | "extraction"
   | "preparing"
   | "approval"
@@ -3471,24 +4232,21 @@ class BudgetedTarget implements ITargetLedger {
     );
   }
 
-  public stage(
-    cStar: string,
-    dStar: string,
-    transaction: StagedPlanTransaction,
-  ): Promise<void> {
-    return this.under("staging", "stage", null, () =>
-      this.base.stage(cStar, dStar, transaction),
-    );
-  }
-
-  public stageBatch(
+  public storeBatch(
     cStar: string,
     dStar: string,
     batch: StagedPlanBatch,
+    callerId?: string,
   ): Promise<void> {
-    return this.under("staging", "stageBatch", null, () =>
-      this.base.stageBatch(cStar, dStar, batch),
+    return this.under("staging", "storeBatch", callerId ?? null, () =>
+      this.base.storeBatch(cStar, dStar, batch, callerId),
     );
+  }
+
+  public targetLimits() {
+    return this.base.targetLimits !== undefined
+      ? this.base.targetLimits()
+      : Promise.resolve({});
   }
 
   public claim(
@@ -3522,6 +4280,23 @@ class BudgetedTarget implements ITargetLedger {
   public isStaged(leafIndex: number): Promise<boolean> {
     return this.under("staging", "isStaged", null, () =>
       this.base.isStaged(leafIndex),
+    );
+  }
+
+  public isStagedBatch(
+    firstIndex: number,
+    count: number,
+  ): Promise<readonly boolean[]> {
+    const fn = this.base.isStagedBatch;
+    if (fn === undefined) {
+      return Promise.all(
+        Array.from({ length: Math.max(0, count) }, (_, offset) =>
+          this.isStaged(firstIndex + offset),
+        ),
+      );
+    }
+    return this.under("staging", "isStagedBatch", null, () =>
+      fn.call(this.base, firstIndex, count),
     );
   }
 
@@ -3590,6 +4365,46 @@ class BudgetedTarget implements ITargetLedger {
     return this.under("call", "finalState", null, () => this.base.finalState());
   }
 
+  public settledFinalState(): Promise<ReadonlyMap<string, string> | null> {
+    const fn = this.base.settledFinalState;
+    if (fn === undefined) {
+      return this.finalState();
+    }
+    return this.under("call", "settledFinalState", null, () =>
+      fn.call(this.base),
+    );
+  }
+
+  public finalGet(key: string): Promise<string | null> {
+    const fn = this.base.finalGet;
+    if (fn === undefined) {
+      return this.finalState().then((map) => map?.get(key) ?? null);
+    }
+    return this.under("call", "finalGet", null, () => fn.call(this.base, key));
+  }
+
+  public finalHas(key: string): Promise<boolean> {
+    const fn = this.base.finalHas;
+    if (fn === undefined) {
+      return this.finalGet(key).then((v) => v !== null);
+    }
+    return this.under("call", "finalHas", null, () => fn.call(this.base, key));
+  }
+
+  public finalVerify(
+    key: string,
+    layer: number,
+    value: string,
+  ): Promise<boolean> {
+    const fn = this.base.finalVerify;
+    if (fn === undefined) {
+      return this.finalGet(key).then((v) => v === value);
+    }
+    return this.under("call", "finalVerify", null, () =>
+      fn.call(this.base, key, layer, value),
+    );
+  }
+
   public stagedEntries(): Promise<readonly EscrowEntry[]> {
     return this.under("call", "stagedEntries", null, () =>
       this.base.stagedEntries(),
@@ -3611,4 +4426,33 @@ class BudgetedTarget implements ITargetLedger {
       this.base.activationCount(),
     );
   }
+}
+
+/**
+ * Source freeze lift guard (I6): after an aborted run (no commit on target),
+ * lifts a source `IMigratable` freeze only once the observed target height
+ * strictly exceeds `deltaGHeight`, guaranteeing `Commit` can never succeed
+ * on the target afterwards.
+ */
+export async function liftSourceFreezeAfterGlobalTimeout(options: {
+  readonly outcome: Pick<AresRunOutcome, "status">;
+  readonly config: Pick<AresConfig, "timeouts" | "budgets">;
+  readonly currentTargetHeight: number;
+  readonly unfreezeSource: () => Promise<void>;
+}): Promise<void> {
+  if (options.outcome.status === "committed") {
+    throw new AresRunError(
+      "cannot lift source freeze after a committed migration",
+    );
+  }
+  const deltaGHeight = timeoutsOf(options.config).deltaGHeight;
+  if (
+    !Number.isSafeInteger(options.currentTargetHeight) ||
+    options.currentTargetHeight <= deltaGHeight
+  ) {
+    throw new AresRunError(
+      `cannot lift source freeze at target height ${options.currentTargetHeight} <= globalTimeoutHeight ${deltaGHeight}`,
+    );
+  }
+  await options.unfreezeSource();
 }

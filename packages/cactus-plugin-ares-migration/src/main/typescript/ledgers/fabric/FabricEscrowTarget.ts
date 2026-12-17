@@ -43,8 +43,7 @@ export interface FabricEscrowTargetOptions {
 /** The entry point of the port that each function of the chaincode's escrow submits for. */
 const ENTRY_POINTS = {
   Prepare: "prepare",
-  Stage: "stage",
-  StageBatch: "stageBatch",
+  StoreBatch: "storeBatch",
   Claim: "claim",
   Approve: "approve",
   Commit: "commit",
@@ -115,38 +114,31 @@ export class FabricEscrowTarget implements ITargetLedger {
     );
   }
 
-  /** Stage(c*, d*, leafIndex, layer, key, value, proof), by anyone. */
-  public async stage(
-    cStar: string,
-    dStar: string,
-    transaction: StagedCall,
-  ): Promise<void> {
-    await this.send("Stage", [
-      cStar,
-      dStar,
-      String(transaction.index),
-      String(transaction.layer),
-      transaction.key,
-      transaction.value,
-      JSON.stringify(transaction.proof),
-    ]);
-  }
-
-  /** StageBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof), by anyone: one block of entries with one proof. */
-  public async stageBatch(
+  /** StoreBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof), by anyone: an aligned batch of entries (from 1 upwards) with one proof. */
+  public async storeBatch(
     cStar: string,
     dStar: string,
     batch: StagedPlanBatch,
+    callerId?: string,
   ): Promise<void> {
-    await this.send("StageBatch", [
-      cStar,
-      dStar,
-      String(batch.firstIndex),
-      String(batch.blockSize),
-      batch.blockRoot,
-      JSON.stringify(batch.entries),
-      JSON.stringify(batch.proof),
-    ]);
+    await this.send(
+      "StoreBatch",
+      [
+        cStar,
+        dStar,
+        String(batch.firstIndex),
+        String(batch.blockSize),
+        batch.blockRoot,
+        JSON.stringify(batch.entries),
+        JSON.stringify(batch.proof),
+      ],
+      undefined,
+      {
+        ...(callerId === undefined ? {} : { caller: callerId }),
+        firstIndex: batch.firstIndex,
+        blockSize: batch.blockSize,
+      },
+    );
   }
 
   /** Claim(c*, d*, leafIndex, layer, key, value, proof), by the user of the entry, after the commit. */
@@ -172,15 +164,22 @@ export class FabricEscrowTarget implements ITargetLedger {
     cStar: string,
     dStar: string,
   ): Promise<void> {
-    await this.send("Approve", [cStar, dStar], this.controllers.key(memberId));
+    await this.send("Approve", [cStar, dStar], this.controllers.key(memberId), {
+      caller: memberId,
+    });
   }
 
   /**
    * Commit(), by anyone. The record is the core's: it stays off the ledger,
    * the chaincode verifies nothing of it.
    */
-  public async commit(): Promise<void> {
-    await this.send("Commit", []);
+  public async commit(_record?: unknown, callerId?: string): Promise<void> {
+    await this.send(
+      "Commit",
+      [],
+      undefined,
+      callerId === undefined ? {} : { caller: callerId },
+    );
   }
 
   /**
@@ -230,9 +229,29 @@ export class FabricEscrowTarget implements ITargetLedger {
     return (await this.call("IsStaged", [String(leafIndex)])) === "true";
   }
 
+  public async isStagedBatch(
+    firstIndex: number,
+    count: number,
+  ): Promise<readonly boolean[]> {
+    if (this.facade instanceof SimulatedFabricLedger) {
+      return this.facade.simulatedCore
+        .deployedEscrow()
+        .isStagedBatch(firstIndex, count);
+    }
+    return Promise.all(
+      Array.from({ length: Math.max(0, count) }, (_, offset) =>
+        this.isStaged(firstIndex + offset),
+      ),
+    );
+  }
+
   /** What the escrow stores for each entry, as the chaincode holds it. */
   public async migrationGranularity(): Promise<EscrowGranularity> {
     return (await this.state()).migrationGranularity;
+  }
+
+  public async globalTimeoutHeight(): Promise<number> {
+    return Number(await this.call("GlobalTimeout"));
   }
 
   public async claimedCount(): Promise<number> {
@@ -272,6 +291,25 @@ export class FabricEscrowTarget implements ITargetLedger {
       state.set(key, await this.call("FinalGet", [key]));
     }
     return state;
+  }
+
+  public async finalGet(key: string): Promise<string | null> {
+    const out = await this.call("FinalGet", [key]);
+    return out === "" ? null : out;
+  }
+
+  public async finalHas(key: string): Promise<boolean> {
+    return (await this.call("FinalHas", [key])) === "true";
+  }
+
+  public async finalVerify(
+    key: string,
+    layer: number,
+    value: string,
+  ): Promise<boolean> {
+    return (
+      (await this.call("FinalVerify", [key, String(layer), value])) === "true"
+    );
   }
 
   /** The staged transactions, by leaf index. */
@@ -315,7 +353,9 @@ export class FabricEscrowTarget implements ITargetLedger {
     method: keyof typeof ENTRY_POINTS,
     params: readonly string[],
     signer?: string,
+    extra: Partial<EscrowReceipt> = {},
   ): Promise<void> {
+    const calldataBytes = params.join("").length;
     const response = await this.facade.transact({
       channelName: this.deployment.channelName ?? "mychannel",
       contractName: this.deployment.contractId,
@@ -327,12 +367,19 @@ export class FabricEscrowTarget implements ITargetLedger {
     if (method === "Commit") {
       this.lastCommitTxId = response.transactionId;
     }
-    // Fabric meters no gas: the receipt tells the transaction by its id. A
-    // transaction of a simulated ledger settles at once.
+    const changed =
+      method === "StoreBatch" &&
+      (response.functionOutput === "true" ||
+        response.functionOutput === "false")
+        ? response.functionOutput === "true"
+        : undefined;
     const receipt: EscrowReceipt = {
       entryPoint: ENTRY_POINTS[method],
       transactionHash: response.transactionId,
       status: "mined",
+      calldataBytes,
+      ...(changed === undefined ? {} : { changed }),
+      ...extra,
     };
     for (const listener of this.receiptListeners) {
       listener(receipt);

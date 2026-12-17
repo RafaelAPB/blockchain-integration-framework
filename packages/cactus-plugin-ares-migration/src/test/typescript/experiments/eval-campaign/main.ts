@@ -142,6 +142,10 @@ interface RunAsk {
   readonly remeasure: string | undefined;
   readonly maxLoad: number | undefined;
   readonly runs: number | undefined;
+  readonly workers?: number;
+  readonly cores?: number;
+  readonly maxBlocks?: number;
+  readonly maxBatches?: number;
 }
 
 /** What render was asked for: where the output goes, and whether the tables are written again. */
@@ -282,6 +286,10 @@ function campaignOf(
     remeasure: ask.remeasure,
     maxLoad: ask.maxLoad,
     runs: ask.runs,
+    workers: ask.workers,
+    cores: ask.cores,
+    maxBlocks: ask.maxBlocks,
+    maxBatches: ask.maxBatches,
     launch: environment.launch,
     now: environment.now,
     out: io.out,

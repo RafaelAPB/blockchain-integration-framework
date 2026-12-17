@@ -38,6 +38,7 @@
 import { MigrationGranularity } from "../../protocol/ares-cfg";
 import { contractAddress } from "./legacy-transaction";
 import {
+  DEFAULT_GLOBAL_TIMEOUT_HEIGHT,
   EscrowEntry,
   EscrowGranularity,
   GRANULARITY_CODES,
@@ -50,12 +51,13 @@ import {
   EscrowDisciplineError,
   EscrowEntryPoint,
   EscrowReceipt,
+  ITargetBatchLimits,
   ITargetLedger,
   StagedCall,
 } from "../../migration/target-ledger";
 import { keccak256Hashing } from "../../cryptography/hashing";
 import { encodeCall } from "./abi";
-import { hexToBytes, normalizeAddress } from "./hex";
+import { bytesToHex, hexToBytes, normalizeAddress } from "./hex";
 import {
   ESCROW_SIGNATURES,
   decodeBool,
@@ -64,6 +66,7 @@ import {
   decodePreparedTuple,
   decodeStagedEntry,
   decodeUint,
+  encodeFinalGet,
   encodeView,
 } from "./escrow-calls";
 import {
@@ -110,10 +113,14 @@ export interface JsonRpcTargetLedgerOptions {
    * with it; an escrow that stores the latest value of each key when the
    * option names none.
    */
-  readonly migrationGranularity?: MigrationGranularity;
+  readonly migrationGranularity?: MigrationGranularity | EscrowGranularity;
+  /** Last target block height at which commit() executes (delta_G). */
+  readonly globalTimeoutHeight?: number;
   /** The key of each member, by member id. */
   readonly signers: Readonly<Record<string, EvmSigningAccount>>;
-  /** The account that stages the plan and submits the commit. */
+  /** Additional named signers for open `storeBatch` / outsider callers. */
+  readonly extraSigners?: Readonly<Record<string, EvmSigner>>;
+  /** The account that stages the plan and submits the commit by default. */
   readonly writer: EvmSigner;
   /**
    * The keccak-256 of the runtime code the escrow must run, as a
@@ -138,13 +145,17 @@ export interface JsonRpcTargetLedgerOptions {
    * node must answer a batch of requests, as the local node does.
    */
   readonly readBatchSize?: number;
-  /** The gas limit of a stage transaction, sent without an estimate; one million when omitted. */
-  readonly stageGasLimit?: bigint;
   /**
-   * The gas limit of a stageBatch transaction. Sent without an estimate when
-   * given; the node estimates it when omitted, as a block costs by its size.
+   * The gas limit of a `storeBatch` transaction. Sent without an estimate when
+   * given; the node estimates it when omitted, as a batch costs by its size.
    */
+  readonly storeBatchGasLimit?: bigint;
+  /** Legacy alias for `storeBatchGasLimit` when `blockSize == 1`. */
+  readonly stageGasLimit?: bigint;
+  /** Legacy alias for `storeBatchGasLimit`. */
   readonly stageBatchGasLimit?: bigint;
+  /** Optional target transaction/block limit overrides for testing. */
+  readonly targetLimits?: ITargetBatchLimits;
   readonly fetchImpl?: FetchLike;
   readonly timeoutMs?: number;
   /**
@@ -159,12 +170,16 @@ export interface JsonRpcTargetLedgerOptions {
 export interface EntryPointCost {
   readonly entryPoint:
     | "prepare"
-    | "stage"
-    | "stageBatch"
+    | "storeBatch"
     | "claim"
     | "approve"
     | "commit";
   readonly receipt: EvmReceipt;
+  readonly caller?: string;
+  readonly firstIndex?: number;
+  readonly blockSize?: number;
+  readonly calldataBytes?: number;
+  readonly changed?: boolean;
 }
 
 const ZERO_LABEL = `0x${"00".repeat(32)}`;
@@ -212,6 +227,11 @@ function sameControllerSet(
  * names, the latest value of each key when it names none. Refused before
  * anything is deployed for a level no escrow can be deployed with.
  */
+/** EIP-7825 per-transaction gas cap (Osaka, 2^24 = 16,777,216). */
+export const EIP_7825_TX_GAS_CAP = 16_777_216;
+/** Standard Ethereum p2p transaction size limit (128 KiB). */
+export const DEFAULT_EVM_MAX_TX_BYTES = 131_072;
+
 function storedGranularityOf(
   options: Pick<JsonRpcTargetLedgerOptions, "migrationGranularity">,
 ): EscrowGranularity {
@@ -224,6 +244,12 @@ function storedGranularityOf(
   return granularity;
 }
 
+interface PendingMeta {
+  readonly caller?: string;
+  readonly firstIndex?: number;
+  readonly blockSize?: number;
+}
+
 export class JsonRpcTargetLedger implements ITargetLedger {
   readonly ledgerId: string;
   private readonly node: JsonRpcEscrow;
@@ -231,15 +257,19 @@ export class JsonRpcTargetLedger implements ITargetLedger {
   private readonly committee: readonly string[];
   private readonly quorum: number;
   private readonly expectedGranularity: EscrowGranularity | undefined;
+  private readonly expectedGlobalTimeout: number | undefined;
   private readonly signers: Readonly<Record<string, EvmSigningAccount>>;
+  private readonly extraSigners: Readonly<Record<string, EvmSigner>>;
   private readonly deploymentCode?: Uint8Array;
   private deployment?: Promise<void>;
   private creationReceipt: EvmReceipt | null = null;
   private readonly memberOfAddress: ReadonlyMap<string, string>;
   private readonly writer: EvmSigner;
   private readonly expectedCodeDigest: string | undefined;
-  private readonly stageGasLimit: bigint;
-  private readonly stageBatchGasLimit: bigint | undefined;
+  private readonly storeBatchGasLimit: bigint | undefined;
+  private readonly singleEntryGasLimit: bigint | undefined;
+  private readonly configuredTargetLimits: ITargetBatchLimits | undefined;
+  private cachedTargetLimits: ITargetBatchLimits | null = null;
   private readonly costs: EntryPointCost[] = [];
   /** The receipts of the transactions sent and not yet awaited, in the order of the sends. */
   private pending: {
@@ -247,6 +277,7 @@ export class JsonRpcTargetLedger implements ITargetLedger {
     readonly receipt: Promise<EvmReceipt>;
     /** When the transaction was sent: the time of its receipt is measured from it. */
     readonly sentAt: number;
+    readonly meta?: PendingMeta;
   }[] = [];
   /**
    * The listeners of the run's operation log: one report for every
@@ -283,11 +314,15 @@ export class JsonRpcTargetLedger implements ITargetLedger {
     this.quorum = options.quorum;
     this.expectedGranularity =
       options.migrationGranularity === undefined ? undefined : granularity;
+    this.expectedGlobalTimeout = options.globalTimeoutHeight;
     this.signers = options.signers;
+    this.extraSigners = options.extraSigners ?? {};
     this.writer = options.writer;
     this.expectedCodeDigest = options.expectedCodeDigest;
-    this.stageGasLimit = options.stageGasLimit ?? 1_000_000n;
-    this.stageBatchGasLimit = options.stageBatchGasLimit;
+    this.storeBatchGasLimit =
+      options.storeBatchGasLimit ?? options.stageBatchGasLimit;
+    this.singleEntryGasLimit = options.stageGasLimit;
+    this.configuredTargetLimits = options.targetLimits;
     this.memberOfAddress = new Map(
       options.committee.map((member) => [
         normalizeAddress(options.signers[member].address),
@@ -341,6 +376,7 @@ export class JsonRpcTargetLedger implements ITargetLedger {
       [...this.memberOfAddress.keys()],
       this.quorum,
       GRANULARITY_CODES[this.expectedGranularity ?? "packed"],
+      this.expectedGlobalTimeout ?? DEFAULT_GLOBAL_TIMEOUT_HEIGHT,
     );
     if (result.address !== this.address)
       throw new EvmDeploymentMismatch("Unexpected CREATE address");
@@ -406,6 +442,7 @@ export class JsonRpcTargetLedger implements ITargetLedger {
       addresses,
       options.quorum,
       GRANULARITY_CODES[storedGranularityOf(options)],
+      options.globalTimeoutHeight ?? DEFAULT_GLOBAL_TIMEOUT_HEIGHT,
     );
     return {
       ledger: new JsonRpcTargetLedger({
@@ -476,6 +513,14 @@ export class JsonRpcTargetLedger implements ITargetLedger {
         );
       }
     }
+    if (this.expectedGlobalTimeout !== undefined) {
+      const storedTimeout = Number(await this.node.globalTimeout(this.address));
+      if (storedTimeout !== this.expectedGlobalTimeout) {
+        throw new EvmDeploymentMismatch(
+          `evm target: the escrow at ${this.address} has globalTimeout ${storedTimeout}, the configuration says ${this.expectedGlobalTimeout}`,
+        );
+      }
+    }
     if (this.expectedCodeDigest !== undefined) {
       const code = await this.node.codeOf(this.address);
       const digest = `0x${Buffer.from(keccak256Hashing.keccak256([code])).toString("hex")}`;
@@ -512,61 +557,61 @@ export class JsonRpcTargetLedger implements ITargetLedger {
   }
 
   /**
-   * stage(c*, d*, index, layer, key, value, proof), by the writer. The
-   * transaction is sent and not awaited: the plan's transactions follow one
-   * another, and a failure surfaces at the next awaited operation.
+   * storeBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof),
+   * by the writer (or `callerId`): an aligned batch of entries (from 1
+   * upwards) with one Merkle proof. Sent and not awaited so batches pipeline;
+   * a failure surfaces at the next awaited operation.
    */
-  async stage(
-    cStar: string,
-    dStar: string,
-    transaction: StagedCall,
-  ): Promise<void> {
-    await this.checkDeployment();
-    const sent = await this.node.stage(
-      this.writer,
-      this.address,
-      bytesOfLabel(cStar),
-      bytesOfLabel(dStar),
-      transaction,
-      utf8(transaction.key),
-      utf8(transaction.value),
-      this.stageGasLimit,
-    );
-    const receipt = sent.receipt;
-    // Awaited later; a rejection before then is not to go unhandled.
-    void receipt.catch(() => undefined);
-    this.pending.push({ entryPoint: "stage", receipt, sentAt: Date.now() });
-  }
-
-  /**
-   * stageBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof),
-   * by the writer: one block of entries with one proof. Sent and not
-   * awaited like a stage; a failure surfaces at the next awaited
-   * operation. The node estimates its gas unless a limit is given, as a
-   * block costs by its size.
-   */
-  async stageBatch(
+  async storeBatch(
     cStar: string,
     dStar: string,
     batch: StagedPlanBatch,
+    callerId?: string,
   ): Promise<void> {
     await this.checkDeployment();
-    const sent = await this.node.stageBatch(
-      this.writer,
+    const signer = this.writerSignerOf(callerId);
+    const gasLimit =
+      this.storeBatchGasLimit ??
+      (batch.blockSize === 1 ? this.singleEntryGasLimit : undefined);
+    const sent = await this.node.storeBatch(
+      signer,
       this.address,
       bytesOfLabel(cStar),
       bytesOfLabel(dStar),
       batch,
-      this.stageBatchGasLimit,
+      gasLimit,
     );
     const receipt = sent.receipt;
     // Awaited later; a rejection before then is not to go unhandled.
     void receipt.catch(() => undefined);
     this.pending.push({
-      entryPoint: "stageBatch",
+      entryPoint: "storeBatch",
       receipt,
       sentAt: Date.now(),
+      meta: {
+        caller: signer.address,
+        firstIndex: batch.firstIndex,
+        blockSize: batch.blockSize,
+      },
     });
+  }
+
+  /** Queries the node's block gas limit and enforces EIP-7825 + p2p payload limits. */
+  async targetLimits(): Promise<ITargetBatchLimits> {
+    if (this.cachedTargetLimits !== null) {
+      return this.cachedTargetLimits;
+    }
+    const rawBlockLimit = await this.node.blockGasLimit().catch(() => null);
+    const blockGasLimit =
+      this.configuredTargetLimits?.blockGasLimit ??
+      (rawBlockLimit !== null ? Number(rawBlockLimit) : 30_000_000);
+    const maxTxGas =
+      this.configuredTargetLimits?.maxTxGas ??
+      Math.min(blockGasLimit, EIP_7825_TX_GAS_CAP);
+    const maxTxBytes =
+      this.configuredTargetLimits?.maxTxBytes ?? DEFAULT_EVM_MAX_TX_BYTES;
+    this.cachedTargetLimits = { maxTxGas, blockGasLimit, maxTxBytes };
+    return this.cachedTargetLimits;
   }
 
   /**
@@ -579,38 +624,50 @@ export class JsonRpcTargetLedger implements ITargetLedger {
     transaction: StagedCall,
   ): Promise<void> {
     await this.settle();
-    await this.call("claim", () =>
-      this.node.claim(
-        this.writer,
-        this.address,
-        bytesOfLabel(cStar),
-        bytesOfLabel(dStar),
-        transaction,
-        utf8(transaction.key),
-        utf8(transaction.value),
-      ),
+    await this.call(
+      "claim",
+      () =>
+        this.node.claim(
+          this.writer,
+          this.address,
+          bytesOfLabel(cStar),
+          bytesOfLabel(dStar),
+          transaction,
+          utf8(transaction.key),
+          utf8(transaction.value),
+        ),
+      {
+        caller: this.writer.address,
+        firstIndex: transaction.index,
+        blockSize: 1,
+      },
     );
   }
 
   /** approve(c*, d*), in the name of the member that approves. */
   async approve(memberId: string, cStar: string, dStar: string): Promise<void> {
     await this.settle();
-    await this.call("approve", () =>
-      this.node.approve(
-        this.signerOf(memberId),
-        this.address,
-        bytesOfLabel(cStar),
-        bytesOfLabel(dStar),
-      ),
+    const signer = this.signerOf(memberId);
+    await this.call(
+      "approve",
+      () =>
+        this.node.approve(
+          signer,
+          this.address,
+          bytesOfLabel(cStar),
+          bytesOfLabel(dStar),
+        ),
+      { caller: signer.address },
     );
   }
 
-  /** commit(), by the writer: the contract takes no argument, the record is the core's. */
-  async commit(): Promise<void> {
+  /** commit(), by the writer (or `callerId`): the contract takes no argument, the record is the core's. */
+  async commit(_record?: unknown, callerId?: string): Promise<void> {
     await this.settle();
-    await this.call("commit", () =>
-      this.node.commit(this.writer, this.address),
-    );
+    const signer = this.writerSignerOf(callerId);
+    await this.call("commit", () => this.node.commit(signer, this.address), {
+      caller: signer.address,
+    });
   }
 
   /**
@@ -679,10 +736,25 @@ export class JsonRpcTargetLedger implements ITargetLedger {
     return this.node.isStaged(this.address, leafIndex);
   }
 
+  /** Batched check for `[firstIndex, firstIndex + count)` in at most ceil(count / MAX_BATCH_SIZE) RPC requests. */
+  async isStagedBatch(
+    firstIndex: number,
+    count: number,
+  ): Promise<readonly boolean[]> {
+    await this.settle();
+    return this.node.areStaged(this.address, firstIndex, count, MAX_BATCH_SIZE);
+  }
+
   /** What the escrow stores for each entry, as its `granularity()` view names it. */
   async migrationGranularity(): Promise<EscrowGranularity> {
     await this.settle();
     return granularityOfCode(await this.node.granularity(this.address));
+  }
+
+  /** Global timeout height (delta_G) deployed on the escrow. */
+  async globalTimeoutHeight(): Promise<number> {
+    await this.settle();
+    return Number(await this.node.globalTimeout(this.address));
   }
 
   /** The number of entries the users claimed at packed digest; 0 under another granularity. */
@@ -748,6 +820,36 @@ export class JsonRpcTargetLedger implements ITargetLedger {
    */
   async settledFinalState(): Promise<ReadonlyMap<string, string> | null> {
     return this.readFinalState(MAX_BATCH_SIZE);
+  }
+
+  async finalGet(key: string): Promise<string | null> {
+    await this.settle();
+    if (!(await this.isCommitted()) || key.length === 0) {
+      return null;
+    }
+    const raw = await this.node.call(this.address, encodeFinalGet(utf8(key)));
+    const bytes = decodeBytes(raw);
+    if (bytes.length === 0) {
+      return null;
+    }
+    const gran = await this.migrationGranularity();
+    return gran === "digest"
+      ? bytesToHex(bytes)
+      : Buffer.from(bytes).toString("utf8");
+  }
+
+  async finalHas(key: string): Promise<boolean> {
+    await this.settle();
+    return this.node.finalHas(this.address, utf8(key));
+  }
+
+  async finalVerify(
+    key: string,
+    layer: number,
+    value: string,
+  ): Promise<boolean> {
+    await this.settle();
+    return this.node.finalVerify(this.address, utf8(key), layer, utf8(value));
   }
 
   /** The final state, in requests of `size` views at most. */
@@ -906,6 +1008,27 @@ export class JsonRpcTargetLedger implements ITargetLedger {
     return signer;
   }
 
+  /** Resolves an EvmSigner for open calls (`stage`, `stageBatch`, `commit`): extraSigners, member EvmSigner, or default writer. */
+  private writerSignerOf(callerId?: string): EvmSigner {
+    if (callerId === undefined) {
+      return this.writer;
+    }
+    const extra = this.extraSigners[callerId];
+    if (extra !== undefined) {
+      return extra;
+    }
+    const member = this.signers[callerId];
+    if (member !== undefined && "privateKey" in member) {
+      return member;
+    }
+    return this.writer;
+  }
+
+  /** Current block number of the node. */
+  public blockNumber(): Promise<bigint> {
+    return this.node.blockNumber();
+  }
+
   /**
    * Awaits the receipts of every transaction sent and not yet awaited, and
    * deals with each in the order of the sends: a receipt is kept as a cost
@@ -934,15 +1057,17 @@ export class JsonRpcTargetLedger implements ITargetLedger {
       const sent = pending[index] as {
         entryPoint: EntryPointCost["entryPoint"];
         sentAt: number;
+        meta?: PendingMeta;
       };
       if (result.ok) {
-        this.record(sent.entryPoint, result.receipt, sent.sentAt);
+        this.record(sent.entryPoint, result.receipt, sent.sentAt, sent.meta);
       } else {
         // Every failure is dealt with, as the revert of a transaction is a receipt to keep and to hand over; the first is what this call fails with.
         const error = this.failureOf(
           sent.entryPoint,
           result.error,
           sent.sentAt,
+          sent.meta,
         );
         if (!failed) {
           failed = true;
@@ -959,15 +1084,16 @@ export class JsonRpcTargetLedger implements ITargetLedger {
   private async call(
     entryPoint: EntryPointCost["entryPoint"],
     send: () => Promise<EvmReceipt>,
+    meta?: PendingMeta,
   ): Promise<void> {
     const sentAt = Date.now();
     let receipt: EvmReceipt;
     try {
       receipt = await send();
     } catch (error) {
-      throw this.failureOf(entryPoint, error, sentAt);
+      throw this.failureOf(entryPoint, error, sentAt, meta);
     }
-    this.record(entryPoint, receipt, sentAt);
+    this.record(entryPoint, receipt, sentAt, meta);
   }
 
   /**
@@ -978,9 +1104,26 @@ export class JsonRpcTargetLedger implements ITargetLedger {
     entryPoint: EntryPointCost["entryPoint"],
     receipt: EvmReceipt,
     sentAt: number,
+    meta?: PendingMeta,
   ): void {
-    this.costs.push({ entryPoint, receipt });
-    this.report(entryPoint, receipt, "mined", sentAt);
+    const calldataBytes =
+      this.node.calldataBytesOf(receipt.transactionHash) ?? undefined;
+    const isStaging = entryPoint === "storeBatch";
+    const changed =
+      isStaging && receipt.logCount !== undefined
+        ? receipt.logCount > 0
+        : undefined;
+    const enriched: Partial<EntryPointCost> = {
+      ...(meta?.caller === undefined ? {} : { caller: meta.caller }),
+      ...(meta?.firstIndex === undefined
+        ? {}
+        : { firstIndex: meta.firstIndex }),
+      ...(meta?.blockSize === undefined ? {} : { blockSize: meta.blockSize }),
+      ...(calldataBytes === undefined ? {} : { calldataBytes }),
+      ...(changed === undefined ? {} : { changed }),
+    };
+    this.costs.push({ entryPoint, receipt, ...enriched });
+    this.report(entryPoint, receipt, "mined", sentAt, enriched);
   }
 
   /** One report to the listeners of the operation log: a transaction, its receipt, and when it was sent. */
@@ -989,6 +1132,7 @@ export class JsonRpcTargetLedger implements ITargetLedger {
     receipt: EvmReceipt,
     status: EscrowReceipt["status"],
     sentAt: number,
+    enriched: Partial<EscrowReceipt> = {},
   ): void {
     const reported: EscrowReceipt = {
       entryPoint,
@@ -996,30 +1140,37 @@ export class JsonRpcTargetLedger implements ITargetLedger {
       status,
       gasUsed: Number(receipt.gasUsed),
       receiptMs: Date.now() - sentAt,
+      ...enriched,
     };
     for (const listener of this.receiptListeners) {
       listener(reported);
     }
   }
 
-  /**
-   * The error a failed operation surfaces as. A revert that names a
-   * violation of the escrow discipline is a refusal of the port
-   * (EscrowDisciplineError); the transaction of the revert is kept as a cost
-   * and reported all the same, as its gas is spent. Anything else - a
-   * require(string), a Panic, a reorganisation, a node that cannot be
-   * reached - is a failure of the transport or of the deployment, and
-   * surfaces as it is.
-   */
   private failureOf(
     operation: Operation,
     error: unknown,
     sentAt: number,
+    meta?: PendingMeta,
   ): unknown {
     if (error instanceof EvmTransactionReverted) {
-      // The gas of a reverted transaction is spent: its receipt is a cost, as that of a mined one.
-      this.costs.push({ entryPoint: operation, receipt: error.receipt });
-      this.report(operation, error.receipt, "reverted", sentAt);
+      const calldataBytes =
+        this.node.calldataBytesOf(error.receipt.transactionHash) ?? undefined;
+      const enriched: Partial<EntryPointCost> = {
+        ...(meta?.caller === undefined ? {} : { caller: meta.caller }),
+        ...(meta?.firstIndex === undefined
+          ? {}
+          : { firstIndex: meta.firstIndex }),
+        ...(meta?.blockSize === undefined ? {} : { blockSize: meta.blockSize }),
+        ...(calldataBytes === undefined ? {} : { calldataBytes }),
+        changed: false,
+      };
+      this.costs.push({
+        entryPoint: operation,
+        receipt: error.receipt,
+        ...enriched,
+      });
+      this.report(operation, error.receipt, "reverted", sentAt, enriched);
       return new EscrowDisciplineError(
         error.violation,
         `${operation} reverted in transaction ${error.receipt.transactionHash}: ${error.message}`,

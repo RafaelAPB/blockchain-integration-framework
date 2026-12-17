@@ -16,7 +16,7 @@ import {
   InMemoryTargetLedger,
   MergeAbortedError,
   MemberPhase,
-  buildMigrationPlan,
+  buildPlanWithDigest,
   checkInvariants,
   checkpointDigest,
   digestConfig,
@@ -28,6 +28,8 @@ import {
   keccak256Hex,
   mergeViews,
   readEscrowSnapshot,
+  singleEntryBatchOf,
+  stagingUnitsOf,
 } from "../../../main/typescript/index";
 
 import {
@@ -67,6 +69,7 @@ describe("Ares happy path (Algorithms 1-3)", () => {
     const config = makeConfig({
       memberIds: ["M1", "M2"],
       quorumSize: 2,
+      batchSize: 1,
     });
     const fixture: CommitteeFixture = makeCommittee({
       memberIds: ["M1", "M2"],
@@ -164,16 +167,16 @@ describe("Ares happy path (Algorithms 1-3)", () => {
     // checkpoint before it and of the layer it closes, back to c*.
     // Changed on 2026-12-06: before, an entry was the digest of all the
     // digests confirmed so far, hashed again at every layer.
-    const layers = buildMigrationPlan(outcome.consolidatedView, config);
+    const units = stagingUnitsOf(
+      buildPlanWithDigest(outcome.consolidatedView, config),
+      config,
+    );
     let previousCheckpoint = outcome.cStarDigest;
-    layers.forEach((layer, index) => {
+    units.forEach((unit, index) => {
       const record = outcome.evidence.checkpoints[index];
       expect(record).toBeDefined();
-      expect(record.layerDigest).toBe(layer.layerDigest);
-      previousCheckpoint = checkpointDigest(
-        previousCheckpoint,
-        layer.layerDigest,
-      );
+      expect(record.layerDigest).toBe(unit.digest);
+      previousCheckpoint = checkpointDigest(previousCheckpoint, unit.digest);
       expect(record.processedPrefixDigest).toBe(previousCheckpoint);
     });
     expect(commitRecord?.finalCheckpoint).toBe(previousCheckpoint);
@@ -254,7 +257,11 @@ describe("Migration escrow discipline (TCB seam, Section 3.5)", () => {
   test("staging before preparing is refused", async () => {
     const plan = await preparedEscrow(1);
     await expect(
-      unpreparedEscrow().stage(plan.cStar, plan.dStar, plan.transactions[0]),
+      unpreparedEscrow().storeBatch(
+        plan.cStar,
+        plan.dStar,
+        singleEntryBatchOf(plan.transactions[0]),
+      ),
     ).rejects.toThrow(EscrowDisciplineError);
   });
 
@@ -292,7 +299,11 @@ describe("Migration escrow discipline (TCB seam, Section 3.5)", () => {
     );
     expect(await plan.target.activationCount()).toBe(1); // still exactly once
     await expect(
-      plan.target.stage(plan.cStar, plan.dStar, plan.transactions[0]),
+      plan.target.storeBatch(
+        plan.cStar,
+        plan.dStar,
+        singleEntryBatchOf(plan.transactions[0]),
+      ),
     ).rejects.toThrow(EscrowDisciplineError);
   });
 });
@@ -389,8 +400,8 @@ const canonical = jest.requireActual<
   typeof import("../../../main/typescript/cryptography/canonical")
 >("../../../main/typescript/cryptography/canonical");
 
-/** A 32-byte digest, as the protocol writes it: 64 characters of hex. */
-const DIGEST = /^[0-9a-f]{64}$/;
+/** A 32-byte digest, with or without 0x prefix. */
+const DIGEST = /^(0x)?[0-9a-f]{64}$/;
 
 /**
  * What is digested for a checkpoint: the digest of the batch and of the
@@ -438,6 +449,7 @@ function committeeOfKeys(count: number): {
     memberIds: ["M1", "M2"],
     quorumSize: 2,
     scope: keys,
+    batchSize: 1,
   });
   const fixture = makeCommittee({
     memberIds: ["M1", "M2"],
@@ -509,9 +521,10 @@ describe("The checkpoints form a chain (Invariant 5)", () => {
     // What the run fed the hash function, read before the test digests
     // anything itself: the spy is at the hash function, which the test shares.
     const runHashes = checkpointHashes();
-    const batches = buildMigrationPlan(outcome.consolidatedView, config).map(
-      (layer) => layer.layerDigest,
-    );
+    const batches = stagingUnitsOf(
+      buildPlanWithDigest(outcome.consolidatedView, config),
+      config,
+    ).map((unit) => unit.digest);
     expect(evidence.checkpoints.map((checkpoint) => checkpoint.index)).toEqual([
       0, 1, 2, 3,
     ]);
@@ -551,9 +564,10 @@ describe("The checkpoints form a chain (Invariant 5)", () => {
 
   test("a batch that is reordered, dropped or replaced changes every checkpoint from it on, and none before; another c* changes them all", async () => {
     const { config, outcome } = await committedOver(4);
-    const batches = buildMigrationPlan(outcome.consolidatedView, config).map(
-      (layer) => layer.layerDigest,
-    );
+    const batches = stagingUnitsOf(
+      buildPlanWithDigest(outcome.consolidatedView, config),
+      config,
+    ).map((unit) => unit.digest);
     const honest = outcome.evidence.checkpoints.map(
       (checkpoint) => checkpoint.processedPrefixDigest,
     );

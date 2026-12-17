@@ -387,3 +387,142 @@ def halved_slopes(points: Sequence[tuple[float, float]]) -> HalfSlopes:
         slope_of(smaller_fit, tuple(sizes[:cut])),
         slope_of(larger_fit, tuple(sizes[cut:])),
     )
+
+
+class LogLogFit(NamedTuple):
+    """Power-law fit ``log10(latency) = intercept + exponent * log10(size)``."""
+
+    intercept: float
+    exponent: float
+    exponent_interval: tuple[float, float] | None
+    r_squared: float | None
+    points: int
+
+
+def fit_loglog(points: Sequence[tuple[float, float]]) -> LogLogFit | None:
+    """Fits ``log10(y) = a + b * log10(x)`` across strictly positive points."""
+    positive = [
+        (math.log10(float(x)), math.log10(float(y)))
+        for x, y in points
+        if x > 0.0 and y > 0.0
+    ]
+    distinct = len({x for x, _ in positive})
+    if len(positive) < 2 or distinct < 2:
+        return None
+    line = fit_line(positive)
+    return LogLogFit(
+        intercept=line.fixed_cost,
+        exponent=line.cost_per_entry,
+        exponent_interval=line.cost_per_entry_interval,
+        r_squared=line.r_squared,
+        points=line.points,
+    )
+
+
+class QuadraticFit(NamedTuple):
+    """Quadratic curve ``y = a + b * n + c * n^2`` and nested F-test t-statistic."""
+
+    fixed: float
+    per_unit: float
+    per_unit_squared: float
+    rss: float
+    term_t: float | None
+
+
+def fit_quadratic(points: Sequence[tuple[float, float]]) -> QuadraticFit | None:
+    """Least-squares quadratic fit ``y = a + b * x + c * x^2``."""
+    distinct = len({float(x) for x, _ in points})
+    if len(points) < 3 or distinct < 3:
+        return None
+    xs = np.asarray([float(x) for x, _ in points], dtype=float)
+    ys = np.asarray([float(y) for _, y in points], dtype=float)
+    vander = np.column_stack([np.ones_like(xs), xs, xs * xs])
+    coeffs, _, _, _ = np.linalg.lstsq(vander, ys, rcond=None)
+    a, b, c = (float(coeffs[0]), float(coeffs[1]), float(coeffs[2]))
+    residuals = ys - (a + b * xs + c * xs * xs)
+    rss_quad = float(residuals @ residuals)
+    line = fit_line(points)
+    df_quad = len(points) - 3
+    term_t: float | None = None
+    if df_quad >= 1 and rss_quad > 0.0 and line.residual_sum_of_squares >= rss_quad:
+        term_t = math.sqrt(
+            (line.residual_sum_of_squares - rss_quad) / (rss_quad / df_quad)
+        )
+    return QuadraticFit(a, b, c, rss_quad, term_t)
+
+
+class BatchGasFit(NamedTuple):
+    """Part E, item 5 batch-size gas fit: ``gas = g0 + g1 * b + g2 * (D - log2(b))``."""
+
+    g0_tx_gas: float
+    g1_entry_gas: float
+    g2_proof_level_gas: float
+    g0_interval: tuple[float, float] | None
+    g1_interval: tuple[float, float] | None
+    g2_interval: tuple[float, float] | None
+    r_squared: float | None
+    diminishing_batch_size: int
+
+
+def fit_batch_gas(
+    points: Sequence[tuple[int, float, int]]
+) -> BatchGasFit | None:
+    """Fits ``gas_per_tx = g0 + g1 * b + g2 * (D - log2(b))`` from ``(b, gas_per_tx, D)``."""
+    if len(points) < 3:
+        return None
+    bs = np.asarray([float(b) for b, _, _ in points], dtype=float)
+    ys = np.asarray([float(g) for _, g, _ in points], dtype=float)
+    levels = np.asarray(
+        [float(d) - math.log2(float(b)) for b, _, d in points], dtype=float
+    )
+    design = np.column_stack([np.ones_like(bs), bs, levels])
+    rank = int(np.linalg.matrix_rank(design))
+    if rank < 2:
+        return None
+    if rank < 3:
+        # Collinear proof-level column (e.g. only 2 distinct batch sizes): fit g0 + g1*b with g2=0.
+        sub = np.column_stack([np.ones_like(bs), bs])
+        coeffs2, _, _, _ = np.linalg.lstsq(sub, ys, rcond=None)
+        g0, g1, g2 = float(coeffs2[0]), float(coeffs2[1]), 0.0
+        intervals = (None, None, None)
+        res = ys - (g0 + g1 * bs)
+    else:
+        coeffs, _, _, _ = np.linalg.lstsq(design, ys, rcond=None)
+        g0, g1, g2 = float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
+        res = ys - design @ coeffs
+        dof = len(points) - 3
+        if dof >= 1:
+            sigma2 = float(res @ res) / dof
+            cov = sigma2 * np.linalg.pinv(design.T @ design)
+            q = t975(dof)
+            se = [math.sqrt(max(0.0, float(cov[i, i]))) for i in range(3)]
+            intervals = (
+                (g0 - q * se[0], g0 + q * se[0]),
+                (g1 - q * se[1], g1 + q * se[1]),
+                (g2 - q * se[2], g2 + q * se[2]),
+            )
+        else:
+            intervals = (None, None, None)
+    tot = float(((ys - ys.mean()) ** 2).sum())
+    rss = float(res @ res)
+    r2 = max(0.0, 1.0 - rss / tot) if tot > 0.0 else None
+    max_d = max(int(d) for _, _, d in points)
+    diminishing_b = 1024
+    for cand in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512):
+        cur = g1 + (g0 + g2 * max(0.0, max_d - math.log2(cand))) / cand
+        nxt = g1 + (g0 + g2 * max(0.0, max_d - math.log2(cand * 2))) / (cand * 2)
+        if cur > 0 and (cur - nxt) / cur < 0.01:
+            diminishing_b = cand
+            break
+    return BatchGasFit(
+        g0_tx_gas=g0,
+        g1_entry_gas=g1,
+        g2_proof_level_gas=g2,
+        g0_interval=intervals[0],
+        g1_interval=intervals[1],
+        g2_interval=intervals[2],
+        r_squared=r2,
+        diminishing_batch_size=diminishing_b,
+    )
+
+

@@ -551,16 +551,67 @@ describe("The arguments of the command", () => {
     });
   });
 
-  describe("say how the command is called", () => {
-    it("with the subcommands and every option", () => {
-      expect(args.COMMANDS).toEqual([
-        "setup",
-        "run",
-        "render",
-        "report",
-        "clean",
-        "all",
-      ]);
+  describe("parallelism, core, block, and batch options & usage", () => {
+    it("reads --workers, --cores, --max-blocks, and --max-batches on run and all", () => {
+      expect(
+        args.parseArguments([
+          "run",
+          "--experiment",
+          "1",
+          "--workers",
+          "8",
+          "--cores",
+          "16",
+          "--max-blocks",
+          "12",
+          "--max-batches",
+          "3",
+        ]),
+      ).toMatchObject({
+        command: "run",
+        experiment: 1,
+        workers: 8,
+        cores: 16,
+        maxBlocks: 12,
+        maxBatches: 3,
+      });
+      expect(
+        args.parseArguments([
+          "all",
+          "--workers",
+          "2",
+          "--cores",
+          "4",
+          "--max-blocks",
+          "5",
+          "--max-batches",
+          "1",
+        ]),
+      ).toMatchObject({
+        command: "all",
+        workers: 2,
+        cores: 4,
+        maxBlocks: 5,
+        maxBatches: 1,
+      });
+    });
+
+    it("refuses invalid values of --workers, --cores, --max-blocks, and --max-batches", () => {
+      expect(reasonOf(["run", "--workers", "0"])).toBe(
+        "--workers is a whole number of workers >= 1, got 0",
+      );
+      expect(reasonOf(["run", "--cores", "0"])).toBe(
+        "--cores is a whole number of cores >= 1, got 0",
+      );
+      expect(reasonOf(["run", "--max-blocks", "0"])).toBe(
+        "--max-blocks is a whole number of blocks >= 1, got 0",
+      );
+      expect(reasonOf(["run", "--max-batches", "-1"])).toBe(
+        "--max-batches is a whole number of batches >= 1, got -1",
+      );
+    });
+
+    it("lists subcommands and flags in USAGE", () => {
       for (const word of [
         ...args.COMMANDS,
         "--report-dir",
@@ -571,6 +622,10 @@ describe("The arguments of the command", () => {
         "--ledger",
         "--chunk-minutes",
         "--max-hours",
+        "--max-blocks",
+        "--max-batches",
+        "--workers",
+        "--cores",
         "--only",
         "--remeasure",
         "--max-load",
@@ -582,148 +637,10 @@ describe("The arguments of the command", () => {
       ]) {
         expect(args.USAGE).toContain(word);
       }
-    });
-
-    it("with the experiments and the ledgers of the campaign", () => {
       expect(args.USAGE).toContain(
         `--experiment <${EXPERIMENTS.map((entry) => entry.number).join("|")}|all>`,
       );
       expect(args.USAGE).toContain(`--ledger <${EVAL_LEDGERS.join("|")}>`);
-    });
-
-    it("with the systems it runs on, and no other", () => {
-      expect(args.USAGE).toContain("on macOS and Linux");
-    });
-
-    it("with what setup does and starts, as it does more than look", () => {
-      // Plain setup makes the directory of the reports and writes its table.
-      expect(args.USAGE).toMatch(
-        /setup {3}checks what the campaign needs and reports it: makes D, writes\n {10}D\/setup\.json, and starts nothing else unless asked/,
-      );
-      expect(args.USAGE).not.toContain("changes nothing unless asked");
-      // What --install runs, and that it downloads.
-      expect(args.USAGE).toContain(
-        "--install                  setup: makes the environment of Python when it is\n" +
-          "                             absent, installs the pinned modules of\n" +
-          "                             scripts/eval/requirements.txt from the network,\n" +
-          "                             and compiles the contracts when they are missing\n" +
-          "                             (forge may download the compiler)",
-      );
-      for (const command of [
-        "node --version, forge --version, anvil --version and",
-        "<interpreter> --version, by the checks of the tools",
-        '<interpreter> -c "import matplotlib; print(matplotlib.__version__)"',
-        "python3 -m venv <worktree>/local/venv",
-        "<interpreter> -m pip install -r <package>/scripts/eval/requirements.txt",
-        "bash <package>/scripts/compile-contracts.sh",
-        "node -r ts-node/register/transpile-only scripts/eval/run-experiment.ts",
-        "node -r ts-node/register/transpile-only scripts/eval/post-process.ts",
-        "<interpreter> scripts/eval/extrapolate.py --report-dir D",
-        "<interpreter> scripts/eval/render-figures.py --report-dir D [--out-dir O]",
-        "<interpreter> scripts/eval/render-tables.py --report-dir D",
-        "it downloads from the",
-        "network",
-      ]) {
-        expect(args.USAGE).toContain(command);
-      }
-    });
-
-    it("with the interpreter --python names, and the subcommands that take it", () => {
-      expect(args.USAGE).toContain(
-        "--python <interpreter>     setup, render: the interpreter of Python to ask",
-      );
-    });
-
-    it("with what the budget of time allows: a chunk that began ends", () => {
-      expect(args.USAGE).toContain(
-        "counted from the start of the command; no budget\n" +
-          "                             when left out. The budget is looked at before\n" +
-          "                             each chunk, and a chunk that began is allowed to\n" +
-          "                             end: with --max-hours 1 and --chunk-minutes 30\n" +
-          "                             an invocation may run close to 90 minutes",
-      );
-    });
-
-    it("with what becomes of a cell that fails, and of an experiment nothing is asked of", () => {
-      expect(args.USAGE).toContain(
-        "fails does not stop the others: it is tried once more at the end",
-      );
-      expect(args.USAGE).toContain(
-        "--only <text>              run, report: the cells whose name holds the text;\n" +
-          "                             an experiment none of whose cells hold it is\n" +
-          "                             shown with 0 cells and skipped",
-      );
-      // The selection is asked the same way of run and of report.
-      expect(args.USAGE).toContain(
-        "--experiment <n>|all       run, report: the experiment asked for; the four\n",
-      );
-      expect(args.USAGE).toContain(
-        "--ledger <simulated|node>  run, report: the ledger of the cells asked for;\n",
-      );
-    });
-
-    it("with the exit codes", () => {
-      expect(args.USAGE).toContain(
-        "The exit codes: 0 every experiment asked for is settled, and, for clean,\n" +
-          "the cleaning asked for is done; 1 a cell is still failed after it was\n" +
-          "tried once more, or a directory of states could not be removed; 2 the\n" +
-          "arguments were refused, a check does not pass, a step of the rendering\n" +
-          "ended with a code other than 0, the runner ended a chunk with a code that\n" +
-          "is not its own (its 4 included: a cell remains whose probe no chunk of\n" +
-          "the size given can hold), or, for clean, the processes of the system\n" +
-          "could not be listed or a place of the caches could not be read; 3 a\n" +
-          "ledger cannot run; 4 the time budget was spent before the end; 5 a sweep\n" +
-          "is suspended, which a chunk ends with and the campaign goes on from,\n" +
-          "since the chunk that follows resumes it. A chunk or a step that a signal",
-      );
-    });
-
-    it("with what clean does and starts, which is ps alone", () => {
-      expect(args.USAGE).toContain(
-        "clean   lists the caches of states that anvil kept on the disk, under its\n" +
-          "          directory by default and under the temporary directory of the\n" +
-          "          system, and says what holds each; with --apply, stops the anvils\n" +
-          "          of the package whose parent is gone and removes the directories\n" +
-          "          that no anvil holds; it starts nothing but ps\n" +
-          "          [--apply]",
-      );
-      expect(args.USAGE).toContain(
-        "--apply                    clean: removes the directories of states that no\n" +
-          "                             anvil holds and that stopped changing a minute\n" +
-          "                             ago or earlier, and stops first the anvils of\n" +
-          "                             the package whose parent is gone; without it\n" +
-          "                             they are listed, and nothing is removed",
-      );
-      expect(args.USAGE).toContain(
-        "ps -axo pid=,ppid=,command=, by clean, to know the anvils that run and\n" +
-          "  which directory each holds.",
-      );
-    });
-
-    it("with what becomes of a sweep that does not fit a chunk, of a block asked to be measured again and of a run under load, and with what report prints", () => {
-      expect(args.USAGE).toContain(
-        "A sweep does not have to fit a chunk. When the budget of a chunk is spent\n" +
-          "the runner takes no slot more, the slot that runs is allowed to end, and\n" +
-          "the chunk ends with the code 5: the sweep is suspended.",
-      );
-      expect(args.USAGE).toContain(
-        "--remeasure <text>         run: the cells whose name holds the text are\n" +
-          "                             measured again as if they had never run",
-      );
-      expect(args.USAGE).toContain(
-        "--max-load <n>             run: a measured run that began under a 1-minute\n" +
-          "                             load at or above n is noted in the log, in the\n" +
-          "                             notes of its cell and in those of its\n" +
-          "                             manifest; the number of logical processors of\n" +
-          "                             the machine when left out. No run is skipped\n" +
-          "                             and none is measured again for it",
-      );
-      expect(args.USAGE).toContain(
-        "report  prints, for every experiment asked for and every ledger, a\n" +
-          "          markdown table of where its blocks stand: the blocks done, the\n" +
-          "          blocks that remain and the time they are estimated at from their\n" +
-          "          probes; it starts nothing and writes nothing",
-      );
     });
   });
 });

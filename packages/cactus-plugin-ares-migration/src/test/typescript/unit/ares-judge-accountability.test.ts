@@ -72,11 +72,12 @@ interface CommittedState {
   readonly stateMachines: readonly MemberStateMachine[];
 }
 
-/** The configuration of a run of this suite. */
+/** The configuration of a run of this suite (batchSize=1 so each key has its own checkpoint). */
 function configOf(overrides: Partial<ReturnType<typeof makeConfig>> = {}) {
   return makeConfig({
     memberIds: [...MEMBER_IDS],
     quorumSize: 3,
+    batchSize: 1,
     ...overrides,
   });
 }
@@ -1322,8 +1323,8 @@ describe("V7: the self-check reads the delivered state against the consolidated 
     expect(
       violationsOf(() => check(state, { evidence: tampered, escrow })),
     ).toEqual([
-      "I5: M3 prepared the escrow with (c*, d*) without a valid endorsement of both digests",
-      "I5: M3 approved (c*, d*) on the escrow without a valid endorsement of both digests",
+      "I4: M3 prepared the escrow with (c*, d*) without a valid endorsement of both digests",
+      "I4: M3 approved (c*, d*) on the escrow without a valid endorsement of both digests",
       "JUDGE: the verdict over the committed run is not clean (agreement, completeness, endorsementDiscipline failed)",
     ]);
   });

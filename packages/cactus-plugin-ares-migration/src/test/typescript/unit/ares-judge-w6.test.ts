@@ -514,7 +514,7 @@ describe("W6 public verifier", () => {
       expect(check(unrelated).checks.B2.members).toEqual([]);
   });
 
-  test("vetted requires every signature; an authentic complaint disqualifies but does not accuse", async () => {
+  test("vetted requires every signature; an authentic challenge disqualifies but does not accuse", async () => {
     const { evidence, pubKeyring, keyPairs } = await committedFixture();
     for (const field of [
       "configEndorsements",
@@ -524,22 +524,22 @@ describe("W6 public verifier", () => {
     ] as const) {
       expect(isVettedRun({ ...evidence, [field]: [] }, pubKeyring)).toBe(false);
     }
-    const complaint = signProtocolRecord(
+    const challenge = signProtocolRecord(
       evidence.cfgDigest,
       "A",
       {
-        kind: "complaint",
+        kind: "challenge",
         check: "prepared-pair",
         artifact: "observed tuple",
       },
       keyPairs.A.privateKey,
     );
-    const withComplaint = {
+    const withChallenge = {
       ...evidence,
-      protocolRecords: [...evidence.protocolRecords, complaint],
+      protocolRecords: [...evidence.protocolRecords, challenge],
     };
-    expect(judgeReport(withComplaint, pubKeyring).blame).toEqual([]);
-    expect(isVettedRun(withComplaint, pubKeyring)).toBe(false);
+    expect(judgeReport(withChallenge, pubKeyring).blame).toEqual([]);
+    expect(isVettedRun(withChallenge, pubKeyring)).toBe(false);
     expect(
       isVettedRun(
         {
@@ -547,7 +547,7 @@ describe("W6 public verifier", () => {
           protocolRecords: [
             ...evidence.protocolRecords,
             {
-              ...complaint,
+              ...challenge,
               signature: new Uint8Array(64),
             },
           ],
@@ -580,11 +580,11 @@ describe("W6 public verifier", () => {
     const f = await committedFixture();
     const outsider = generateMemberKeyPair("outside");
     const keys = { ...f.pubKeyring, outside: outsider.publicKey };
-    const complaint = signProtocolRecord(
+    const challenge = signProtocolRecord(
       f.evidence.cfgDigest,
       "outside",
       {
-        kind: "complaint",
+        kind: "challenge",
         check: "prepared-pair",
         artifact: "observer",
       },
@@ -594,7 +594,7 @@ describe("W6 public verifier", () => {
       isVettedRun(
         {
           ...f.evidence,
-          protocolRecords: [...f.evidence.protocolRecords, complaint],
+          protocolRecords: [...f.evidence.protocolRecords, challenge],
         },
         keys,
       ),

@@ -109,38 +109,31 @@ export class BesuEscrowTarget implements ITargetLedger {
     );
   }
 
-  /** stage(c*, d*, leafIndex, layer, key, value, proof), by anyone. */
-  public async stage(
-    cStar: string,
-    dStar: string,
-    transaction: StagedCall,
-  ): Promise<void> {
-    await this.send("stage", [
-      cStar,
-      dStar,
-      String(transaction.index),
-      String(transaction.layer),
-      transaction.key,
-      transaction.value,
-      JSON.stringify(transaction.proof),
-    ]);
-  }
-
-  /** stageBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof), by anyone: one block of entries with one proof. */
-  public async stageBatch(
+  /** storeBatch(c*, d*, firstIndex, blockSize, blockRoot, entries, proof), by anyone: an aligned batch of entries (from 1 upwards) with one proof. */
+  public async storeBatch(
     cStar: string,
     dStar: string,
     batch: StagedPlanBatch,
+    callerId?: string,
   ): Promise<void> {
-    await this.send("stageBatch", [
-      cStar,
-      dStar,
-      String(batch.firstIndex),
-      String(batch.blockSize),
-      batch.blockRoot,
-      JSON.stringify(batch.entries),
-      JSON.stringify(batch.proof),
-    ]);
+    await this.send(
+      "storeBatch",
+      [
+        cStar,
+        dStar,
+        String(batch.firstIndex),
+        String(batch.blockSize),
+        batch.blockRoot,
+        JSON.stringify(batch.entries),
+        JSON.stringify(batch.proof),
+      ],
+      undefined,
+      {
+        ...(callerId === undefined ? {} : { caller: callerId }),
+        firstIndex: batch.firstIndex,
+        blockSize: batch.blockSize,
+      },
+    );
   }
 
   /** claim(c*, d*, leafIndex, layer, key, value, proof), by the user of the entry, after the commit. */
@@ -166,15 +159,22 @@ export class BesuEscrowTarget implements ITargetLedger {
     cStar: string,
     dStar: string,
   ): Promise<void> {
-    await this.send("approve", [cStar, dStar], this.controllers.key(memberId));
+    await this.send("approve", [cStar, dStar], this.controllers.key(memberId), {
+      caller: memberId,
+    });
   }
 
   /**
    * commit(), by anyone. The record is the core's: it stays off the chain,
    * the contract verifies nothing of it.
    */
-  public async commit(): Promise<void> {
-    await this.send("commit", []);
+  public async commit(_record?: unknown, callerId?: string): Promise<void> {
+    await this.send(
+      "commit",
+      [],
+      undefined,
+      callerId === undefined ? {} : { caller: callerId },
+    );
   }
 
   /** The members that prepared the tuple, in order. */
@@ -216,11 +216,31 @@ export class BesuEscrowTarget implements ITargetLedger {
     return (await this.call("isStaged", [String(leafIndex)])) === "true";
   }
 
+  public async isStagedBatch(
+    firstIndex: number,
+    count: number,
+  ): Promise<readonly boolean[]> {
+    if (this.facade instanceof SimulatedBesuLedger) {
+      return this.facade.simulatedCore
+        .deployedEscrow()
+        .isStagedBatch(firstIndex, count);
+    }
+    return Promise.all(
+      Array.from({ length: Math.max(0, count) }, (_, offset) =>
+        this.isStaged(firstIndex + offset),
+      ),
+    );
+  }
+
   /** What the escrow stores for each entry, as its `granularity()` view names it. */
   public async migrationGranularity(): Promise<EscrowGranularity> {
     return granularityOfCode(
       this.readCount(await this.call("granularity"), "granularity"),
     );
+  }
+
+  public async globalTimeoutHeight(): Promise<number> {
+    return Number(await this.call("globalTimeout"));
   }
 
   public async claimedCount(): Promise<number> {
@@ -260,6 +280,25 @@ export class BesuEscrowTarget implements ITargetLedger {
       state.set(key, await this.call("finalGet", [key]));
     }
     return state;
+  }
+
+  public async finalGet(key: string): Promise<string | null> {
+    const out = await this.call("finalGet", [key]);
+    return out === "" ? null : out;
+  }
+
+  public async finalHas(key: string): Promise<boolean> {
+    return (await this.call("finalHas", [key])) === "true";
+  }
+
+  public async finalVerify(
+    key: string,
+    layer: number,
+    value: string,
+  ): Promise<boolean> {
+    return (
+      (await this.call("finalVerify", [key, String(layer), value])) === "true"
+    );
   }
 
   /** The staged transactions, by leaf index. */
@@ -325,7 +364,9 @@ export class BesuEscrowTarget implements ITargetLedger {
     method: EscrowEntryPoint,
     params: readonly string[],
     signer?: string,
+    extra: Partial<EscrowReceipt> = {},
   ): Promise<void> {
+    const calldataBytes = params.join("").length;
     const response = await this.facade.invokeContract({
       contractName: this.deployment.contractId,
       contractAddress: this.deployment.address ?? "",
@@ -340,13 +381,22 @@ export class BesuEscrowTarget implements ITargetLedger {
     // The transaction's receipt reaches the listeners as the facade reports
     // it; a facade that names no transaction reports none.
     if (response.transactionHash !== undefined) {
+      const changed =
+        response.callOutput === "true"
+          ? true
+          : response.callOutput === "false"
+            ? false
+            : undefined;
       const receipt: EscrowReceipt = {
         entryPoint: method,
         transactionHash: response.transactionHash,
         status: "mined",
+        calldataBytes,
         ...(response.gasUsed === undefined
           ? {}
           : { gasUsed: response.gasUsed }),
+        ...(changed === undefined ? {} : { changed }),
+        ...extra,
       };
       for (const listener of this.receiptListeners) {
         listener(receipt);

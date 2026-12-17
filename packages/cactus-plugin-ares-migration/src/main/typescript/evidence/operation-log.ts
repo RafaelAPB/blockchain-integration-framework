@@ -296,8 +296,7 @@ export interface EntryPointReceipts {
 /** The entry points of the escrow, in the order the protocol calls them. */
 export const ESCROW_ENTRY_POINTS: readonly EscrowEntryPoint[] = [
   "prepare",
-  "stage",
-  "stageBatch",
+  "storeBatch",
   "claim",
   "approve",
   "commit",

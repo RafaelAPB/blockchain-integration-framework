@@ -76,7 +76,7 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt  # noqa: E402
 
-from aresfig import frames, io, style  # noqa: E402
+from aresfig import derived, frames, io, style  # noqa: E402
 
 FIGURES_DIRECTORY = "figures"
 DATA_DIRECTORY = "data"
@@ -305,6 +305,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             drawn[name] = (frame, written)
             for path in written:
                 print(path)
+            if name == "cost":
+                derived.write_derived_tables(tables, data)
     write_index(figures / INDEX_FILE, report_dir, tables, drawn, failed)
     print(figures / INDEX_FILE)
     return 1 if failed else 0

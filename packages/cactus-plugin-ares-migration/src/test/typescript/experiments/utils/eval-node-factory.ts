@@ -153,7 +153,18 @@ export async function nodeScenarioFactory(
   if (ownNode) {
     requireNodePrerequisites();
   }
-  const node: LocalEvmNode = options.node ?? (await startLocalEvmNode());
+  const estimatedEntries =
+    (variables.asset ?? "oracle") === "token"
+      ? (variables.holdersPerContract ?? 10) * variables.contracts
+      : variables.keys + variables.contracts;
+  const node: LocalEvmNode =
+    options.node ??
+    (await startLocalEvmNode(
+      undefined,
+      estimatedEntries >= 1_000
+        ? { maxPersistedStates: Math.max(4_096, estimatedEntries * 3) }
+        : undefined,
+    ));
   try {
     const rpc = new JsonRpcClient({ url: node.url });
     for (const account of sendingAccounts(variables)) {

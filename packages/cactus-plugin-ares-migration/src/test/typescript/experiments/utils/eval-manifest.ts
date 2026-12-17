@@ -186,6 +186,24 @@ export interface EvalManifest {
   readonly variables: EvalEnvVariables;
   /** The ledger the cell ran on: the pair of simulated facades, or the local node; the simulated pair when the variables name none. */
   readonly ledger: EvalLedger;
+  /** Human-readable pair label (`"EVM-Fabric"` or `"EVM-EVM"`). */
+  readonly directionPair?: string;
+  /** Source and target ledger runtime kinds (F6). */
+  readonly sourceLedgerKind?: string;
+  readonly targetLedgerKind?: string;
+  /** Node chain, mining, gas, and compiler parameters when `ledger === "node"` (F6). */
+  readonly nodeParameters?: {
+    readonly chainId: number;
+    readonly blockGasLimit: number;
+    readonly eip7825TxGasCap: number;
+    readonly hardfork: string;
+    readonly miningMode: string;
+    readonly baseFeeGwei: number;
+    readonly gasPriceGwei: number;
+    readonly evmVersion: string;
+    readonly receiptPauseMs: number;
+    readonly receiptWaitMs: number;
+  };
   /** The order in which the slots of the sweep ran, as its report carries it. */
   readonly order: readonly EvalSlot[];
   readonly software: SoftwareEnvironment;
@@ -372,10 +390,48 @@ export async function writeManifest(
       `the cell ${evalCellName(cell.variables)} wrote a report and no operation log to read its runs from`,
     );
   }
+  const ledger = evalLedgerOf(cell.variables);
+  const directionPair =
+    ledger === "node"
+      ? "EVM-EVM"
+      : cell.variables.direction === "besu-to-fabric"
+        ? "EVM-Fabric"
+        : "Fabric-EVM";
+  const sourceLedgerKind =
+    ledger === "node"
+      ? "evm-node"
+      : cell.variables.direction === "besu-to-fabric"
+        ? "simulated-besu"
+        : "simulated-fabric";
+  const targetLedgerKind =
+    ledger === "node"
+      ? "evm-node"
+      : cell.variables.direction === "besu-to-fabric"
+        ? "simulated-fabric"
+        : "simulated-besu";
   const manifest: EvalManifest = {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     variables: variablesAsRun(cell),
-    ledger: evalLedgerOf(cell.variables),
+    ledger,
+    directionPair,
+    sourceLedgerKind,
+    targetLedgerKind,
+    ...(ledger === "node"
+      ? {
+          nodeParameters: {
+            chainId: 31_337,
+            blockGasLimit: 30_000_000,
+            eip7825TxGasCap: 16_777_216,
+            hardfork: "cancun",
+            miningMode: "auto",
+            baseFeeGwei: 0,
+            gasPriceGwei: 1,
+            evmVersion: "paris",
+            receiptPauseMs: 2,
+            receiptWaitMs: 60_000,
+          },
+        }
+      : {}),
     order: cell.order,
     software: options.software ?? readSoftware(),
     hardware: options.hardware ?? readHardware(),

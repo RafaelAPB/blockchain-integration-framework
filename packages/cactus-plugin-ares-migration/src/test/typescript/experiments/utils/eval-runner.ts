@@ -1754,6 +1754,10 @@ export interface RunChunkOptions {
    * (positive integer >= 1).
    */
   readonly runs?: number;
+  /** Optional cap on blocks (cells) settled in this invocation (`>= 1`). */
+  readonly maxBlocks?: number;
+  /** Optional cap on sweep batches executed in this invocation (`>= 1`). */
+  readonly maxBatches?: number;
   /** The builder of the scenarios; the builder of the campaign when omitted. */
   readonly scenarioFactory?: EvalScenarioFactory;
   /** How cells are run; through the reporter when omitted. */
@@ -1788,6 +1792,22 @@ export async function runChunk(options: RunChunkOptions): Promise<ChunkReport> {
   ) {
     throw new Error(
       `runChunk: runs is a whole number >= 1, got ${String(options.runs)}`,
+    );
+  }
+  if (
+    options.maxBlocks !== undefined &&
+    (!Number.isInteger(options.maxBlocks) || options.maxBlocks < 1)
+  ) {
+    throw new Error(
+      `runChunk: maxBlocks is a whole number >= 1, got ${String(options.maxBlocks)}`,
+    );
+  }
+  if (
+    options.maxBatches !== undefined &&
+    (!Number.isInteger(options.maxBatches) || options.maxBatches < 1)
+  ) {
+    throw new Error(
+      `runChunk: maxBatches is a whole number >= 1, got ${String(options.maxBatches)}`,
     );
   }
   const baseDefinition =
@@ -1979,10 +1999,20 @@ export async function runChunk(options: RunChunkOptions): Promise<ChunkReport> {
     halt = "suspended";
   };
 
+  const settledHere = (): number =>
+    ran.filter(
+      (r) =>
+        r.measuredBefore !== true &&
+        (r.status === "done" || r.status === "too-long"),
+    ).length;
+
   // First the sweeps that were suspended: they are taken up where they
   // stopped, as the cells of the line they are the first to be measured.
   for (const resume of toResume) {
     if (stopped !== null) {
+      break;
+    }
+    if (options.maxBatches !== undefined && sweeps >= options.maxBatches) {
       break;
     }
     const cells = context.cellsNamed(resume.open.sweep.cells) ?? [];
@@ -2027,10 +2057,28 @@ export async function runChunk(options: RunChunkOptions): Promise<ChunkReport> {
       halt = "settled";
       break;
     }
+    if (options.maxBlocks !== undefined && settledHere() >= options.maxBlocks) {
+      stopped = `${pending.length} ${pending.length === 1 ? "cell remains" : "cells remain"}; the block budget of ${String(options.maxBlocks)} is spent`;
+      halt = "cells-remain";
+      break;
+    }
+    if (options.maxBatches !== undefined && sweeps >= options.maxBatches) {
+      stopped = `${pending.length} ${pending.length === 1 ? "cell remains" : "cells remain"}; the batch budget of ${String(options.maxBatches)} is spent`;
+      halt = "cells-remain";
+      break;
+    }
+    const remainingBlockBudget =
+      options.maxBlocks === undefined
+        ? undefined
+        : Math.max(1, options.maxBlocks - settledHere());
     const head = pending[0] as CampaignCellVariables;
-    const band = pending.filter(
+    const fullBand = pending.filter(
       (cell) => cell.band === head.band && cell.ledger === head.ledger,
     );
+    const band =
+      remainingBlockBudget === undefined
+        ? fullBand
+        : fullBand.slice(0, remainingBlockBudget);
     // The probes of the band: every cell of it the runner holds no probe
     // of, in the order of the line, while they fit the budget.
     let probesDeferred: ProbePlan | null = null;
@@ -2220,6 +2268,10 @@ export interface RunnerArguments {
   readonly maxLoad: number | undefined;
   /** Measured repetitions per cell; undefined for `CAMPAIGN.runs`. */
   readonly runs: number | undefined;
+  /** Optional cap on blocks (cells) settled in this invocation (`>= 1`). */
+  readonly maxBlocks: number | undefined;
+  /** Optional cap on sweep batches executed in this invocation (`>= 1`). */
+  readonly maxBatches: number | undefined;
 }
 
 /** The numbers of the experiments as a sentence lists them: `1, 2, 3 or 4`. */
@@ -2237,7 +2289,7 @@ export const RUNNER_USAGE = `usage: run-experiment.ts --experiment <${EXPERIMENT
   "|",
 )}> [--report-dir <dir>] [--chunk-minutes <n>] [--only <text>] [--ledger <${EVAL_LEDGERS.join(
   "|",
-)}>] [--remeasure <text>] [--max-load <n>] [--runs <n>]`;
+)}>] [--remeasure <text>] [--max-load <n>] [--runs <n>] [--max-blocks <n>] [--max-batches <n>]`;
 
 /** The arguments the script takes besides the flags, in the order they are read: a flag and the value that follows it. */
 const RUNNER_FLAGS = [
@@ -2249,6 +2301,8 @@ const RUNNER_FLAGS = [
   "--remeasure",
   "--max-load",
   "--runs",
+  "--max-blocks",
+  "--max-batches",
 ] as const;
 
 /** Reads the arguments of the script; a missing or unknown argument is an error that shows how the script is called. */
@@ -2308,6 +2362,28 @@ export function parseRunnerArguments(
       `${RUNNER_USAGE}\n\n--runs is a whole number >= 1, got ${runsArg}`,
     );
   }
+  const maxBlocksArg = values.get("--max-blocks");
+  const maxBlocks =
+    maxBlocksArg === undefined ? undefined : Number(maxBlocksArg);
+  if (
+    maxBlocksArg !== undefined &&
+    (!/^[1-9]\d*$/.test(maxBlocksArg) || maxBlocks! < 1)
+  ) {
+    throw new Error(
+      `${RUNNER_USAGE}\n\n--max-blocks is a whole number >= 1, got ${maxBlocksArg}`,
+    );
+  }
+  const maxBatchesArg = values.get("--max-batches");
+  const maxBatches =
+    maxBatchesArg === undefined ? undefined : Number(maxBatchesArg);
+  if (
+    maxBatchesArg !== undefined &&
+    (!/^[1-9]\d*$/.test(maxBatchesArg) || maxBatches! < 1)
+  ) {
+    throw new Error(
+      `${RUNNER_USAGE}\n\n--max-batches is a whole number >= 1, got ${maxBatchesArg}`,
+    );
+  }
   return {
     experiment: experimentNumber,
     reportDir: values.get("--report-dir") ?? defaults.reportDir,
@@ -2317,5 +2393,7 @@ export function parseRunnerArguments(
     remeasure: values.get("--remeasure") ?? "",
     maxLoad: load === undefined ? undefined : maxLoad,
     runs,
+    maxBlocks,
+    maxBatches,
   };
 }

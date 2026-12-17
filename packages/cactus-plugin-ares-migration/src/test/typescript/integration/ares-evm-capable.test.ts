@@ -780,18 +780,15 @@ describeWithNode("A MigrationCapable contract on a local EVM node", () => {
       throw new Error(`expected a committed run, got ${outcome.reason}`);
     }
 
-    // One receipt for every prepare of the quorum, every balance staged,
-    // every approval the run collected, and the commit; each is the
-    // ledger's own account of a transaction, in the order the ledger read
-    // them.
-    // All three members must prepare and approve.
+    // Three holders decompose into two aligned blocks ([2, 1]) via storeBatch.
     expect(outcome.evidence.approvals).toHaveLength(QUORUM);
     const receipts = operations.filter(
       (operation) => operation.kind === "escrow-receipt",
     );
     expect(receipts.map((operation) => operation.entryPoint)).toEqual([
       ...Array.from({ length: QUORUM }, () => "prepare"),
-      ...HOLDERS.map(() => "stage"),
+      "storeBatch",
+      "storeBatch",
       ...outcome.evidence.approvals.map(() => "approve"),
       "commit",
     ]);
@@ -816,16 +813,16 @@ describeWithNode("A MigrationCapable contract on a local EVM node", () => {
       expect(receipt.transactionHash).toMatch(/^0x[0-9a-f]{64}$/);
       expect(receipt.receiptMs).toBeGreaterThanOrEqual(0);
     }
-    // Staging is pipelined on the node: a stage is logged as its call
+    // Staging is pipelined on the node: a storeBatch is logged as its call
     // returns, and its receipt is read at the call that follows.
     const stageCalls = operations.filter(
       (operation) =>
-        operation.kind === "escrow-call" && operation.method === "stage",
+        operation.kind === "escrow-call" && operation.method === "storeBatch",
     );
     const stageReceipts = receipts.filter(
-      (operation) => operation.entryPoint === "stage",
+      (operation) => operation.entryPoint === "storeBatch",
     );
-    expect(stageCalls).toHaveLength(HOLDERS.length);
+    expect(stageCalls).toHaveLength(2);
     stageReceipts.forEach((receipt, index) => {
       expect((stageCalls[index] as AresOperation).seq).toBeLessThan(
         receipt.seq,

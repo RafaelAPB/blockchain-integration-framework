@@ -9,10 +9,13 @@ import {
 import type { CommitRecord } from "../migration/target-ledger";
 
 export type ApprovalCheck =
+  | "view-closure"
   | "migrator-address"
   | "prepared-pair"
   | "staged-leaves"
   | "endorsed-digest";
+
+export type ChallengeCheck = ApprovalCheck;
 
 export type ProtocolPayload =
   | {
@@ -33,7 +36,7 @@ export type ProtocolPayload =
       readonly dStar: string;
     }
   | {
-      readonly kind: "complaint";
+      readonly kind: "challenge";
       readonly check: ApprovalCheck;
       readonly artifact: string;
     }
@@ -96,7 +99,7 @@ export function protocolRecordDigest(
         processedPrefixDigest: payload.processedPrefixDigest,
         dStar: payload.dStar,
       });
-    case "complaint":
+    case "challenge":
       return keccak256Hex({
         ...prefix,
         check: payload.check,

@@ -36,7 +36,12 @@ import {
   KvNamespaceStatus,
   SimulatedKvLedgerCore,
 } from "../simulated/simulated-kv-core";
-import { isStaged, stagedGet } from "../../migration/escrow-rules";
+import {
+  finalHas,
+  finalVerify,
+  isStaged,
+  stagedGet,
+} from "../../migration/escrow-rules";
 import { keccak256Hashing } from "../../cryptography/hashing";
 import {
   EscrowDeployment,
@@ -235,29 +240,12 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
           ),
         );
       }
-      case "Stage": {
-        this.expectSend(invocationType, methodName);
-        this.expectArity(params, 7, methodName);
-        const layer = parseCount(params[3], "layer");
-        const key = params[4];
-        const value = params[5];
-        return this.okSend(
-          "true",
-          await this.core.escrowStage(params[0], params[1], {
-            layer,
-            key,
-            value,
-            index: parseCount(params[2], "leafIndex"),
-            proof: parseStringArray(params[6], "proof"),
-          }),
-        );
-      }
-      case "StageBatch": {
+      case "StoreBatch": {
         this.expectSend(invocationType, methodName);
         this.expectArity(params, 7, methodName);
         return this.okSend(
           "true",
-          await this.core.escrowStageBatch(params[0], params[1], {
+          await this.core.escrowStoreBatch(params[0], params[1], {
             firstIndex: parseCount(params[2], "firstIndex"),
             blockSize: parseCount(params[3], "blockSize"),
             blockRoot: params[4],
@@ -352,6 +340,24 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
             ? stagedGet(keccak256Hashing, state, params[0] ?? "") ?? ""
             : "",
         );
+      case "FinalHas":
+        this.expectArity(params, 1, methodName);
+        return this.okQuery(
+          String(finalHas(keccak256Hashing, state, params[0] ?? "")),
+        );
+      case "FinalVerify":
+        this.expectArity(params, 3, methodName);
+        return this.okQuery(
+          String(
+            finalVerify(
+              keccak256Hashing,
+              state,
+              params[0] ?? "",
+              parseCount(params[1] ?? "0", "layer"),
+              params[2] ?? "",
+            ),
+          ),
+        );
       // The final entries are what the escrow holds once committed: every
       // entry of the plan at packed and digest, the claimed ones at packed
       // digest. The enumeration is read once a height, whatever the number
@@ -388,6 +394,9 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
       case "Granularity":
         this.expectArity(params, 0, methodName);
         return this.okQuery(state.migrationGranularity);
+      case "GlobalTimeout":
+        this.expectArity(params, 0, methodName);
+        return this.okQuery(String(state.globalTimeoutHeight));
       case "ClaimedCount":
         this.expectArity(params, 0, methodName);
         return this.okQuery(String(Object.keys(state.claimed).length));
@@ -470,9 +479,15 @@ export class SimulatedFabricLedger implements IFabricLedgerFacade {
   /** Response of a submitting (SEND) transaction, carrying the real tx id. */
   private okSend(
     output: string,
-    tx: { readonly txId: string },
+    tx: { readonly txId: string; readonly changed?: boolean },
   ): FabricTransactResponse {
-    return { functionOutput: output, transactionId: tx.txId };
+    if (this.core.migrationGranularity !== null) {
+      this.core.deployedEscrow().setTargetHeight(this.core.currentHeight);
+    }
+    return {
+      functionOutput: tx.changed === undefined ? output : String(tx.changed),
+      transactionId: tx.txId,
+    };
   }
 
   /** Response of a read-only query: no on-chain transaction, no tx id. */

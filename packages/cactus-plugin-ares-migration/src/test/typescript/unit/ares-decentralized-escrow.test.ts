@@ -39,6 +39,7 @@ import {
   keccak256Hashing,
   readEscrowSnapshot,
   signDigestHex,
+  stagingUnitsOf,
   viewHeaderDigest,
 } from "../../../main/typescript/index";
 
@@ -61,11 +62,12 @@ type Plan = ReturnType<typeof buildPlanWithDigest>;
 const MEMBER_IDS: readonly string[] = ["M1", "M2", "M3"];
 const FOUR = [...MEMBER_IDS, "M4"];
 
-/** The protocol configuration for this test's committee. */
+/** The protocol configuration for this test's committee (batchSize=1 so each entry is its own checkpointed unit). */
 function config(memberIds = MEMBER_IDS): AresConfig {
   return makeConfig({
     memberIds,
     quorumSize: endorsementQuorumOf(memberIds.length),
+    batchSize: 1,
   });
 }
 
@@ -140,6 +142,7 @@ function migrationEvents(
       event.type === "member-prepared" ||
       event.type === "escrow-prepared" ||
       event.type === "layer-staged" ||
+      event.type === "batch-staged" ||
       event.type === "checkpoint-recorded" ||
       event.type === "member-approved" ||
       event.type === "commit-recorded",
@@ -166,11 +169,8 @@ function violationsOf(check: () => void): readonly string[] {
  */
 function finalCheckpointOf(plan: Plan, cStarDigest: string): string {
   let previousCheckpoint = cStarDigest;
-  for (const layer of plan.layers) {
-    previousCheckpoint = checkpointDigest(
-      previousCheckpoint,
-      layer.layerDigest,
-    );
+  for (const unit of stagingUnitsOf(plan, config())) {
+    previousCheckpoint = checkpointDigest(previousCheckpoint, unit.digest);
   }
   return previousCheckpoint;
 }
@@ -242,8 +242,10 @@ describe("The escrow commits the endorsed plan on the members' approvals", () =>
         leafCount: plan.tree.leafCount,
         depth: plan.tree.depth,
       },
-      ...plan.layers.flatMap((layer, index) => [
-        { type: "layer-staged", layer },
+      ...stagingUnitsOf(plan, config(FOUR)).flatMap((unit, index) => [
+        unit.kind === "block"
+          ? { type: "batch-staged", batch: unit.batch }
+          : { type: "layer-staged", layer: unit.layer },
         {
           type: "checkpoint-recorded",
           checkpoint: evidence.checkpoints[index],
@@ -483,7 +485,7 @@ describe("A commit the escrow's rules refuse never happens", () => {
       // The abort names the transaction and the member that stages: the leader.
       expect(run.keys).toEqual(["k1"]);
       expect(run.members).toEqual(["M1"]);
-      expect(run.detail).toMatch(/layer 0 at leaf index [01] \(key k1\)/);
+      expect(run.detail).toMatch(/leaf index [01].*\(key k1\)/);
 
       // The off-plan transaction was the first the writer staged: nothing is
       // on the escrow, nothing approved, nothing committed. The escrow stays
@@ -500,6 +502,7 @@ describe("A commit the escrow's rules refuse never happens", () => {
         migrationEvents(events).some(
           (event) =>
             event.type === "layer-staged" ||
+            event.type === "batch-staged" ||
             event.type === "member-approved" ||
             event.type === "commit-recorded",
         ),
@@ -526,7 +529,7 @@ describe("A commit the escrow's rules refuse never happens", () => {
     // The layer whose leaf is missing is the one that reports it: the
     // layer before it was confirmed, checkpoint and all.
     expect(run.detail).toContain(
-      "after layer 1 was written the escrow holds 0 of its 1 transactions",
+      "after the block at leaf index 1 of 1 entries was written the escrow holds 0 of its 1 transactions",
     );
     expect(run.detail).toMatch(/not staged: leaf [01] \(layer 1, key k2\)/);
     expect(
@@ -534,9 +537,9 @@ describe("A commit the escrow's rules refuse never happens", () => {
     ).toEqual([0]);
     expect(
       migrationEvents(events)
-        .filter((event) => event.type === "layer-staged")
+        .filter((event) => event.type === "batch-staged")
         .map((event) =>
-          event.type === "layer-staged" ? event.layer.index : -1,
+          event.type === "batch-staged" ? event.batch.firstIndex : -1,
         ),
     ).toEqual([0]);
 
@@ -584,14 +587,14 @@ describe("A layer is staged once the escrow holds its leaves, and not before", (
     expect(run.phase).toBe("migration");
     // The first layer is the one that reports it, by its own transaction.
     expect(run.detail).toContain(
-      "after layer 0 was written the escrow holds 0 of its 1 transactions",
+      "after the block at leaf index 0 of 1 entries was written the escrow holds 0 of its 1 transactions",
     );
     expect(run.detail).toMatch(/not staged: leaf [01] \(layer 0, key k1\)/);
     expect(run.keys).toEqual(["k1"]);
-    // No layer was confirmed, so no layer is reported staged and no
+    // No batch was confirmed, so no batch is reported staged and no
     // checkpoint claims progress.
     expect(
-      migrationEvents(events).filter((event) => event.type === "layer-staged"),
+      migrationEvents(events).filter((event) => event.type === "batch-staged"),
     ).toEqual([]);
     expect(run.evidence.checkpoints).toEqual([]);
     expect(events.some((event) => event.type === "checkpoint-recorded")).toBe(
@@ -616,27 +619,32 @@ describe("A layer is staged once the escrow holds its leaves, and not before", (
     expect(run.keys).toEqual(["k2"]);
     expect(run.detail).toMatch(/\(key k2\)/);
     expect(run.detail).not.toMatch(/key k1/);
-    // The first layer was confirmed before the refusal.
+    // The first batch was confirmed before the refusal.
     expect(
-      migrationEvents(events).filter((event) => event.type === "layer-staged"),
+      migrationEvents(events).filter((event) => event.type === "batch-staged"),
     ).toEqual([
-      { type: "layer-staged", layer: expect.objectContaining({ index: 0 }) },
+      {
+        type: "batch-staged",
+        batch: expect.objectContaining({ firstIndex: 0 }),
+      },
     ]);
     expect(
       run.evidence.checkpoints.map((checkpoint) => checkpoint.index),
     ).toEqual([0]);
   });
 
-  test("every reported layer is one whose leaves the escrow holds", async () => {
+  test("every reported batch is one whose leaves the escrow holds", async () => {
     const fixture = seededCommittee();
     const { outcome, events } = await runOver(fixture);
     const run = committed(outcome);
-    // The layers are paired with the tree's leaves by content: a layer is
-    // reported staged only with its own leaves, in plan order.
     const plan = buildPlanWithDigest(run.consolidatedView, config());
-    const reported = events.filter((event) => event.type === "layer-staged");
+    const reported = events.filter((event) => event.type === "batch-staged");
     expect(reported).toEqual(
-      plan.layers.map((layer) => ({ type: "layer-staged", layer })),
+      stagingUnitsOf(plan, config()).map((unit) =>
+        unit.kind === "block"
+          ? { type: "batch-staged", batch: unit.batch }
+          : { type: "layer-staged", layer: unit.layer },
+      ),
     );
     const staged = await fixture.target.stagedEntries();
     for (const layer of plan.layers) {
@@ -745,7 +753,7 @@ describe("Deviations the escrow cannot see are named by the judge", () => {
     expect(judgeBlame(outcome.evidence, fixture.pubKeyring).size).toBe(0);
   });
 
-  test("a request to approve without endorsing produces a complaint, not an escrow vote", async () => {
+  test("a request to approve without endorsing produces a challenge, not an escrow vote", async () => {
     const fixture = seededCommittee(FOUR);
     const outcome = await new AresMigrationRun({
       config: config(FOUR),
@@ -762,7 +770,7 @@ describe("Deviations the escrow cannot see are named by the judge", () => {
     expect(await fixture.target.approvals()).toEqual(["M1", "M3"]);
     expect(outcome.evidence.protocolRecords).toContainEqual(
       expect.objectContaining({
-        kind: "complaint",
+        kind: "challenge",
         memberId: "M2",
         check: "endorsed-digest",
       }),
@@ -949,6 +957,7 @@ describe("Preparing is an act of the quorum", () => {
       events.some(
         (event) =>
           event.type === "layer-staged" ||
+          event.type === "batch-staged" ||
           event.type === "member-approved" ||
           event.type === "commit-recorded",
       ),

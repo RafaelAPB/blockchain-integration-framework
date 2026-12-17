@@ -68,9 +68,11 @@ import {
   digestConfig,
   endorsedNotaryKey,
   endorsementQuorumOf,
+  batchSizeOf,
   configuredGranularityOf,
+  migrationGranularityOf,
   proofFormatOf,
-  stageBatchSizeOf,
+  timeoutsOf,
   validateIdentityMap,
 } from "../protocol/ares-cfg";
 import { keccak256Hex } from "../cryptography/canonical";
@@ -898,7 +900,9 @@ function configBinding(
   if (
     !b ||
     !matchesInvitation(cfg, b.invitation) ||
-    b.inspection.migratorAddress !== b.invitation.migratorAddress
+    b.inspection.migratorAddress !== cfg.migratorAddress ||
+    (b.invitation.migratorAddress !== undefined &&
+      b.inspection.migratorAddress !== b.invitation.migratorAddress)
   )
     return undefined;
   return evaluateB1Bindings(
@@ -989,7 +993,7 @@ function vettedWithApprovers(
     ...e.logRecords.flatMap((r) => (r?.kind === "protocol" ? [r.record] : [])),
   ].some(
     (r) =>
-      r?.kind === "complaint" &&
+      r?.kind === "challenge" &&
       members.has(r.memberId) &&
       verifiedRecord(r, cfgDigest, keys),
   );
@@ -1066,7 +1070,7 @@ export function judgeReport(
   // The batches the checkpoints are checked against are cut by the batch
   // size of the configuration: one that is not a power of two is refused
   // here, typed, before any checkpoint is judged.
-  stageBatchSizeOf(cfg);
+  batchSizeOf(cfg);
 
   const blame = new BlameAccumulator();
   const quorum = cfg.endorsementQuorumSize;
@@ -1193,7 +1197,7 @@ export function judgeReport(
       keyring,
       notaryPublicKey,
     );
-    if (!acceptance.accepted) {
+    if (!acceptance.accepted && acceptance.reason !== "unequal-view") {
       blame.blame(
         viewSigner(view, keyring),
         `submitted-invalid-view:${acceptance.reason}`,
@@ -1395,9 +1399,12 @@ export function judgeReport(
       notaryPublicKey,
     );
     if (!accepted.accepted) {
-      // Height and policy are intrinsic to the signed header / its committed
-      // keys. A purported source observation is not a trusted negative fact.
-      if (
+      // Optional tunable checks (such as viewCheck="equal") reject without blame.
+      if (accepted.reason === "unequal-view") {
+        // Excluded from replayViews, no reader is blamed.
+      } else if (
+        // Height and policy are intrinsic to the signed header / its committed
+        // keys. A purported source observation is not a trusted negative fact.
         (sealed && accepted.reason !== "state-root-not-committed") ||
         accepted.reason === "wrong-height" ||
         accepted.reason === "key-outside-scope" ||
@@ -2029,6 +2036,21 @@ export function judgeReport(
           `the escrow executed the commit on ${attributed} approvals of members of the agreement record that their keys signed, quorum ${quorum}`,
         );
       }
+      // Global timeout height delta_G check (I6): a commit at height > delta_G
+      // violates the migrator's deployment bound.
+      const observedHeight =
+        received?.receipt.commitHeight ?? held.commitHeight;
+      const deltaGHeight = timeoutsOf(cfg).deltaGHeight;
+      if (
+        observedHeight !== undefined &&
+        Number.isSafeInteger(observedHeight) &&
+        observedHeight > deltaGHeight
+      ) {
+        findAgainstEscrow(
+          "commit-after-global-timeout",
+          `the escrow executed the commit at height ${observedHeight} > globalTimeoutHeight ${deltaGHeight}`,
+        );
+      }
     }
     if (
       !recordNamesEndorsedPair ||
@@ -2053,7 +2075,10 @@ export function judgeReport(
         // key id maps its key to, the value of the entry at packed and its
         // leaf digest at digest; at packed digest nothing until the user
         // claims the entry, and the value once it has.
-        const granularity = configuredGranularityOf(cfg);
+        const granularity =
+          configuredGranularityOf(cfg) === "full"
+            ? "full"
+            : migrationGranularityOf(cfg);
         if (granularity === "full") {
           // A level the package does not implement leaves the judge no
           // form to check the delivered state against: as missing evidence,

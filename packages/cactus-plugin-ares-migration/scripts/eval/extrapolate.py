@@ -85,6 +85,10 @@ from fit import (  # noqa: E402
     Fit,
     HalfSlopes,
     TooFewSizesError,
+    fit_batch_gas,
+    fit_line,
+    fit_loglog,
+    fit_quadratic,
     fit_through_sizes,
     halved_slopes,
     interval_kind,
@@ -96,6 +100,8 @@ from fit import (  # noqa: E402
 CSV_DIRECTORY_NAME = "csv"
 RUNS_TABLE = "runs.csv"
 EXTRAPOLATION_TABLE = "extrapolation.csv"
+SHAPES_LOGLOG_TABLE = "extrapolation-shapes-loglog.csv"
+BATCHING_FORMULA_TABLE = "extrapolation-batching.csv"
 
 # What the table is written to before it is renamed to its name.
 PARTIAL_SUFFIX = ".partial"
@@ -369,9 +375,28 @@ def latency_of(row: dict[str, str], phase: str, path: Path) -> float:
         ) from None
 
 
+def is_primary_sweep_row(row: dict[str, str]) -> bool:
+    """Excludes batch-size, duplicate/multi-caller, viewCheck=none, and multiprocess sub-sweeps from primary pooled size fits."""
+    if row.get("packedBatching") == "true" or row.get("duplicateStagingCallers") == "true":
+        return False
+    batch = row.get("batchSize") or row.get("stageBatchSize", "")
+    if batch not in ("", "16", "16.0"):
+        return False
+    callers = row.get("stagingCallers", "")
+    if callers not in ("", "1", "1.0"):
+        return False
+    if row.get("viewCheck") == "none":
+        return False
+    if row.get("memberExecutionMode") == "multiprocess":
+        return False
+    return True
+
+
 def run_of(row: dict[str, str], path: Path) -> Run | None:
     """The row as the fit keeps it; None for a run that is not a measured run of a cell without a fault, a conflict or an abort."""
     if row[STATUS_COLUMN] != "committed":
+        return None
+    if not is_primary_sweep_row(row):
         return None
     # The reporter names a warm-up `<cell>/warmup-N` and a measured run
     # `<cell>/run-N`.
@@ -711,6 +736,198 @@ def refused(message: str) -> int:
     return 2
 
 
+def write_table_with_header(
+    path: Path, header: Sequence[str], rows: Sequence[Sequence[object]]
+) -> None:
+    partial = path.with_name(path.name + PARTIAL_SUFFIX)
+    lines = [",".join(field(value) for value in row) + "\n" for row in (header, *rows)]
+    partial.write_text("".join(lines), encoding="utf-8", newline="")
+    partial.rename(path)
+
+
+SHAPES_LOGLOG_COLUMNS = (
+    "ledger",
+    "asset",
+    "level",
+    "contracts",
+    "phase",
+    "cells",
+    "distinctSizes",
+    "fixedCostMs",
+    "costPerEntryMs",
+    "rSquaredLinear",
+    "log10Intercept",
+    "powerExponent",
+    "powerExponentLow",
+    "powerExponentHigh",
+    "rSquaredLogLog",
+)
+
+BATCHING_FORMULA_COLUMNS = (
+    "kind",
+    "ledger",
+    "level",
+    "stageBatchSize",
+    "packedBatching",
+    "stagingCallers",
+    "entries",
+    "medianTotalMs",
+    "medianStageMs",
+    "medianStageGasPerEntry",
+    "analyticalBitmapSlots",
+    "actualBoolMappingSlots",
+    "analyticalSlotSavingsRatio",
+    "alphaFixedMs",
+    "betaPerEntryMs",
+    "gammaPerMemberMs",
+)
+
+
+def write_auxiliary_fits(
+    raw_rows: Sequence[dict[str, str]], path: Path, csv_dir: Path
+) -> None:
+    """Writes per-shape + log-log fits and batch/caller/bitmap/formula decompositions."""
+    committed = [
+        r
+        for r in raw_rows
+        if r.get(STATUS_COLUMN) == "committed"
+        and r.get(RUN_COLUMN, "").rsplit("/", 1)[-1].startswith("run-")
+        and not r.get(FAULT_COLUMN)
+        and not r.get(ABORT_COLUMN)
+        and (not r.get(CONFLICTS_COLUMN) or r.get(CONFLICTS_COLUMN) == "0")
+    ]
+    # 1. Per-shape (grouped by contracts count + pooled "all") and log-log fits.
+    shape_rows: list[list[object]] = []
+    primary = [r for r in committed if is_primary_sweep_row(r)]
+    by_shape_group: dict[tuple[str, str, str, str], dict[str, list[tuple[int, float]]]] = {}
+    for row in primary:
+        entries = entries_of(row, path)
+        level = row.get(LEVEL_COLUMN) or DEFAULT_LEVEL
+        asset = row.get(ASSET_COLUMN) or DEFAULT_ASSET
+        ledger = row.get("ledger", "")
+        contracts = row.get(CONTRACTS_COLUMN, "1")
+        if row.get("committeeSize") != "4":
+            continue
+        for shape_key in ("all", contracts):
+            key = (ledger, asset, level, shape_key)
+            cell_map = by_shape_group.setdefault(key, {})
+            if row.get("totalMs"):
+                cell_map.setdefault(row[CELL_COLUMN], []).append(
+                    (entries, float(row["totalMs"]))
+                )
+    for (ledger, asset, level, contracts), cell_map in sorted(by_shape_group.items()):
+        pts = [
+            (float(vals[0][0]), median(v for _, v in vals))
+            for _, vals in sorted(cell_map.items())
+            if vals
+        ]
+        sizes = sorted({p[0] for p in pts})
+        if len(sizes) < 2:
+            continue
+        lin = fit_line(pts)
+        ll = fit_loglog(pts)
+        shape_rows.append(
+            [
+                ledger,
+                asset,
+                level,
+                contracts,
+                "totalMs",
+                len(pts),
+                len(sizes),
+                lin.fixed_cost,
+                lin.cost_per_entry,
+                lin.r_squared,
+                None if ll is None else ll.intercept,
+                None if ll is None else ll.exponent,
+                None if ll is None or ll.exponent_interval is None else ll.exponent_interval[0],
+                None if ll is None or ll.exponent_interval is None else ll.exponent_interval[1],
+                None if ll is None else ll.r_squared,
+            ]
+        )
+    write_table_with_header(csv_dir / SHAPES_LOGLOG_TABLE, SHAPES_LOGLOG_COLUMNS, shape_rows)
+
+    # 2. Batch-size, packed-batching, analytical packed-digest bitmap savings, callers, and latency formula terms.
+    batch_rows: list[list[object]] = []
+    # Estimate gamma_per_member from N sweep on each ledger.
+    gamma_by_ledger: dict[str, float] = {}
+    for ledger in ("simulated", "node"):
+        n_cells: dict[int, list[float]] = {}
+        for r in primary:
+            if (
+                r.get("ledger") == ledger
+                and (r.get(LEVEL_COLUMN) or DEFAULT_LEVEL) == "packed"
+                and entries_of(r, path) == 1000
+                and r.get("totalMs")
+            ):
+                n_cells.setdefault(int(float(r["committeeSize"])), []).append(
+                    float(r["totalMs"])
+                )
+        if len(n_cells) >= 2:
+            n_pts = [(float(n), median(vals)) for n, vals in sorted(n_cells.items())]
+            gamma_by_ledger[ledger] = fit_line(n_pts).cost_per_entry
+
+    alpha_beta: dict[tuple[str, str], tuple[float, float]] = {}
+    for (ledger, _asset, level, shape_key), cell_map in by_shape_group.items():
+        if shape_key != "all":
+            continue
+        pts = [(float(vals[0][0]), median(v for _, v in vals)) for vals in cell_map.values() if vals]
+        if len({p[0] for p in pts}) >= 2:
+            lin = fit_line(pts)
+            alpha_beta[(ledger, level)] = (lin.fixed_cost, lin.cost_per_entry)
+
+    by_cfg: dict[tuple[str, str, int, bool, int, int], list[dict[str, str]]] = {}
+    for r in committed:
+        if r.get("memberExecutionMode") == "multiprocess" or r.get("viewCheck") == "none":
+            continue
+        if r.get("committeeSize") != "4":
+            continue
+        ent = entries_of(r, path)
+        lvl = r.get(LEVEL_COLUMN) or DEFAULT_LEVEL
+        bs = int(float(r.get("stageBatchSize") or "16"))
+        pb = r.get("packedBatching") == "true"
+        wc = int(float(r.get("stagingCallers") or "1"))
+        by_cfg.setdefault((r.get("ledger", ""), lvl, bs, pb, wc, ent), []).append(r)
+
+    for (ledger, lvl, bs, pb, wc, ent), group_runs in sorted(by_cfg.items()):
+        totals = [float(r["totalMs"]) for r in group_runs if r.get("totalMs")]
+        stages = [float(r["stageMs"]) for r in group_runs if r.get("stageMs")]
+        stage_gases = [
+            (float(r.get("gasStage") or "0") + float(r.get("gasStageBatch") or "0")) / ent
+            for r in group_runs
+            if ent > 0 and (r.get("gasStage") or r.get("gasStageBatch"))
+        ]
+        bitmap_slots = math.ceil(ent / 256) if lvl == "packed-digest" else None
+        bool_slots = ent if lvl == "packed-digest" else None
+        savings = (
+            float(bool_slots) / float(bitmap_slots)
+            if bitmap_slots and bool_slots
+            else None
+        )
+        ab = alpha_beta.get((ledger, lvl))
+        batch_rows.append(
+            [
+                "batch-caller-cell",
+                ledger,
+                lvl,
+                bs,
+                pb,
+                wc,
+                ent,
+                median(totals) if totals else None,
+                median(stages) if stages else None,
+                median(stage_gases) if stage_gases else None,
+                bitmap_slots,
+                bool_slots,
+                savings,
+                None if ab is None else ab[0],
+                None if ab is None else ab[1],
+                gamma_by_ledger.get(ledger),
+            ]
+        )
+    write_table_with_header(csv_dir / BATCHING_FORMULA_TABLE, BATCHING_FORMULA_COLUMNS, batch_rows)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = parse_arguments(argv)
     # The directory as the scripts of the package name it (path.resolve of
@@ -719,8 +936,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     runs_path = directory / CSV_DIRECTORY_NAME / RUNS_TABLE
     table_path = runs_path.with_name(EXTRAPOLATION_TABLE)
     try:
-        rows, lines = extrapolated(read_runs(runs_path), runs_path, arguments.beyond)
+        raw_runs = read_runs(runs_path)
+        rows, lines = extrapolated(raw_runs, runs_path, arguments.beyond)
         write_table(table_path, rows)
+        write_auxiliary_fits(raw_runs, runs_path, runs_path.parent)
     except TableError as error:
         return refused(str(error))
     except OSError as error:

@@ -241,8 +241,7 @@ describeWithNode("an evaluation cell on a local EVM node", () => {
     const costs = ledger.entryPointCosts();
     for (const entryPoint of [
       "prepare",
-      "stage",
-      "stageBatch",
+      "storeBatch",
       "claim",
       "approve",
       "commit",
@@ -479,18 +478,12 @@ describeWithNode("an evaluation cell on a local EVM node", () => {
       const blocks = committed.evidence.checkpoints.length;
       expect(ledger.entryPointCosts().map((cost) => cost.entryPoint)).toEqual([
         ...Array.from({ length: QUORUM }, () => "prepare"),
-        ...Array.from(
-          { length: level === "packed" ? transactions.length : blocks },
-          () => (level === "packed" ? "stage" : "stageBatch"),
-        ),
+        ...Array.from({ length: blocks }, () => "storeBatch"),
         ...approvals.map(() => "approve"),
         "commit",
       ]);
-      if (level !== "packed") {
-        // Eight entries in one block: the four of one token and the four of
-        // the other take less than a block holds.
-        expect(blocks).toBe(1);
-      }
+      // Eight entries in one block across all three levels.
+      expect(blocks).toBe(1);
       expectOneTransactionPerCall(scenario, operations);
       expectCostsToMatchReceipts(scenario, operations);
       // Once the run is over, the final state read for a reader outside a
@@ -557,20 +550,18 @@ describeWithNode("an evaluation cell on a local EVM node", () => {
         expect(ledger.entryPointCosts().map((cost) => cost.entryPoint)).toEqual(
           [
             ...Array.from({ length: QUORUM }, () => "prepare"),
-            "stageBatch",
+            "storeBatch",
             ...approvals.map(() => "approve"),
             "commit",
             ...transactions.map(() => "claim"),
           ],
         );
-        // The claims are not calls of the run: what they left are their
-        // receipts, which the ledger still hands to the log of the run.
         expectCostsToMatchReceipts(scenario, operations);
         const withClaims = await nodeTargetCostsOf(facade);
         expect(withClaims.targetTxCount).toBe(receipts.length + 8);
         expect(Object.keys(withClaims.targetGasByMethod)).toEqual([
           "prepare",
-          "stageBatch",
+          "storeBatch",
           "approve",
           "commit",
           "claim",

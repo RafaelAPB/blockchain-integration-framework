@@ -20,6 +20,7 @@ import {
   StagedPlanTransaction,
   buildPlanTree,
   keccak256Hashing,
+  singleEntryBatchOf,
 } from "../../../main/typescript/index";
 
 import {
@@ -114,14 +115,22 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
       const staged = plan.transactions.map(asStaged).reverse();
       expect(staged.length).toBe(plan.leafCount);
       for (const transaction of staged) {
-        await target.stage(plan.cStar, plan.dStar, transaction);
+        await target.storeBatch(
+          plan.cStar,
+          plan.dStar,
+          singleEntryBatchOf(transaction),
+        );
       }
       // A resubmission changes nothing.
       const again = staged[0];
       if (again === undefined) {
         throw new Error("fixture error: a plan with no transaction");
       }
-      await target.stage(plan.cStar, plan.dStar, again);
+      await target.storeBatch(
+        plan.cStar,
+        plan.dStar,
+        singleEntryBatchOf(again),
+      );
       expect(await target.stagedCount()).toBe(plan.leafCount);
       expect(await target.fullyStaged()).toBe(true);
       // The escrow holds every leaf of the plan, at its index.
@@ -178,29 +187,39 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
       // Another transaction under the first one's proof: not the plan's.
       expect(
         await refusalOf(() =>
-          target.stage(plan.cStar, plan.dStar, {
-            ...first,
-            value: `${first.value}-forged`,
-          }),
+          target.storeBatch(
+            plan.cStar,
+            plan.dStar,
+            singleEntryBatchOf({
+              ...first,
+              value: `${first.value}-forged`,
+            }),
+          ),
         ),
       ).toBe("proof-invalid");
       // A proof at another leaf index.
       expect(
         await refusalOf(() =>
-          target.stage(plan.cStar, plan.dStar, {
-            ...first,
-            index: first.index + 1,
-          }),
+          target.storeBatch(
+            plan.cStar,
+            plan.dStar,
+            singleEntryBatchOf({
+              ...first,
+              index: first.index + 1,
+            }),
+          ),
         ),
       ).toBe(
-        first.index + 1 < plan.leafCount
-          ? "proof-invalid"
-          : "index-out-of-range",
+        first.index + 1 < plan.leafCount ? "proof-invalid" : "invalid-batch",
       );
       // Other labels than the pair the escrow is prepared with.
       expect(
         await refusalOf(() =>
-          target.stage(plan.cStar, `0x${"99".repeat(32)}`, first),
+          target.storeBatch(
+            plan.cStar,
+            `0x${"99".repeat(32)}`,
+            singleEntryBatchOf(first),
+          ),
         ),
       ).toBe("labels-mismatch");
       expect(
@@ -267,7 +286,11 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
       }
       // Everything but the first transaction is staged.
       for (const transaction of plan.transactions.slice(1)) {
-        await target.stage(plan.cStar, plan.dStar, asStaged(transaction));
+        await target.storeBatch(
+          plan.cStar,
+          plan.dStar,
+          singleEntryBatchOf(asStaged(transaction)),
+        );
       }
       for (const memberId of FIXTURE_MEMBERS.slice(0, FIXTURE_QUORUM)) {
         await target.approve(memberId, plan.cStar, plan.dStar);
@@ -289,7 +312,11 @@ describe.each(committed.cases.map((plan) => [plan.name, plan] as const))(
       expect(await target.activationCount()).toBe(0);
 
       // The missing transaction completes the plan, and the commit goes through.
-      await target.stage(plan.cStar, plan.dStar, asStaged(first));
+      await target.storeBatch(
+        plan.cStar,
+        plan.dStar,
+        singleEntryBatchOf(asStaged(first)),
+      );
       expect(await target.fullyStaged()).toBe(true);
       await target.commit(record);
       expect(await target.isCommitted()).toBe(true);
@@ -370,10 +397,18 @@ describe("The core's escrow over the duplicate-key plan of the fixture", () => {
     if (first === undefined || second === undefined) {
       throw new Error("fixture error: the duplicate-key plan has two leaves");
     }
-    await target.stage(plan.cStar, plan.dStar, asStaged(first));
+    await target.storeBatch(
+      plan.cStar,
+      plan.dStar,
+      singleEntryBatchOf(asStaged(first)),
+    );
     expect(
       await refusalOf(() =>
-        target.stage(plan.cStar, plan.dStar, asStaged(second)),
+        target.storeBatch(
+          plan.cStar,
+          plan.dStar,
+          singleEntryBatchOf(asStaged(second)),
+        ),
       ),
     ).toBe("duplicate-key");
     expect(await target.stagedCount()).toBe(1);

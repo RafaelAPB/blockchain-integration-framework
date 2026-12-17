@@ -17,6 +17,7 @@ import {
   digestOfEscrowLabel,
   migrationInvitation,
   signDigestHex,
+  stagingUnitsOf,
   viewHeaderDigest,
   viewOpeningDigest,
   escrowLabelOf,
@@ -160,10 +161,12 @@ describe("Typed run events: phases", () => {
       }));
     expect(subphases).toEqual([
       ...pair("closure"),
+      ...fixture.members.flatMap(() => pair("view-check")),
       ...pair("prepare"),
       ...fixture.members.flatMap(({ memberId }) =>
         pair("verification", memberId),
       ),
+      ...pair("decommission"),
     ]);
     // Agreement opens the run and Migration closes it.
     expect(events[0]).toEqual(FULL_PHASE_SEQUENCE[0]);
@@ -430,10 +433,12 @@ describe("Typed run events: the work inside the phases", () => {
         event.type === "member-prepared" ||
         event.type === "escrow-prepared" ||
         event.type === "layer-staged" ||
+        event.type === "batch-staged" ||
         event.type === "checkpoint-recorded" ||
         event.type === "member-approved" ||
         event.type === "commit-recorded",
     );
+    const units = stagingUnitsOf(plan, config);
     // The third prepare completes the quorum of three.
     expect(migration).toEqual([
       { type: "member-prepared", memberId: "M1", prepareCount: 1 },
@@ -446,8 +451,10 @@ describe("Typed run events: the work inside the phases", () => {
         leafCount: plan.tree.leafCount,
         depth: plan.tree.depth,
       },
-      ...plan.layers.flatMap((layer, index) => [
-        { type: "layer-staged", layer },
+      ...units.flatMap((unit, index) => [
+        unit.kind === "block"
+          ? { type: "batch-staged", batch: unit.batch }
+          : { type: "layer-staged", layer: unit.layer },
         { type: "checkpoint-recorded", checkpoint: checkpoints[index] },
       ]),
       { type: "member-approved", memberId: "M1", approvalCount: 1 },
@@ -592,6 +599,7 @@ describe("Typed run events: aborts", () => {
           event.type === "plan-endorsed" ||
           event.type === "escrow-prepared" ||
           event.type === "layer-staged" ||
+          event.type === "batch-staged" ||
           event.type === "checkpoint-recorded" ||
           event.type === "commit-recorded",
       ),
@@ -645,6 +653,7 @@ describe("Typed run events: aborts", () => {
         (event) =>
           event.type === "escrow-prepared" ||
           event.type === "layer-staged" ||
+          event.type === "batch-staged" ||
           event.type === "checkpoint-recorded" ||
           event.type === "member-approved" ||
           event.type === "commit-recorded",

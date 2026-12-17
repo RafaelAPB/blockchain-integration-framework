@@ -37,6 +37,7 @@ import {
   SignedView,
   StagedPlanTransaction,
   buildPlanTree,
+  singleEntryBatchOf,
   CheckpointRecord,
   agreementRecordDigest,
   checkInvariants,
@@ -1019,10 +1020,10 @@ describe("The approval threshold of the escrow", () => {
       );
     }
     for (const transaction of tree.transactions) {
-      await escrow.stage(
+      await escrow.storeBatch(
         cStar,
         tree.root,
-        transaction as StagedPlanTransaction,
+        singleEntryBatchOf(transaction as StagedPlanTransaction),
       );
     }
     return escrow;
@@ -1192,10 +1193,10 @@ describe("The approval threshold of the escrow", () => {
         tree.depth,
       );
     }
-    await escrow.stage(
+    await escrow.storeBatch(
       cStar,
       tree.root,
-      tree.transactions[0] as StagedPlanTransaction,
+      singleEntryBatchOf(tree.transactions[0] as StagedPlanTransaction),
     );
     for (const member of committee) {
       await escrow.approve(member, cStar, tree.root);
@@ -1788,13 +1789,12 @@ describe("The verifier names each tampering of the evidence", () => {
   test("a second checkpoint for a layer index is its signer's, and fails integrity whoever signed the first", () => {
     const base = played.outcome.evidence;
     const first = base.checkpoints[0];
-    const second = base.checkpoints[1];
-    if (first === undefined || second === undefined) {
-      throw new Error("the run recorded two checkpoints");
+    if (first === undefined) {
+      throw new Error("the run recorded a checkpoint");
     }
-    // A false checkpoint at the index of the second layer, signed by M2.
+    // A false duplicate checkpoint at index 0, signed by M2.
     const duplicate = signedCheckpoint(
-      { ...second, processedPrefixDigest: "cd".repeat(32) },
+      { ...first, processedPrefixDigest: "cd".repeat(32) },
       "M2",
     );
     const report = reportOf({
@@ -1810,7 +1810,7 @@ describe("The verifier names each tampering of the evidence", () => {
     ).toEqual(["duplicate-checkpoint", "checkpoint-not-signed-by-leader"]);
     // Without a signature any key verifies, it binds nobody.
     const forged = {
-      ...second,
+      ...first,
       recordedBy: "M9",
       processedPrefixDigest: "cd".repeat(32),
       signature: new Uint8Array(64),
@@ -1968,6 +1968,6 @@ describe("Coverage of the labels", () => {
       expect(tests.includes(reason)).toBe(true);
     }
     // A new rejection reason is named in a test and counted here.
-    expect(reasons.length).toBe(14);
+    expect(reasons.length).toBe(15);
   });
 });

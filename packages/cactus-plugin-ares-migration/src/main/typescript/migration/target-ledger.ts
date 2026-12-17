@@ -14,7 +14,7 @@
  *  (iii) common code - the escrow code digest is fixed in cfg.
  *
  * The discipline is the one of escrow-rules.ts (the entry points prepare,
- * stage, stageBatch, approve, commit and claim), which the Solidity escrow
+ * storeBatch, approve, commit and claim), which the Solidity escrow
  * and the chaincode enforce as well; the mock below holds no copy of the
  * rules. The first tuple to receive a quorum of distinct controller
  * prepares becomes the prepared tuple. Other accepted prepares remain
@@ -41,6 +41,7 @@ import {
   MigrationGranularity,
 } from "../protocol/ares-cfg";
 import {
+  DEFAULT_GLOBAL_TIMEOUT_HEIGHT,
   ESCROW_VIOLATIONS,
   EscrowCommitRecord,
   EscrowEntry,
@@ -59,11 +60,14 @@ import {
   createEscrow,
   deliveredState,
   escrowFullyStaged,
+  finalHas as finalHasRule,
+  finalVerify as finalVerifyRule,
   isClaimed,
   isStaged,
-  stageBatchEscrow,
-  stageEscrow,
+  singleEntryBatch,
+  storeBatchEscrow,
   stagedCountOf,
+  stagedGet,
   stagedInDeliveryOrder,
 } from "./escrow-rules";
 import { keccak256Hashing } from "../cryptography/hashing";
@@ -78,7 +82,35 @@ export type {
   EscrowGranularity,
   StagedPlanBatch,
 } from "./escrow-rules";
-export type { StagedPlanTransaction } from "./plan-digest";
+export { singleEntryBatch };
+
+/** Convenience helper building a 1-entry `StagedPlanBatch` from a `StagedCall` using Keccak-256. */
+export function singleEntryBatchOf(
+  transaction: StagedCall,
+  granularity: EscrowGranularity = "packed",
+): StagedPlanBatch {
+  return singleEntryBatch(
+    keccak256Hashing,
+    {
+      layer: transaction.layer,
+      key: transaction.key,
+      value: transaction.value,
+    },
+    transaction.index,
+    transaction.proof,
+    granularity,
+  );
+}
+
+/** Transaction and block limits reported by a target ledger (A4, item 10). */
+export interface ITargetBatchLimits {
+  /** Maximum gas a single transaction may consume (e.g. EIP-7825 16,777,216 cap). */
+  readonly maxTxGas?: number;
+  /** Block gas limit of the target ledger, when applicable. */
+  readonly blockGasLimit?: number;
+  /** Maximum wire/calldata payload bytes of a single transaction. */
+  readonly maxTxBytes?: number;
+}
 
 /**
  * A transaction as a stage or a claim hands it to the escrow: the entry it
@@ -169,6 +201,8 @@ export interface IMigratorInspection {
   readonly fresh: boolean;
   /** 0x-prefixed Keccak digest of runtime bytes (a code manifest on the model). */
   readonly runtimeCodeDigest: string;
+  /** Last target block height at which Commit executes (delta_G), when reported by the migrator. */
+  readonly globalTimeoutHeight?: number;
 }
 
 /** One deployed instance's immutable commit, with raw target approvers. */
@@ -217,34 +251,27 @@ export interface ITargetLedger {
     depth: number,
   ): Promise<void>;
   /**
-   * stage: one transaction of the plan with its leaf index and proof.
-   * Refuses a transaction that carries other labels, whose leaf is staged,
-   * whose key another leaf wrote, or whose proof does not verify against
-   * d*; a resubmission changes nothing.
+   * storeBatch: an aligned batch of the plan's entries (from 1 entry upwards)
+   * with one Merkle proof against P_root (`dStar`), at every granularity
+   * (`packed`, `digest`, `packed-digest`). Callable by any account. Leaves
+   * already staged are skipped if consistent; unstaged leaves are stored.
    */
-  stage(cStar: string, dStar: string, transaction: StagedCall): Promise<void>;
-  /**
-   * stageBatch: a block of the plan's entries with one proof, at digest
-   * and packed digest. Refuses a block that is misaligned, beyond the plan
-   * or of the wrong length, whose leaves are staged, whose proof does not
-   * verify against d*, whose entries at digest do not build the root that
-   * the proof names, and every block under the packed level; a
-   * resubmission changes nothing.
-   */
-  stageBatch(
+  storeBatch(
     cStar: string,
     dStar: string,
     batch: StagedPlanBatch,
+    callerId?: string,
   ): Promise<void>;
+  /** Optional target transaction/block limits inspected before and during staging. */
+  targetLimits?(): Promise<ITargetBatchLimits>;
   /** approve: one approval of the endorsed pair per member. */
   approve(memberId: string, cStar: string, dStar: string): Promise<void>;
   /**
    * commit: the single activation of the staged plan. The escrow executes
-   * it only once quorum distinct approvals are recorded and every leaf of
-   * the plan is staged; rejects otherwise. The record is the core's: the
-   * escrow verifies nothing of it but the labels.
+   * it only once quorum distinct approvals are recorded, every leaf of
+   * the plan is staged, and target height <= delta_G; rejects otherwise.
    */
-  commit(record: CommitRecord): Promise<void>;
+  commit(record: CommitRecord, callerId?: string): Promise<void>;
   /**
    * claim: at packed digest, after the commit, one transaction with the
    * proof of its entry; the escrow writes it as final. Refuses a claim
@@ -267,10 +294,17 @@ export interface ITargetLedger {
   depth(): Promise<number>;
   /** What the escrow stores for each entry of the plan; fixed at its deployment. */
   migrationGranularity(): Promise<EscrowGranularity>;
+  /** Global timeout height (delta_G) fixed at deployment, when supported. */
+  globalTimeoutHeight?(): Promise<number>;
   /** The number of staged leaves, with an entry or with a bit. */
   stagedCount(): Promise<number>;
   /** Whether the leaf at `leafIndex` is staged. */
   isStaged(leafIndex: number): Promise<boolean>;
+  /** Batched check for `[firstIndex, firstIndex + count)`. */
+  isStagedBatch?(
+    firstIndex: number,
+    count: number,
+  ): Promise<readonly boolean[]>;
   /** The number of entries the users claimed at packed digest; 0 under another granularity. */
   claimedCount(): Promise<number>;
   /** Whether the entry at `leafIndex` was claimed. */
@@ -283,6 +317,14 @@ export interface ITargetLedger {
   commitRecord(): Promise<EscrowCommitRecord | null>;
   /** Final state; null until the commit is recorded. */
   finalState(): Promise<ReadonlyMap<string, string> | null>;
+  /** Batched post-run final-state read when the escrow is settled. */
+  settledFinalState?(): Promise<ReadonlyMap<string, string> | null>;
+  /** Per-key O(1) final lookup (`IMigratedState.finalGet`); null before commit or when absent. */
+  finalGet?(key: string): Promise<string | null>;
+  /** Per-key O(1) presence check (`IMigratedState.finalHas`). */
+  finalHas?(key: string): Promise<boolean>;
+  /** Per-key O(1) verification (`IMigratedState.finalVerify`). */
+  finalVerify?(key: string, layer: number, value: string): Promise<boolean>;
   /** Staged transactions, by leaf index: the entries the commit delivers. */
   stagedEntries(): Promise<readonly EscrowEntry[]>;
   /** True while the escrow is prepared and not committed. */
@@ -302,8 +344,7 @@ export interface ITargetLedger {
 /** The entry points of the escrow a transaction calls. */
 export type EscrowEntryPoint =
   | "prepare"
-  | "stage"
-  | "stageBatch"
+  | "storeBatch"
   | "claim"
   | "approve"
   | "commit";
@@ -329,6 +370,16 @@ export interface EscrowReceipt {
    * absent where a transaction settles at once.
    */
   readonly receiptMs?: number;
+  /** Account/caller that submitted the transaction, when recorded. */
+  readonly caller?: string;
+  /** First leaf index of a staging call (`stage` or `stageBatch`). */
+  readonly firstIndex?: number;
+  /** Number of leaves covered by a staging call (`1` for `stage`, `blockSize` for `stageBatch`). */
+  readonly blockSize?: number;
+  /** Bytes of calldata sent on the wire, when metered. */
+  readonly calldataBytes?: number;
+  /** Whether the staging call wrote new state (`false` for an idempotent repeat). */
+  readonly changed?: boolean;
 }
 
 /**
@@ -431,7 +482,13 @@ export interface EscrowDeployment {
    * escrow is deployed. The latest value of each key ("packed") when the
    * deployment names none.
    */
-  readonly migrationGranularity?: MigrationGranularity;
+  readonly migrationGranularity?: MigrationGranularity | EscrowGranularity;
+  /** Global timeout height (delta_G) fixed at deployment. */
+  readonly globalTimeoutHeight?: number;
+  /** Target height at deployment (default 0). */
+  readonly deploymentHeight?: number;
+  /** Optional simulated target limits for batch-splitting tests. */
+  readonly targetLimits?: ITargetBatchLimits;
 }
 
 export interface InMemoryTargetLedgerOptions extends EscrowDeployment {
@@ -486,11 +543,17 @@ export class InMemoryTargetLedger implements ITargetLedger {
   private readonly controllers: TargetControllers;
   private state: EscrowState;
   private activations = 0;
+  private currentHeight: number | undefined;
+  private readonly receiptListeners: ((receipt: EscrowReceipt) => void)[] = [];
+  private readonly configuredLimits?: ITargetBatchLimits;
+  private txSeq = 0;
 
   constructor(options: InMemoryTargetLedgerOptions) {
     this.ledgerId = options.ledgerId;
     this.migratorAddress = options.migratorAddress ?? `${this.ledgerId}/escrow`;
     this.controllers = new TargetControllers(options.controllerKeys);
+    this.currentHeight = options.deploymentHeight;
+    this.configuredLimits = options.targetLimits;
     // Refused before the escrow exists, like a committee it cannot be
     // deployed with: the escrow would record a granularity it does not store.
     const granularity =
@@ -499,17 +562,53 @@ export class InMemoryTargetLedger implements ITargetLedger {
       options.committee.map((id) => this.controllers.key(id)),
       options.quorum,
       granularity as EscrowGranularity,
+      options.globalTimeoutHeight ?? DEFAULT_GLOBAL_TIMEOUT_HEIGHT,
+      this.currentHeight ?? 0,
     );
     if (typeof created === "string") {
-      // The deployment is refused before the escrow exists: it cannot be
-      // prepared with this committee and quorum, or it would store what it
-      // does not store.
       throw new EscrowDisciplineError(
         created,
-        `escrow ${this.ledgerId} cannot be deployed (${created}): it needs distinct members and a quorum between one and all, and a granularity it stores`,
+        `escrow ${this.ledgerId} cannot be deployed (${created}): ${this.describeEarly(created)}`,
       );
     }
     this.state = created;
+  }
+
+  private describeEarly(violation: EscrowViolationName): string {
+    if (violation === "invalid-global-timeout") {
+      return "globalTimeoutHeight must exceed the target deployment height";
+    }
+    return "it needs distinct members and a quorum between one and all, and a granularity it stores";
+  }
+
+  /** Sets or advances the in-memory target block height (for delta_G checks). */
+  public setTargetHeight(height: number): void {
+    this.currentHeight = height;
+  }
+
+  public get targetHeight(): number {
+    return this.currentHeight ?? 0;
+  }
+
+  public onReceipt(listener: (receipt: EscrowReceipt) => void): void {
+    this.receiptListeners.push(listener);
+  }
+
+  private emitReceipt(
+    entryPoint: EscrowEntryPoint,
+    extra: Partial<EscrowReceipt> = {},
+  ): void {
+    if (this.receiptListeners.length === 0) return;
+    this.txSeq += 1;
+    const receipt: EscrowReceipt = {
+      entryPoint,
+      transactionHash: `mem-${String(this.txSeq).padStart(8, "0")}-${entryPoint}`,
+      status: "mined",
+      ...extra,
+    };
+    for (const listener of this.receiptListeners) {
+      listener(receipt);
+    }
   }
 
   public async inspectMigrator(): Promise<IMigratorInspection> {
@@ -517,6 +616,7 @@ export class InMemoryTargetLedger implements ITargetLedger {
       migratorAddress: this.migratorAddress,
       approverKeys: [...this.state.members],
       threshold: this.state.quorum,
+      globalTimeoutHeight: this.state.globalTimeoutHeight,
       fresh:
         this.state.phase === "OPEN" &&
         Object.keys(this.state.preparers).length === 0,
@@ -571,37 +671,12 @@ export class InMemoryTargetLedger implements ITargetLedger {
     );
   }
 
-  /** stage: one transaction of the plan, verified against d*. */
-  public async stage(
-    cStar: string,
-    dStar: string,
-    transaction: StagedCall,
-  ): Promise<void> {
-    if (!areLabels(cStar, dStar)) {
-      this.refuse("labels-mismatch");
-    }
-    if (!isStagedTransaction(transaction)) {
-      this.refuse("invalid-entry");
-    }
-    // The escrow keeps the transaction, not the proof it verified it with.
-    this.apply(
-      stageEscrow(
-        keccak256Hashing,
-        this.state,
-        cStar,
-        dStar,
-        transaction.index,
-        entryOf(transaction),
-        transaction.proof,
-      ),
-    );
-  }
-
-  /** stageBatch: a block of the plan's entries, with one proof of its root against d*. */
-  public async stageBatch(
+  /** storeBatch: an aligned batch of the plan's entries (from 1 upwards), verified against P_root (`dStar`). */
+  public async storeBatch(
     cStar: string,
     dStar: string,
     batch: StagedPlanBatch,
+    callerId?: string,
   ): Promise<void> {
     if (!areLabels(cStar, dStar)) {
       this.refuse("labels-mismatch");
@@ -609,9 +684,24 @@ export class InMemoryTargetLedger implements ITargetLedger {
     if (!isStagedBatch(batch)) {
       this.refuse("invalid-batch");
     }
-    this.apply(
-      stageBatchEscrow(keccak256Hashing, this.state, cStar, dStar, batch),
+    const result = storeBatchEscrow(
+      keccak256Hashing,
+      this.state,
+      cStar,
+      dStar,
+      batch,
     );
+    const changed = this.apply(result);
+    this.emitReceipt("storeBatch", {
+      ...(callerId === undefined ? {} : { caller: callerId }),
+      firstIndex: batch.firstIndex,
+      blockSize: batch.blockSize,
+      changed,
+    });
+  }
+
+  public async targetLimits(): Promise<ITargetBatchLimits> {
+    return this.configuredLimits ?? {};
   }
 
   /** approve: one approval of the endorsed pair per member. */
@@ -626,6 +716,7 @@ export class InMemoryTargetLedger implements ITargetLedger {
     this.apply(
       approveEscrow(this.state, cStar, dStar, this.controllers.key(memberId)),
     );
+    this.emitReceipt("approve", { caller: memberId });
   }
 
   /**
@@ -633,8 +724,13 @@ export class InMemoryTargetLedger implements ITargetLedger {
    * argument it cannot verify: the record must name the prepared pair, and
    * the endorsement lists are the members' publication, not the escrow's.
    */
-  public async commit(record: CommitRecord): Promise<void> {
-    const result = commitEscrow(this.state);
+  public async commit(
+    record: CommitRecord,
+    callerId?: string,
+    atHeight?: number,
+  ): Promise<void> {
+    const height = atHeight ?? this.currentHeight;
+    const result = commitEscrow(this.state, height);
     if (!result.ok) {
       this.apply(result);
     }
@@ -649,6 +745,10 @@ export class InMemoryTargetLedger implements ITargetLedger {
     }
     this.state = result.state;
     this.activations += 1;
+    this.emitReceipt(
+      "commit",
+      callerId === undefined ? {} : { caller: callerId },
+    );
   }
 
   /** claim: at packed digest after the commit, one entry with the proof of its leaf. */
@@ -706,12 +806,27 @@ export class InMemoryTargetLedger implements ITargetLedger {
     return this.state.migrationGranularity;
   }
 
+  public async globalTimeoutHeight(): Promise<number> {
+    return this.state.globalTimeoutHeight;
+  }
+
   public async stagedCount(): Promise<number> {
     return stagedCountOf(this.state);
   }
 
   public async isStaged(leafIndex: number): Promise<boolean> {
     return isStaged(this.state, leafIndex);
+  }
+
+  public async isStagedBatch(
+    firstIndex: number,
+    count: number,
+  ): Promise<readonly boolean[]> {
+    const out: boolean[] = [];
+    for (let offset = 0; offset < Math.max(0, count); offset += 1) {
+      out.push(await this.isStaged(firstIndex + offset));
+    }
+    return out;
   }
 
   public async claimedCount(): Promise<number> {
@@ -739,6 +854,25 @@ export class InMemoryTargetLedger implements ITargetLedger {
     return this.state.phase === "COMMITTED"
       ? new Map(Object.entries(deliveredState(this.state)))
       : null;
+  }
+
+  public async finalGet(key: string): Promise<string | null> {
+    if (this.state.phase !== "COMMITTED" || key.length === 0) {
+      return null;
+    }
+    return stagedGet(keccak256Hashing, this.state, key);
+  }
+
+  public async finalHas(key: string): Promise<boolean> {
+    return finalHasRule(keccak256Hashing, this.state, key);
+  }
+
+  public async finalVerify(
+    key: string,
+    layer: number,
+    value: string,
+  ): Promise<boolean> {
+    return finalVerifyRule(keccak256Hashing, this.state, key, layer, value);
   }
 
   public async stagedEntries(): Promise<readonly EscrowEntry[]> {
@@ -777,13 +911,14 @@ export class InMemoryTargetLedger implements ITargetLedger {
   }
 
   /** Stores the state of an accepted call; refuses with the name of a rejected one. */
-  private apply(result: EscrowResult): void {
+  private apply(result: EscrowResult): boolean {
     if (!result.ok) {
       this.refuse(
         isViolationName(result.violation) ? result.violation : "invalid-entry",
       );
     }
     this.state = result.state;
+    return result.changed;
   }
 
   private refuse(violation: EscrowViolationName): never {
@@ -799,6 +934,8 @@ export class InMemoryTargetLedger implements ITargetLedger {
     switch (violation) {
       case "invalid-committee":
         return "the committee needs distinct members and a quorum between one and all";
+      case "invalid-global-timeout":
+        return "the global timeout height must exceed the deployment height";
       case "already-prepared":
         return "that member prepared the tuple already";
       case "invalid-prepare":
@@ -808,6 +945,8 @@ export class InMemoryTargetLedger implements ITargetLedger {
       case "staging-before-prepared":
       case "commit-before-prepared":
         return "the escrow is not prepared";
+      case "commit-after-global-timeout":
+        return `the target passed the global timeout height ${this.state.globalTimeoutHeight}`;
       case "already-committed":
         return "staged state cannot be activated twice";
       case "labels-mismatch":
@@ -833,9 +972,9 @@ export class InMemoryTargetLedger implements ITargetLedger {
       case "invalid-granularity":
         return "the escrow stores the latest value of each key, its digest, or a bit the users redeem; no history is replayed";
       case "invalid-batch":
-        return "a block starts at a multiple of its size, holds a power of two of entries inside the plan, and names its leaves and keys at digest only";
-      case "stage-form-not-allowed":
-        return `one transaction with its proof is staged under packed, a block under digest and packed digest, and an entry is claimed at packed digest only (the escrow stores ${this.state.migrationGranularity})`;
+        return "a block starts at a multiple of its size, holds a power of two of entries inside the plan, and names its bodies at packed and digest";
+      case "claim-not-allowed":
+        return `an entry is claimed at packed digest only (the escrow stores ${this.state.migrationGranularity})`;
       case "claim-before-commit":
         return "entries are claimed after the commit";
       case "already-claimed":

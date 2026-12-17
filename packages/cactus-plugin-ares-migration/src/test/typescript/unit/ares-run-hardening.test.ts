@@ -743,14 +743,15 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     // Every staging call of the escrow answers after 30 ms: within a call's
     // budget of 50 ms, and the second one lands after the staging's 50 ms.
     const target = fixture.target;
-    const stage = target.stage.bind(target);
-    jest.spyOn(target, "stage").mockImplementation(async (...args) => {
+    const storeBatch = target.storeBatch.bind(target);
+    jest.spyOn(target, "storeBatch").mockImplementation(async (...args) => {
       await new Promise<void>((resolve) => setTimeout(resolve, 30));
-      return stage(...args);
+      return storeBatch(...args);
     });
     const run = new AresMigrationRun({
       config: {
         ...config,
+        batchSize: 1,
         budgets: { portCallMs: 50, roundMs: 50, stagingMs: 50 },
       },
       members: fixture.members,
@@ -768,16 +769,8 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     expect(outcome.phase).toBe("migration");
     // The leader writes: it answers for the escrow.
     expect(outcome.members).toEqual(["M1"]);
-    // Changed on 2026-12-05, twice over. The round is the staging now, not
-    // the extraction: the extraction no longer ends the run on its budget,
-    // it does without the views it could not reach. And the reading is
-    // independent of the load of the machine: the staging's budget ran out
-    // under the second call, which either got what was left of it - at most
-    // 29 ms, and at least 1 - or got nothing, when the first call answered
-    // so late under load that nothing was left: then the call is not made.
-    // No abort ever carries a negative duration.
     expect(outcome.detail).toMatch(
-      /^(the escrow mock-target did not answer stage within ([1-9]|[1-2][0-9]) ms \(what was left of the staging budget stagingMs = 50 ms\)|the escrow mock-target was not called for stage: the staging budget stagingMs = 50 ms was spent before the call)$/,
+      /^(the escrow mock-target did not answer storeBatch within ([1-9]|[1-2][0-9]) ms \(what was left of the staging budget stagingMs = 50 ms\)|the escrow mock-target was not called for storeBatch: the staging budget stagingMs = 50 ms was spent before the call)$/,
     );
     expect(outcome.detail).not.toMatch(/-\d/);
     // Nothing was committed.
@@ -785,11 +778,11 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     expect(fixture.ledger.isFrozen).toBe(false);
   });
 
-  test("an escrow that never answers a stage ends the run within the staging budget, naming the writer", async () => {
+  test("an escrow that never answers a storeBatch ends the run within the staging budget, naming the writer", async () => {
     const fixture = baseFixture();
     const target = fixture.target;
     jest
-      .spyOn(target, "stage")
+      .spyOn(target, "storeBatch")
       .mockImplementation(() => new Promise<void>(() => undefined));
     const run = new AresMigrationRun({
       config: {
@@ -812,7 +805,7 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     // The leader writes: it answers for the escrow.
     expect(outcome.members).toEqual(["M1"]);
     expect(outcome.detail).toBe(
-      "the escrow mock-target did not answer stage within 50 ms (what was left of the staging budget stagingMs = 50 ms)",
+      "the escrow mock-target did not answer storeBatch within 50 ms (what was left of the staging budget stagingMs = 50 ms)",
     );
     // The escrow answered the prepares and nothing was committed.
     expect(await target.isPrepared()).toBe(true);
@@ -944,7 +937,7 @@ describe("Run orchestration (fail closed, guardrailed)", () => {
     // The leader submits the commit, so the abort names it.
     expect(outcome.members).toEqual(["M1"]);
     expect(outcome.evidence.commitRecord).toBeNull();
-    expect(outcome.evidence.checkpoints).toHaveLength(2);
+    expect(outcome.evidence.checkpoints).toHaveLength(1);
     // The source was not decommissioned: the run did not get there.
     expect(fixture.ledger.isFrozen).toBe(false);
     // ... and the catastrophic state (a committed escrow behind an abort)
@@ -1149,7 +1142,7 @@ describe("A round whose budget is spent before a call", () => {
    * call.
    */
   function escrowBusyAfter(
-    busyAfter: "prepare" | "approve" | "isStaged",
+    busyAfter: "prepare" | "approve" | "isStaged" | "isStagedBatch",
     calls: string[],
   ): ITargetLedger {
     const base = makeTarget(["M1", "M2", "M3"], 3);
@@ -1157,8 +1150,9 @@ describe("A round whose budget is spent before a call", () => {
     const watched = new Set<string>([
       "prepare",
       "approve",
-      "stage",
+      "storeBatch",
       "isStaged",
+      "isStagedBatch",
     ]);
     return new Proxy(base, {
       get(escrow, property, receiver) {
@@ -1168,8 +1162,8 @@ describe("A round whose budget is spent before a call", () => {
         return async (...args: unknown[]) => {
           if (property === "prepare" || property === "approve") {
             calls.push(String(args[0]));
-          } else if (property === "stage") {
-            calls.push("stage");
+          } else if (property === "storeBatch") {
+            calls.push("storeBatch");
           }
           const result = await Reflect.apply(
             Reflect.get(escrow, property, escrow),
@@ -1219,6 +1213,7 @@ describe("A round whose budget is spent before a call", () => {
     return makeConfig({
       memberIds: ["M1", "M2", "M3"],
       quorumSize: 3,
+      batchSize: 1,
     });
   }
 
@@ -1274,7 +1269,7 @@ describe("A round whose budget is spent before a call", () => {
       expect(calls).toEqual(
         method === "prepare"
           ? ["M1"]
-          : ["M1", "M2", "M3", "stage", "stage", "M1"],
+          : ["M1", "M2", "M3", "storeBatch", "storeBatch", "M1"],
       );
       expect(outcome.phase).toBe("migration");
       expect(outcome.reason).toBe("budget-exhausted");
@@ -1299,7 +1294,7 @@ describe("A round whose budget is spent before a call", () => {
     const calls: string[] = [];
     const events: AresRunEvent[] = [];
     const { log, operations } = inMemoryOperationLog("spent-stage");
-    const target = escrowBusyAfter("isStaged", calls);
+    const target = escrowBusyAfter("isStagedBatch", calls);
     const run = new AresMigrationRun({
       config: {
         ...configOf(),
@@ -1320,22 +1315,19 @@ describe("A round whose budget is spent before a call", () => {
     if (outcome.status !== "aborted") {
       throw new Error("expected the run to abort");
     }
-    // The quorum prepared, one transaction was sent and one read answered,
-    // and then the machine was busy past the staging's budget: the staging
-    // call for the next layer was not made.
-    expect(calls).toEqual(["M1", "M2", "M3", "stage"]);
+    expect(calls).toEqual(["M1", "M2", "M3", "storeBatch"]);
     expect(outcome.phase).toBe("migration");
     expect(outcome.reason).toBe("budget-exhausted");
     // The leader writes: it answers for the escrow.
     expect(outcome.members).toEqual(["M1"]);
     expect(outcome.detail).toBe(
-      "the escrow mock-target was not called for stage: the staging budget stagingMs = 50 ms was spent before the call",
+      "the escrow mock-target was not called for storeBatch: the staging budget stagingMs = 50 ms was spent before the call",
     );
     expectNoNegativeDuration(events, operations);
     expect(
       operations.filter(
         (operation) =>
-          operation.kind === "escrow-call" && operation.method === "stage",
+          operation.kind === "escrow-call" && operation.method === "storeBatch",
       ),
     ).toHaveLength(1);
     expect(await target.activationCount()).toBe(0);

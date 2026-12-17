@@ -38,7 +38,9 @@ import {
 import {
   StagedPlanTransaction,
   planBodyHex,
+  planLeafHash,
 } from "../../../main/typescript/migration/plan-digest";
+import { keccak256Hashing } from "../../../main/typescript/cryptography/hashing";
 import {
   GRANULARITY_CODES,
   StagedPlanBatch,
@@ -158,7 +160,25 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     return address;
   }
 
-  /** Stages one transaction of the plan with the writer's key, and waits for its receipt. */
+  /** Builds a 1-entry block for `tx` (with optional tampered key/value). */
+  function oneEntryBatch(
+    tx: FixtureCase["transactions"][number],
+    key: Uint8Array = utf8(tx.key),
+    value: Uint8Array = utf8(tx.value),
+  ): StagedPlanBatch {
+    const k = text(key);
+    const v = text(value);
+    const entryTx = { layer: tx.layer, key: k, value: v };
+    return {
+      firstIndex: tx.index,
+      blockSize: 1,
+      blockRoot: planLeafHash(keccak256Hashing, entryTx),
+      entries: [planBodyHex(entryTx)],
+      proof: tx.proof,
+    };
+  }
+
+  /** Stages one transaction of the plan as a 1-entry block with the writer's key, and waits for its receipt. */
   async function stage(
     address: string,
     plan: FixtureCase,
@@ -166,14 +186,12 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     key: Uint8Array = utf8(tx.key),
     value: Uint8Array = utf8(tx.value),
   ): Promise<EvmReceipt> {
-    const sent = await escrow.stage(
+    const sent = await escrow.storeBatch(
       writer,
       address,
       hexBytes(plan.cStar),
       hexBytes(plan.dStar),
-      tx as StagedPlanTransaction,
-      key,
-      value,
+      oneEntryBatch(tx, key, value),
     );
     return sent.receipt;
   }
@@ -440,17 +458,15 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     const otherIndex = entry.index === 0 ? 1 : entry.index - 1;
     await expectReverted(
       escrow
-        .stage(
+        .storeBatch(
           writer,
           address,
           hexBytes(plan.cStar),
           hexBytes(plan.dStar),
-          {
+          oneEntryBatch({
             ...entry,
             index: otherIndex,
-          } as StagedPlanTransaction,
-          utf8(entry.key),
-          utf8(entry.value),
+          }),
         )
         .then((sent) => sent.receipt),
       "proof-invalid",
@@ -491,7 +507,7 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     expect(await escrow.stagedCount(address)).toBe(1n);
     await expectReverted(
       stage(address, plan, entry, utf8(entry.key), utf8("another value")),
-      "already-staged",
+      "proof-invalid",
     );
   });
 
@@ -536,28 +552,24 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     }
     await expectReverted(
       escrow
-        .stage(
+        .storeBatch(
           writer,
           address,
           other,
           hexBytes(plan.dStar),
-          entry as StagedPlanTransaction,
-          utf8(entry.key),
-          utf8(entry.value),
+          oneEntryBatch(entry),
         )
         .then((sent) => sent.receipt),
       "labels-mismatch",
     );
     await expectReverted(
       escrow
-        .stage(
+        .storeBatch(
           writer,
           address,
           hexBytes(plan.cStar),
           other,
-          entry as StagedPlanTransaction,
-          utf8(entry.key),
-          utf8(entry.value),
+          oneEntryBatch(entry),
         )
         .then((sent) => sent.receipt),
       "labels-mismatch",
@@ -995,7 +1007,7 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
   function batchOf(
     plan: FixtureCase,
     batch: FixtureBatch,
-    granularity: "digest" | "packed-digest",
+    granularity: "packed" | "digest" | "packed-digest",
   ): StagedPlanBatch {
     const entries = entriesOf(plan, batch);
     return {
@@ -1003,7 +1015,9 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
       blockSize: batch.blockSize,
       blockRoot: batch.blockRoot,
       entries:
-        granularity === "digest" ? entries.map((tx) => planBodyHex(tx)) : [],
+        granularity !== "packed-digest"
+          ? entries.map((tx) => planBodyHex(tx))
+          : [],
       proof: batch.proof,
     };
   }
@@ -1014,7 +1028,7 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     plan: FixtureCase,
     staged: StagedPlanBatch,
   ): Promise<EvmReceipt> {
-    const sent = await escrow.stageBatch(
+    const sent = await escrow.storeBatch(
       writer,
       address,
       hexBytes(plan.cStar),
@@ -1028,7 +1042,7 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
   async function stageAllBatches(
     address: string,
     plan: FixtureCase,
-    granularity: "digest" | "packed-digest",
+    granularity: "packed" | "digest" | "packed-digest",
   ): Promise<EvmReceipt[]> {
     const receipts: EvmReceipt[] = [];
     for (const batch of plan.batches) {
@@ -1178,28 +1192,22 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     expect(await escrow.activationCount(address)).toBe(1n);
   }, 30_000);
 
-  test("the form of the staging is the one of the escrow's granularity", async () => {
+  test("storeBatch stages blocks at packed too, and claim belongs to packed-digest only", async () => {
     const plan = planAt(1);
     const [tx] = plan.transactions;
     const [batch] = plan.batches;
     if (tx === undefined || batch === undefined) {
       throw new Error("fixture case missing");
     }
-    // At packed, entries are staged one by one: a block is not the form, and nothing is claimed.
     const packed = await prepared(plan);
-    await expectReverted(
-      stageBatch(packed, plan, batchOf(plan, batch, "digest")),
-      "stage-form-not-allowed",
+    await expectReverted(claim(packed, plan, tx), "claim-not-allowed");
+    expect((await stageAllBatches(packed, plan, "packed"))[0]?.status).toBe(
+      "success",
     );
-    await expectReverted(claim(packed, plan, tx), "stage-form-not-allowed");
-    expect(await escrow.stagedCount(packed)).toBe(0n);
-    // At digest and at packed digest, a block is the form: a single entry is not, and the claim belongs to packed digest only.
+    expect(await escrow.stagedCount(packed)).toBe(BigInt(plan.leafCount));
     const digest = await preparedAt(plan, GRANULARITY_CODES.digest);
-    await expectReverted(stage(digest, plan, tx), "stage-form-not-allowed");
-    await expectReverted(claim(digest, plan, tx), "stage-form-not-allowed");
+    await expectReverted(claim(digest, plan, tx), "claim-not-allowed");
     expect(await escrow.stagedCount(digest)).toBe(0n);
-    const bits = await preparedAt(plan, GRANULARITY_CODES["packed-digest"]);
-    await expectReverted(stage(bits, plan, tx), "stage-form-not-allowed");
   });
 
   test("a block that is not one of the plan is refused, and stages nothing", async () => {
@@ -1283,7 +1291,7 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     const other = new Uint8Array(32).fill(0x77);
     await expectReverted(
       escrow
-        .stageBatch(writer, address, other, hexBytes(plan.dStar), of({}))
+        .storeBatch(writer, address, other, hexBytes(plan.dStar), of({}))
         .then((sent) => sent.receipt),
       "labels-mismatch",
     );
@@ -1325,14 +1333,12 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     const sent: EvmSubmission[] = [];
     for (const tx of plan.transactions) {
       sent.push(
-        await escrow.stage(
+        await escrow.storeBatch(
           writer,
           address,
           hexBytes(plan.cStar),
           hexBytes(plan.dStar),
-          tx as StagedPlanTransaction,
-          utf8(tx.key),
-          utf8(tx.value),
+          oneEntryBatch(tx),
         ),
       );
     }
@@ -1368,14 +1374,12 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
       throw new Error("fixture case missing");
     }
     // The first transaction is off-plan; the others are the plan's.
-    const offPlan = await escrow.stage(
+    const offPlan = await escrow.storeBatch(
       writer,
       address,
       hexBytes(plan.cStar),
       hexBytes(plan.dStar),
-      first as StagedPlanTransaction,
-      utf8(first.key),
-      utf8("off-plan"),
+      oneEntryBatch(first, utf8(first.key), utf8("off-plan")),
     );
     // Taken now: the node may refuse the transaction before the test awaits
     // its receipt, and a rejection nobody awaits fails the run.
@@ -1383,14 +1387,12 @@ describeWithNode("Escrow on a local EVM node (anvil)", () => {
     const others: EvmSubmission[] = [];
     for (const tx of rest) {
       others.push(
-        await escrow.stage(
+        await escrow.storeBatch(
           writer,
           address,
           hexBytes(plan.cStar),
           hexBytes(plan.dStar),
-          tx as StagedPlanTransaction,
-          utf8(tx.key),
-          utf8(tx.value),
+          oneEntryBatch(tx),
         ),
       );
     }

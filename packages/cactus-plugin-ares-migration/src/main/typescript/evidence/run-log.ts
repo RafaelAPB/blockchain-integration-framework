@@ -135,6 +135,8 @@ export class RunLogRecordConflictError extends Error {
 }
 
 export interface IRunLog {
+  /** Updates the expected config digest when Agreement dynamically populates bindings/migratorAddress before step 1.6. */
+  bindExpectedConfig?(config: AresConfig): void;
   publishAgreement(record: AgreementRecord): void;
   readonly agreement: AgreementRecord | null;
   agreedMembers(): readonly string[];
@@ -158,7 +160,7 @@ export class RunLog implements IRunLog {
   private viewClosure: IViewClosure | null = null;
   private committed = false;
   private readonly keyring: PublicKeyring;
-  private readonly expectedDigest?: string;
+  private expectedDigest?: string;
   private readonly invitees: readonly string[];
   private members: readonly string[] = [];
 
@@ -169,6 +171,16 @@ export class RunLog implements IRunLog {
     if (config !== undefined) {
       this.expectedDigest = digestConfig(config);
     }
+  }
+
+  public bindExpectedConfig(config: AresConfig): void {
+    this.assertOpen();
+    if (this.agreementRecord !== null || this.publications.length > 0) {
+      throw new Error(
+        "RunLog: cannot rebind expected config after publication",
+      );
+    }
+    this.expectedDigest = digestConfig(config);
   }
 
   /**
@@ -344,7 +356,7 @@ export class RunLog implements IRunLog {
     if (
       record.cfgDigest !== cfgDigest ||
       (agreement === null && record.kind !== "abort") ||
-      (record.kind !== "complaint" &&
+      (record.kind !== "challenge" &&
         record.kind !== "abort" &&
         record.kind !== "c-star-vote" &&
         record.kind !== "d-star-vote" &&
