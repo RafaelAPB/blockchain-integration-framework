@@ -739,3 +739,198 @@ export async function cleanCaches(
     code: failures.length > 0 ? EXIT.cellFailed : EXIT.settled,
   };
 }
+
+/** A Docker container left behind by an Ares evaluation block. */
+export interface LeftoverContainer {
+  readonly id: string;
+  readonly name: string;
+  readonly image: string;
+  readonly status: string;
+}
+
+/** A Docker bridge network left behind by an Ares Fabric block. */
+export interface LeftoverNetwork {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface DockerCleanOutcome {
+  readonly lines: readonly string[];
+  readonly removedContainers: readonly LeftoverContainer[];
+  readonly removedNetworks: readonly LeftoverNetwork[];
+  readonly code: number;
+}
+
+function isAresContainerName(name: string): boolean {
+  return (
+    name.startsWith("ares-anvil-") ||
+    name.startsWith("ares-fabric-") ||
+    name.startsWith("cactus-fabric2-aio-")
+  );
+}
+
+/**
+ * Lists and (with `apply: true`) removes leftover Ares Docker containers
+ * (`ares.managed=true`, `ares-anvil-*`, `ares-fabric-*`, plus exited
+ * `cactus-connector-fabric-cli` compiler containers) and `ares-fabric-net-*`
+ * bridge networks.
+ */
+export function cleanDockerLeftovers(options: {
+  readonly apply: boolean;
+  readonly dockerExecutable: string;
+  readonly run?: Run;
+}): DockerCleanOutcome {
+  const run = options.run ?? capture;
+  const docker = options.dockerExecutable;
+  const psManaged = run(docker, [
+    "ps",
+    "-a",
+    "--filter",
+    "label=ares.managed=true",
+    "--format",
+    "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}",
+  ]);
+  if (psManaged.exitCode !== 0 || psManaged.timedOut) {
+    return {
+      lines: [
+        "",
+        `Docker leftovers were not listed (${docker} ps exited with ${String(psManaged.exitCode ?? psManaged.signal)}).`,
+      ],
+      removedContainers: [],
+      removedNetworks: [],
+      code: EXIT.settled,
+    };
+  }
+  const psAll = run(docker, [
+    "ps",
+    "-a",
+    "--format",
+    "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}",
+  ]);
+  const byId = new Map<string, LeftoverContainer>();
+  const ingest = (text: string, filterByName: boolean): void => {
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (line === "") continue;
+      const [id = "", name = "", image = "", status = ""] = line.split("\t");
+      if (!id) continue;
+      const exitedCompiler =
+        image.includes("cactus-connector-fabric-cli") &&
+        status.toLowerCase().startsWith("exited");
+      if (!filterByName || isAresContainerName(name) || exitedCompiler) {
+        byId.set(id, { id, name, image, status });
+      }
+    }
+  };
+  ingest(psManaged.stdout, false);
+  if (psAll.exitCode === 0 && !psAll.timedOut) {
+    ingest(psAll.stdout, true);
+  }
+  const containers = [...byId.values()];
+
+  const netLs = run(docker, [
+    "network",
+    "ls",
+    "--format",
+    "{{.ID}}\t{{.Name}}",
+  ]);
+  const networks: LeftoverNetwork[] = [];
+  if (netLs.exitCode === 0 && !netLs.timedOut) {
+    for (const raw of netLs.stdout.split("\n")) {
+      const line = raw.trim();
+      if (line === "") continue;
+      const [id = "", name = ""] = line.split("\t");
+      if (id && name.startsWith("ares-fabric-net-")) {
+        networks.push({ id, name });
+      }
+    }
+  }
+
+  if (containers.length === 0 && networks.length === 0) {
+    return {
+      lines: [],
+      removedContainers: [],
+      removedNetworks: [],
+      code: EXIT.settled,
+    };
+  }
+
+  const lines: string[] = [
+    "",
+    "Docker containers and networks of the evaluation package:",
+  ];
+  if (containers.length > 0) {
+    lines.push(
+      ...formatTable(
+        ["Container", "ID", "Image", "Status"],
+        containers.map((c) => [c.name, c.id, c.image, c.status]),
+      ).split("\n"),
+    );
+  }
+  if (networks.length > 0) {
+    lines.push(...networks.map((n) => `  network ${n.name} (${n.id})`));
+  }
+
+  if (!options.apply) {
+    lines.push("No Docker container or network is removed without --apply.");
+    return {
+      lines,
+      removedContainers: [],
+      removedNetworks: [],
+      code: EXIT.settled,
+    };
+  }
+
+  const removedContainers: LeftoverContainer[] = [];
+  const removedNetworks: LeftoverNetwork[] = [];
+  let failed = false;
+
+  for (const c of containers) {
+    const rm = run(docker, ["rm", "-f", "-v", c.id]);
+    if (rm.exitCode === 0 && !rm.timedOut) {
+      removedContainers.push(c);
+    } else {
+      failed = true;
+      lines.push(`Could not remove Docker container ${c.name} (${c.id}).`);
+    }
+  }
+  for (const n of networks) {
+    const attached = run(docker, ["ps", "-aq", "--filter", `network=${n.id}`]);
+    if (attached.exitCode === 0 && !attached.timedOut) {
+      for (const cid of attached.stdout
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean)) {
+        if (!removedContainers.some((c) => c.id === cid)) {
+          const rmAttached = run(docker, ["rm", "-f", cid]);
+          if (rmAttached.exitCode === 0 && !rmAttached.timedOut) {
+            removedContainers.push({
+              id: cid,
+              name: cid,
+              image: "attached-to-ares-fabric-net",
+              status: "removed",
+            });
+          }
+        }
+      }
+    }
+    const rm = run(docker, ["network", "rm", n.id]);
+    if (rm.exitCode === 0 && !rm.timedOut) {
+      removedNetworks.push(n);
+    } else {
+      failed = true;
+      lines.push(`Could not remove Docker network ${n.name} (${n.id}).`);
+    }
+  }
+  if (removedContainers.length > 0 || removedNetworks.length > 0) {
+    lines.push(
+      `Removed ${countOf(removedContainers.length, "Docker container")} and ${countOf(removedNetworks.length, "Docker network")}.`,
+    );
+  }
+  return {
+    lines,
+    removedContainers,
+    removedNetworks,
+    code: failed ? EXIT.cellFailed : EXIT.settled,
+  };
+}

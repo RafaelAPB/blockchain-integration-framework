@@ -872,7 +872,7 @@ def write_auxiliary_fits(
     batch_rows: list[list[object]] = []
     # Estimate gamma_per_member from N sweep on each ledger.
     gamma_by_ledger: dict[str, float] = {}
-    for ledger in ("simulated", "node"):
+    for ledger in ("evm-evm", "evm-fabric", "fabric-evm", "fabric-fabric"):
         n_cells: dict[int, list[float]] = {}
         for r in primary:
             if (

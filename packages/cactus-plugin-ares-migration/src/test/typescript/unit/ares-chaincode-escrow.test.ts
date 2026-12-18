@@ -72,21 +72,19 @@ describe("Chaincode escrow", () => {
     expect(contract).toContain("${committed.violation}");
   });
 
-  test("the chaincode contract takes the shape of the contract: preparing by the caller, a commit without argument, the views", () => {
+  test("the chaincode contract takes the shape of the contract: multi-tenant namespace, preparing by the caller, a commit with optional height, the views", () => {
     const contract = readFileSync(resolve(CHAINCODE_SRC, "ares-kv.ts"), "utf8");
-    // Prepare and Approve act in the name of the client identity.
-    expect(contract.match(/ctx\.clientIdentity\.getID\(\)/g)).toHaveLength(2);
-    // The whole of Prepare: its signature and its body, up to the end of the method.
+    // WhoAmI, Prepare and Approve read the client identity.
+    expect(contract.match(/ctx\.clientIdentity\.getID\(\)/g)).toHaveLength(3);
     const prepare = /public async Prepare\([\s\S]*?\n {2}}/.exec(contract)?.[0];
+    expect(prepare).toContain("namespace: string");
     expect(prepare).toContain("prepareEscrow(");
     expect(prepare).toContain("const member = ctx.clientIdentity.getID();");
     expect(prepare).not.toContain("not-a-member");
-    // The commit takes the context and optional target height: the chaincode verifies nothing of a record.
     expect(contract).toMatch(
-      /public async Commit\(\s*ctx: Context,\s*currentHeight = "",\s*\): Promise<boolean>|public async Commit\(ctx: Context, currentHeight = ""\): Promise<boolean>/,
+      /public async Commit\(\s*ctx: Context,\s*namespace: string,?\s*\): Promise<boolean>/,
     );
     expect(contract).toMatch(/const committed = commitEscrow\(state, height\)/);
-    // The views the adapters read.
     for (const view of [
       "ActivationCount(",
       "Granularity(",
@@ -100,6 +98,7 @@ describe("Chaincode escrow", () => {
       "StagedGet(",
       "StagedEntry(",
       "IsStaged(",
+      "IsStagedBatch(",
       "Preparers(",
       "IsPrepared(",
       "IsCommitted(",
@@ -111,10 +110,11 @@ describe("Chaincode escrow", () => {
     ]) {
       expect(contract).toContain(`public async ${view}`);
     }
-    // The commit writes no entry: the staged entries are the delivered ones.
-    const commit = /public async Commit\([\s\S]*?\n {2}}/?.exec(contract)?.[0];
-    expect(commit).not.toContain("putState(entry.key");
-    expect(commit).toContain("apply(ctx, committed)");
+    const commitHelper = /private async commitAt\([\s\S]*?\n {2}}/?.exec(
+      contract,
+    )?.[0];
+    expect(commitHelper).not.toContain("putState(entry.key");
+    expect(commitHelper).toContain("apply(ctx, ns, committed)");
   });
 
   test("the chaincode's copies prepare by the quorum, stage, approve and commit the fixture plans", () => {

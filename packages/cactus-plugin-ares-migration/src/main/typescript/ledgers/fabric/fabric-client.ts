@@ -46,6 +46,15 @@ export interface FabricTransactResponse {
   readonly transactionId: string;
 }
 
+export interface FabricFacadeCostMetrics {
+  readonly txCount: number;
+  readonly writtenBytes: number;
+  readonly escrowTxCount: number;
+  readonly escrowWrittenBytes: number;
+  readonly submitDurationsMs: readonly number[];
+  readonly evaluateDurationsMs: readonly number[];
+}
+
 export interface IFabricLedgerFacade {
   readonly ledgerId: string;
   /** Submits (SEND) or evaluates (CALL) one chaincode transaction. */
@@ -55,13 +64,16 @@ export interface IFabricLedgerFacade {
   /**
    * State roots committed by the ares-kv chaincode namespaces at a past
    * block height: the namespace root plus each instance's own root.
-   *
-   * TODO-MVP: a real connector cannot cheaply serve historical chaincode
-   * roots; the real implementation returns roots only for the current
-   * height and requires the cut-off height to be the anchor of a Fabric
-   * block whose validating reads are checked via qscc (design follow-up).
    */
   committedRootsAtHeight(height: number): Promise<readonly string[]>;
+  /** Canonical scope root committed across in-scope namespaces at `height` (when available). */
+  canonicalRootAtHeight?(height: number): Promise<string | null>;
+  /** Deploys / initializes a deferred escrow namespace (`InitEscrow`) during Agreement. */
+  deployEscrow?(): Promise<void>;
+  /** Deterministic runtime code digest of the deployed Fabric chaincode. */
+  runtimeCodeDigest?(): string;
+  /** Transaction count, payload bytes, and submit/evaluate latencies observed on this facade. */
+  costMetrics?(): FabricFacadeCostMetrics;
 }
 
 /** Parses a GetAll functionOutput (wire shape shared by both ledgers). */

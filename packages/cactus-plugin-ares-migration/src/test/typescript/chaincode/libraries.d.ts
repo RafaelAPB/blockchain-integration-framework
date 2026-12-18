@@ -48,7 +48,16 @@ declare module "fabric-shim-api" {
       startKey: string,
       endKey: string,
     ): Promise<StateQueryIterator>;
+    getStateByPartialCompositeKey(
+      objectType: string,
+      attributes: string[],
+    ): Promise<StateQueryIterator>;
     createCompositeKey(objectType: string, attributes: string[]): string;
+    splitCompositeKey(compositeKey: string): {
+      objectType: string;
+      attributes: string[];
+    };
+    getTxID(): string;
   }
 }
 

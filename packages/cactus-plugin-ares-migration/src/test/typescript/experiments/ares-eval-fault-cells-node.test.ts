@@ -55,11 +55,25 @@ import {
   EvalCellFault,
   EvalEnvVariables,
   EvalScenarioFactory,
-  defaultScenarioFactory,
   evalReportFileName,
   runEvalCells,
 } from "./utils/eval-reporter";
+import { agreementMembersUnder } from "./utils/eval-faults";
+import { nodeScenarioFactory } from "./utils/eval-node-factory";
 import { ESCROW_ARTIFACT_PATH, findAnvil } from "../utils/local-evm-node";
+
+const localNodeScenarioFactory: EvalScenarioFactory = (variables) => {
+  const agreementMembers = agreementMembersUnder(
+    variables.committeeSize,
+    variables.fault,
+  );
+  return nodeScenarioFactory(
+    variables,
+    agreementMembers === undefined
+      ? undefined
+      : { scenario: { agreementMembers } },
+  );
+};
 
 const describeWithNode =
   findAnvil() !== null && existsSync(ESCROW_ARTIFACT_PATH)
@@ -100,7 +114,7 @@ function faultCell(
 ): EvalEnvVariables {
   return {
     direction: "besu-to-fabric",
-    ledger: "node",
+    ledger: "evm-evm",
     asset: "token",
     keys: 0,
     contracts: 1,
@@ -146,7 +160,7 @@ function watching(): {
   return {
     scenarios,
     factory: async (variables) => {
-      const scenario = await defaultScenarioFactory(variables);
+      const scenario = await localNodeScenarioFactory(variables);
       const watched: WatchedScenario = { receipts: [], releasedAt: null };
       scenarios.push(watched);
       const escrow = scenario.target.target;
@@ -190,7 +204,7 @@ describeWithNode(
     /** Runs the cell once, with its twin under the same fault, and a report and a log in the directory of the suite; the scenarios are built by `factory`, the reporter's own unless another is given. */
     async function measured(
       vars: EvalEnvVariables,
-      factory: EvalScenarioFactory = defaultScenarioFactory,
+      factory: EvalScenarioFactory = localNodeScenarioFactory,
     ): Promise<Measured> {
       const [cell] = await runEvalCells([vars], {
         runs: 1,
@@ -216,7 +230,7 @@ describeWithNode(
       expect(path.basename(cell.reportPath ?? "")).toBe(
         evalReportFileName(vars),
       );
-      expect(evalReportFileName(vars).endsWith("-node.json")).toBe(true);
+      expect(evalReportFileName(vars).startsWith("evm-evm-")).toBe(true);
       expectTheFaultAsPrescribed(run, vars);
       expectCostsReadOffTheLog(run, vars, lines);
       expectGuardrailRan(cell, run.status);

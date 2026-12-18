@@ -58,8 +58,8 @@ const PNG_DPI = 300;
 
 /** The panels of the three frames, by the letter and the name of their table of data. */
 const PANELS = [
-  ["cost", "a", "latency-simulated"],
-  ["cost", "b", "latency-node"],
+  ["cost", "a", "latency-evm-fabric"],
+  ["cost", "b", "latency-evm-evm"],
   ["cost", "c", "throughput"],
   ["cost", "d", "gas"],
   ["cost", "e", "committee"],
@@ -162,7 +162,7 @@ function render(args: readonly string[]): ScriptRun {
 
 /** A cell of the tables: where it runs, and the latency end to end of each of its measured runs. */
 interface Cell {
-  readonly ledger: "simulated" | "node";
+  readonly ledger: "evm-fabric" | "evm-evm";
   readonly level: "packed" | "digest";
   readonly committee: number;
   readonly quorum: number;
@@ -183,50 +183,50 @@ const GAS_USD = 1e-8;
 
 const CELLS: readonly Cell[] = [
   {
-    ledger: "simulated",
+    ledger: "evm-fabric",
     level: "packed",
     ...SWEEP,
     keys: 9,
     totals: [100, 101, 102, 103, 104, 105],
   },
   {
-    ledger: "simulated",
+    ledger: "evm-fabric",
     level: "packed",
     ...SWEEP,
     keys: 99,
     totals: [200, 201, 202, 203, 204, 205],
   },
   {
-    ledger: "simulated",
+    ledger: "evm-fabric",
     level: "digest",
     ...SWEEP,
     keys: 99,
     totals: [210, 211, 212, 213, 214, 215],
   },
   {
-    ledger: "node",
+    ledger: "evm-evm",
     level: "packed",
     ...SWEEP,
     keys: 9,
     totals: [150, 151, 152, 153, 154, 155],
   },
   {
-    ledger: "node",
+    ledger: "evm-evm",
     level: "packed",
     ...SWEEP,
     keys: 99,
     totals: [300, 301, 302, 303, 304, 305],
   },
   {
-    ledger: "node",
+    ledger: "evm-evm",
     level: "digest",
     ...SWEEP,
     keys: 99,
     totals: [310, 311, 312, 313, 314, 315],
   },
-  // The committee of the packed level on the simulated pair, by its size.
+  // The committee of the packed level on EVM–Fabric, by its size.
   {
-    ledger: "simulated",
+    ledger: "evm-fabric",
     level: "packed",
     committee: 1,
     quorum: 1,
@@ -234,7 +234,7 @@ const CELLS: readonly Cell[] = [
     totals: [90, 91, 92, 93, 94, 95],
   },
   {
-    ledger: "simulated",
+    ledger: "evm-fabric",
     level: "packed",
     committee: 3,
     quorum: 3,
@@ -260,9 +260,9 @@ function runRow(
 ): Record<string, string | number> {
   const entries = entriesOf(cell);
   const gas = (perEntry: number): number | string =>
-    cell.ledger === "node" ? entries * perEntry : "";
+    cell.ledger === "evm-evm" ? entries * perEntry : "";
   const node = (value: number): number | string =>
-    cell.ledger === "node" ? value : "";
+    cell.ledger === "evm-evm" ? value : "";
   return {
     cell: cellName(cell),
     run: `${cellName(cell)}/${name}`,
@@ -321,7 +321,7 @@ function runRows(): Record<string, string | number>[] {
 function callRows(): Record<string, string | number>[] {
   return CELLS.flatMap((cell) =>
     cell.totals.flatMap((_, index) => {
-      const base = cell.ledger === "node" ? 40 : 10;
+      const base = cell.ledger === "evm-evm" ? 40 : 10;
       const head = {
         cell: cellName(cell),
         run: `${cellName(cell)}/run-${index}`,
@@ -352,7 +352,7 @@ function receiptRows(): Record<string, string | number>[] {
       entryPoint: "stage",
       transactionHash: `tx-${index}`,
       status: "mined",
-      gasUsed: cell.ledger === "node" ? 5000 + 10 * index : "",
+      gasUsed: cell.ledger === "evm-evm" ? 5000 + 10 * index : "",
       receiptMs: 12,
     })),
   );
@@ -379,7 +379,7 @@ function cellRows(): Record<string, string | number>[] {
 /** A cell that ran with a fault, as exit.csv holds it. What the catalogue prescribes for the fault is text: a cell that commits without the member at fault is prescribed `without-the-member`, and its runs commit. */
 function exitRow(
   fault: string,
-  ledger: "simulated" | "node",
+  ledger: "evm-fabric" | "evm-evm",
   prescribed: "committed" | "aborted" | "without-the-member",
   detectionMs: number,
   exitMs: number,
@@ -436,10 +436,10 @@ function extrapolationRows(): Record<string, string | number>[] {
       [152.5, 302.5, 3000],
     ],
   ];
-  const ledgers = ["simulated", "node"] as const;
+  const ledgers = ["evm-fabric", "evm-evm"] as const;
   return points.flatMap(([sizes, predicted], at) =>
     sizes.map((entries, index) => ({
-      ledger: ledgers[at] ?? "simulated",
+      ledger: ledgers[at] ?? "evm-fabric",
       asset: ASSET,
       level: "packed",
       direction: "besu-to-fabric",
@@ -493,8 +493,8 @@ function reports(label: string): string {
     "exit.csv",
     [...EXIT_COLUMNS],
     [
-      exitRow("fabricated-value", "simulated", "committed", 5, 50),
-      exitRow("off-plan-staging", "node", "aborted", 0.5, 80),
+      exitRow("fabricated-value", "evm-fabric", "committed", 5, 50),
+      exitRow("off-plan-staging", "evm-evm", "aborted", 0.5, 80),
     ],
   );
   writeTable(
@@ -638,7 +638,9 @@ function stagingCalls(ledger: Cell["ledger"], level: Cell["level"]): number[] {
   return CELLS.filter(
     (cell) => cell.ledger === ledger && cell.level === level,
   ).flatMap((cell) =>
-    cell.totals.map((_, index) => (ledger === "node" ? 40 : 10) + 10 + index),
+    cell.totals.map(
+      (_, index) => (ledger === "evm-evm" ? 40 : 10) + 10 + index,
+    ),
   );
 }
 
@@ -681,12 +683,12 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
       const figures = path.join(root, "figures");
       const index = readFileSync(path.join(figures, "index.md"), "utf8");
       expect(index).toContain("omitted from phase panels, not counted as zero");
-      const data = path.join(figures, "data", "cost-a-latency-simulated.csv");
+      const data = path.join(figures, "data", "cost-a-latency-evm-fabric.csv");
       if (schema === "legacy") {
         expect(existsSync(data)).toBe(false);
       } else {
         const { runs, ms } = rowOf(data, {
-          ledger: "simulated",
+          ledger: "evm-fabric",
           level: "packed",
           entries: "100.0",
           series: "verification",
@@ -781,9 +783,10 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
       expect(index).toContain(`| ${frame} | (${letter}) ${slug} |`);
     }
     const coreFiles = readdirSync(data).filter(
-      (name) => !/^cost-[g-k]-/.test(name),
+      (name) => !/^cost-[g-m]-/.test(name),
     );
     expect(coreFiles).toHaveLength(PANELS.length);
+    expect(index).toContain("Ledger testbeds:");
     // The warm-ups are never drawn, and no cell pools with another asset.
     expect(index).toContain(
       `${CELLS.length} blocks, ${runRows().length - CELLS.length} runs.`,
@@ -792,8 +795,8 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
     // (a) of the cost: the latency end to end of a cell, with the interval
     // of its median and its coefficient of variation.
     const simulated = CELLS[1]?.totals ?? [];
-    const total = rowOf(path.join(data, "cost-a-latency-simulated.csv"), {
-      ledger: "simulated",
+    const total = rowOf(path.join(data, "cost-a-latency-evm-fabric.csv"), {
+      ledger: "evm-fabric",
       level: "packed",
       entries: "100.0",
       series: "total",
@@ -812,16 +815,16 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
       ["prepare", 0.03],
       ["verification", 0.04],
     ] as const) {
-      const band = rowOf(path.join(data, "cost-a-latency-simulated.csv"), {
-        ledger: "simulated",
+      const band = rowOf(path.join(data, "cost-a-latency-evm-fabric.csv"), {
+        ledger: "evm-fabric",
         level: "packed",
         entries: "100.0",
         series,
       });
       expect(numberOrNone(band.ms)).toBeCloseTo(medianOf(simulated) * share, 9);
     }
-    const stage = rowOf(path.join(data, "cost-a-latency-simulated.csv"), {
-      ledger: "simulated",
+    const stage = rowOf(path.join(data, "cost-a-latency-evm-fabric.csv"), {
+      ledger: "evm-fabric",
       level: "packed",
       entries: "100.0",
       series: "stage",
@@ -830,15 +833,13 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
       medianOf(simulated.map((value) => value * 0.2)),
       9,
     );
-    // (b) of the cost: the baseline of the single operator on the local
-    // node, a measurement under every level: the runs of every level at a
-    // number of entries are pooled for it.
-    const baseline = rowOf(path.join(data, "cost-b-latency-node.csv"), {
+    // (b) of the cost: the baseline of the single operator on EVM–EVM.
+    const baseline = rowOf(path.join(data, "cost-b-latency-evm-evm.csv"), {
       level: "baseline",
       entries: "100.0",
     });
     const baselineRuns = CELLS.filter(
-      (cell) => cell.ledger === "node" && cell.keys === 99,
+      (cell) => cell.ledger === "evm-evm" && cell.keys === 99,
     ).flatMap((cell) => cell.totals.map((value) => value * 2));
     expect(numberOrNone(baseline.ms)).toBeCloseTo(medianOf(baselineRuns), 9);
     expect(numberOrNone(baseline.low)).toBeCloseTo(
@@ -847,7 +848,7 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
     );
     // (a) and (b) of the exit: the time of the verifier and the sizes, at the packed level.
     const verification = rowOf(path.join(data, "exit-a-verifier-time.csv"), {
-      ledger: "simulated",
+      ledger: "evm-fabric",
       entries: "100.0",
       series: "verification",
     });
@@ -855,16 +856,16 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
     expect(numberOrNone(verification.low)).toBeCloseTo(10, 9);
     expect(numberOrNone(verification.high)).toBeCloseTo(15, 9);
     const views = rowOf(path.join(data, "exit-b-artifact-sizes.csv"), {
-      ledger: "node",
+      ledger: "evm-evm",
       entries: "100.0",
       series: "views",
     });
     expect(numberOrNone(views.bytes)).toBeCloseTo(10_002.5, 9);
     // (a) of the appendix: the median staging call of each run, over the
-    // runs of a level and a ledger; and the gas on the local node.
-    const calls = stagingCalls("simulated", "packed");
+    // runs of a level and a ledger; and the gas on EVM–EVM.
+    const calls = stagingCalls("evm-fabric", "packed");
     const call = rowOf(path.join(data, "appendix-a-staging-call.csv"), {
-      ledger: "simulated",
+      ledger: "evm-fabric",
       level: "packed",
     });
     expect(call.runs).toBe(String(calls.length));
@@ -873,16 +874,14 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
       medianIntervalOf(calls)?.low ?? -1,
       6,
     );
-    const stagedCalls = stagingCalls("node", "packed");
+    const stagedCalls = stagingCalls("evm-evm", "packed");
     const staged = rowOf(path.join(data, "appendix-a-staging-call.csv"), {
-      ledger: "node",
+      ledger: "evm-evm",
       level: "packed",
     });
     expect(numberOrNone(staged.callMs)).toBeCloseTo(medianOf(stagedCalls), 9);
-    // The gas of a staging transaction on the local node: one receipt of
-    // 5,000 gas and ten more per run, over the runs of the level.
     const gas = CELLS.filter(
-      (cell) => cell.ledger === "node" && cell.level === "packed",
+      (cell) => cell.ledger === "evm-evm" && cell.level === "packed",
     ).flatMap((cell) => cell.totals.map((_, index) => 5000 + 10 * index));
     expect(numberOrNone(staged.stageGas)).toBeCloseTo(medianOf(gas), 6);
     expect(numberOrNone(staged.stageGasLow)).toBeCloseTo(
@@ -935,7 +934,7 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
     const root = reports("without-the-member");
     const untimed = exitRow(
       "silent-approve",
-      "node",
+      "evm-evm",
       "without-the-member",
       0,
       0,
@@ -955,8 +954,8 @@ describeWithTheEnvironment("The frames of the evaluation", () => {
       "exit.csv",
       [...EXIT_COLUMNS],
       [
-        exitRow("off-plan-staging", "node", "aborted", 0.5, 80),
-        exitRow("silent-prepare", "simulated", "without-the-member", 2, 60),
+        exitRow("off-plan-staging", "evm-evm", "aborted", 0.5, 80),
+        exitRow("silent-prepare", "evm-fabric", "without-the-member", 2, 60),
         untimed,
       ],
     );

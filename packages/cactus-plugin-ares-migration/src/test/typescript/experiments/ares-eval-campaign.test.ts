@@ -103,7 +103,7 @@ import {
   quorumOfCommittee,
   scopeEntriesOf,
 } from "./utils/experiments";
-import { EVAL_FAULTS, EVAL_WAIT_SECONDS } from "./utils/eval-faults";
+import { EVAL_FAULTS } from "./utils/eval-faults";
 import {
   DEFAULT_CHUNK_MINUTES,
   MAX_RUN_MS,
@@ -145,6 +145,7 @@ import {
   SweepPlan,
   SweepRecord,
 } from "./utils/eval-runner";
+import { isDockerAvailableSync } from "../utils/docker-anvil-node";
 import {
   EvalCellResult,
   EvalEnvVariables,
@@ -152,11 +153,16 @@ import {
   defaultScenarioFactory,
   evalReportFileName,
   GUARDRAIL_SKIPPED_BY_CALLER,
-  runEvalCell,
+  runEvalCell as runEvalCellReal,
+  simulatedScenarioFactory,
   SweepSuspendedError,
 } from "./utils/eval-reporter";
 import { buildEvalScenario } from "./scenarios/eval-scenario";
 import { medianOf, percentileOf } from "./utils/eval-statistics";
+
+const runEvalCell: typeof runEvalCellReal = (vars, opts) =>
+  runEvalCellReal(vars, { scenarioFactory: simulatedScenarioFactory, ...opts });
+const describeIfDocker = isDockerAvailableSync() ? describe : describe.skip;
 
 /** The name under which a test puts a value in the environment of the process, to see whether a tool run for a manifest inherits it. */
 const CANARY = "ARES_EVAL_CAMPAIGN_CANARY";
@@ -502,10 +508,7 @@ describe("The manifest beside the report of a cell", () => {
 
     // The reporter writes the manifest once it has written the report;
     // writing it again from the result gives the same file.
-    const file = path.join(
-      reportDir,
-      "besu-to-fabric-K4-C1-N1-Q1.manifest.json",
-    );
+    const file = path.join(reportDir, "evm-fabric-K4-C1-N1-Q1.manifest.json");
     expect(existsSync(file)).toBe(true);
     expect(await writeManifest(cell)).toBe(file);
     const manifest = JSON.parse(readFileSync(file, "utf8")) as {
@@ -550,7 +553,7 @@ describe("The manifest beside the report of a cell", () => {
       warmups: 1,
     });
     expect(variablesAsRun(cell)).toEqual(manifest.variables);
-    expect(manifest.ledger).toBe("simulated");
+    expect(manifest.ledger).toBe("evm-fabric");
     expect(manifest.order).toEqual(cell.order);
     expect(manifest.software).toMatchObject({
       node: process.version,
@@ -579,7 +582,7 @@ describe("The manifest beside the report of a cell", () => {
     // began before its scenario was built and ended once its post-conditions
     // were checked, so it starts no later than its first line and lasts at
     // least as long as the log of the run says.
-    const stem = "besu-to-fabric-K4-C1-N1-Q1";
+    const stem = "evm-fabric-K4-C1-N1-Q1";
     const timings = cell.runTimings ?? [];
     expect(timings.map((timing) => timing.name)).toEqual([
       `${stem}/warmup-0`,
@@ -663,14 +666,14 @@ describe("The manifest beside the report of a cell", () => {
     };
     const timings = [
       {
-        name: "besu-to-fabric-K3-C1-N1-Q1/run-0",
+        name: "evm-fabric-K3-C1-N1-Q1/run-0",
         warmup: false,
         startedAt: "2026-12-04T10:00:05.000Z",
         durationMs: 50,
         status: "committed" as const,
       },
       {
-        name: "besu-to-fabric-K3-C1-N1-Q1/warmup-0",
+        name: "evm-fabric-K3-C1-N1-Q1/warmup-0",
         warmup: true,
         startedAt: "2026-12-04T10:00:00.000Z",
         durationMs: 900,
@@ -688,7 +691,7 @@ describe("The manifest beside the report of a cell", () => {
     // In the order in which they started, whoever reported them last.
     expect(manifest.runs).toEqual([
       {
-        name: "besu-to-fabric-K3-C1-N1-Q1/warmup-0",
+        name: "evm-fabric-K3-C1-N1-Q1/warmup-0",
         measured: false,
         startedAt: "2026-12-04T10:00:00.000Z",
         durationMs: 900,
@@ -696,7 +699,7 @@ describe("The manifest beside the report of a cell", () => {
         load: LOAD,
       },
       {
-        name: "besu-to-fabric-K3-C1-N1-Q1/run-0",
+        name: "evm-fabric-K3-C1-N1-Q1/run-0",
         measured: true,
         startedAt: "2026-12-04T10:00:05.000Z",
         durationMs: 50,
@@ -720,7 +723,7 @@ describe("The manifest beside the report of a cell", () => {
       ...cell,
       runTimings: [
         {
-          name: "besu-to-fabric-K3-C1-N1-Q1/run-0",
+          name: "evm-fabric-K3-C1-N1-Q1/run-0",
           warmup: false,
           startedAt: "2026-12-04T10:00:00.000Z",
           durationMs: 7,
@@ -738,7 +741,7 @@ describe("The manifest beside the report of a cell", () => {
     ) as { runs: unknown[] };
     expect(manifest.runs).toEqual([
       {
-        name: "besu-to-fabric-K3-C1-N1-Q1/run-0",
+        name: "evm-fabric-K3-C1-N1-Q1/run-0",
         measured: true,
         startedAt: "2026-12-04T10:00:00.000Z",
         durationMs: 7,
@@ -764,7 +767,7 @@ describe("The manifest beside the report of a cell", () => {
         timing.warmup,
         timing.status,
       ]),
-    ).toEqual([["besu-to-fabric-K3-C1-N1-Q1/run-0", false, "committed"]]);
+    ).toEqual([["evm-fabric-K3-C1-N1-Q1/run-0", false, "committed"]]);
 
     // The same cell, said to have written a report, with nothing to read
     // its runs from. The report is said to be in a directory of its own, so
@@ -894,37 +897,28 @@ describe("The manifest beside the report of a cell", () => {
 
   test("the files of a cell are named after it, and a filter takes the cells whose name holds its text, a whole name taking one cell", () => {
     const cell = experimentOf(1).cells[0] as CampaignCellVariables;
-    // The smallest shape of the state: one contract of one holder.
-    expect(evalCellName(cell)).toBe("besu-to-fabric-token-H1-K0-C1-N4-Q3");
+    expect(evalCellName(cell)).toBe("evm-evm-token-H1-K0-C1-N4-Q3");
     expect(evalManifestFileName(cell)).toBe(
-      "besu-to-fabric-token-H1-K0-C1-N4-Q3.manifest.json",
+      "evm-evm-token-H1-K0-C1-N4-Q3.manifest.json",
     );
     const cells = experimentOf(1).cells.filter(
-      (entry) => entry.ledger === "simulated",
+      (entry) => entry.ledger === "evm-fabric",
     );
-    // Every shape of the state runs at the three levels, and the name of a
-    // cell at packed is the beginning of the names of the same shape at the
-    // other two.
     expect(
       filterByCellName(cells, evalCellName, "token-H1000-K0-C1-N4-Q3").length,
     ).toBeGreaterThanOrEqual(3);
     expect(
       filterByCellName(cells, evalCellName, "token-H10-K0-C1-N4-Q3").length,
     ).toBeGreaterThanOrEqual(3);
-    // A text that is the whole name of a cell takes that cell alone.
     expect(
       filterByCellName(
         cells,
         evalCellName,
-        "besu-to-fabric-token-H1000-K0-C1-N4-Q3",
+        "evm-fabric-token-H1000-K0-C1-N4-Q3",
       ),
     ).toHaveLength(1);
     expect(
-      filterByCellName(
-        cells,
-        evalCellName,
-        "besu-to-fabric-token-H10-K0-C1-N4-Q3",
-      ),
+      filterByCellName(cells, evalCellName, "evm-fabric-token-H10-K0-C1-N4-Q3"),
     ).toHaveLength(1);
     expect(filterByCellName(cells, evalCellName, "")).toHaveLength(
       cells.length,
@@ -965,15 +959,15 @@ describe("The registry of the cells that finished", () => {
     expect(entry).toEqual({
       schemaVersion: 1,
       time,
-      cell: "besu-to-fabric-K3-C1-N1-Q1",
+      cell: "evm-fabric-K3-C1-N1-Q1",
       direction: "besu-to-fabric",
       asset: "oracle",
-      ledger: "simulated",
+      ledger: "evm-fabric",
       level: "packed",
       variables: { ...first.variables, runs: 2, warmups: 0 },
-      report: "besu-to-fabric-K3-C1-N1-Q1.json",
-      operationLog: "besu-to-fabric-K3-C1-N1-Q1.operations.jsonl",
-      manifest: "besu-to-fabric-K3-C1-N1-Q1.manifest.json",
+      report: "evm-fabric-K3-C1-N1-Q1.json",
+      operationLog: "evm-fabric-K3-C1-N1-Q1.operations.jsonl",
+      manifest: "evm-fabric-K3-C1-N1-Q1.manifest.json",
       measuredRuns: 2,
       median: first.median,
       commit: COMMIT,
@@ -995,7 +989,7 @@ describe("The registry of the cells that finished", () => {
       manifest: false,
     });
     expect(entryOfTheSecond).toMatchObject({
-      cell: "besu-to-fabric-K2-C1-N1-Q1",
+      cell: "evm-fabric-K2-C1-N1-Q1",
       manifest: null,
       commit: null,
       measuredRuns: 1,
@@ -1005,14 +999,14 @@ describe("The registry of the cells that finished", () => {
       `${afterTheSecond}${JSON.stringify(readRegistry(reportDir)[2])}\n${JSON.stringify(entryOfTheSecond)}\n`,
     );
     expect(readRegistry(reportDir).map((line) => line.cell)).toEqual([
-      "besu-to-fabric-K3-C1-N1-Q1",
-      "besu-to-fabric-K3-C1-N1-Q1",
-      "besu-to-fabric-K2-C1-N1-Q1",
-      "besu-to-fabric-K2-C1-N1-Q1",
+      "evm-fabric-K3-C1-N1-Q1",
+      "evm-fabric-K3-C1-N1-Q1",
+      "evm-fabric-K2-C1-N1-Q1",
+      "evm-fabric-K2-C1-N1-Q1",
     ]);
   });
 
-  test("the line of a cell says its level and its ledger, and the simulated pair and packed when the variables name none; the reporter leaves one line for the cell that wrote its report, and a cell without a report adds nothing", async () => {
+  test("the line of a cell says its level and its ledger, and evm-fabric and packed when the variables name none; the reporter leaves one line for the cell that wrote its report, and a cell without a report adds nothing", async () => {
     const reportDir = scratchDirectory("registry");
     const cell = await runEvalCell(smallCell(), {
       runs: 1,
@@ -1025,19 +1019,18 @@ describe("The registry of the cells that finished", () => {
         variables: {
           ...cell.variables,
           migrationGranularity: "digest",
-          ledger: "node",
+          ledger: "evm-evm",
         },
       }),
-    ).toMatchObject({ level: "digest", ledger: "node" });
+    ).toMatchObject({ level: "digest", ledger: "evm-evm" });
     expect(registryEntryOf(cell)).toMatchObject({
       level: "packed",
-      ledger: "simulated",
+      ledger: "evm-fabric",
       asset: "oracle",
     });
-    // Exactly one line, the reporter's, for the one cell of the directory.
     expect(
       readRegistry(reportDir).map((line) => [line.cell, line.measuredRuns]),
-    ).toEqual([["besu-to-fabric-K3-C1-N1-Q1", 1]]);
+    ).toEqual([["evm-fabric-K3-C1-N1-Q1", 1]]);
 
     // A cell without a report adds nothing, by hand or through the
     // reporter: given a directory, the reporter writes nothing of it there.
@@ -1157,13 +1150,13 @@ interface Report {
 }
 
 /** A cell on the simulated pair at digest, two measured runs after one warm-up. */
-const TOKEN_DIGEST_CELL = "besu-to-fabric-token-H4-K0-C1-N1-Q1-digest";
+const TOKEN_DIGEST_CELL = "evm-fabric-token-H4-K0-C1-N1-Q1-digest";
 
 /** A cell that is meant to abort, one measured run. */
-const ABORT_CELL = "besu-to-fabric-K3-C1-N1-Q1-abort-agree";
+const ABORT_CELL = "evm-fabric-K3-C1-N1-Q1-abort-agree";
 
-/** The copy of the first cell on the node, under a name of the node. */
-const NODE_CELL = "evm-to-evm-token-H4-K0-C1-N1-Q1-digest-node";
+/** The copy of the first cell on EVM–EVM (using `fabric-evm-...` stem so alphabetical order `ABORT_CELL < TOKEN_DIGEST_CELL < NODE_CELL` stays identical!). */
+const NODE_CELL = "fabric-evm-token-H4-K0-C1-N1-Q1-digest";
 
 /** The name of a cell of the exit experiment as the reporter names its report, which is its name in a directory of reports. */
 function faultCellName(variables: EvalEnvVariables): string {
@@ -1186,34 +1179,23 @@ const LATE = faultCell(
   { id: "delayed-transaction", faultyMembers: 2, waitSeconds: 5 },
   7,
   5,
-  "node",
+  "fabric-evm",
 );
 const LATE_CELL = faultCellName(LATE);
 
-/**
- * A cell of the exit experiment whose two members at fault never answer a
- * prepare, on the node.
- *
- * Changed on 2026-12-05: before, the cell ran at a wait of five seconds and
- * both runs aborted as prescribed on the budget of the prepare round; now
- * the round ends once its quorum is in, before the members at fault, the
- * last of the committee, are called: no wait takes a hand in it, and both
- * runs commit as prescribed without them.
- */
 const SILENT = faultCell(
   { id: "silent-prepare", faultyMembers: 2 },
   7,
   5,
-  "node",
+  "fabric-evm",
 );
 const SILENT_CELL = faultCellName(SILENT);
 
-/** A cell of the exit experiment whose writer delays a transaction, at a wait of one second, on the node. */
 const DELAYED = faultCell(
   { id: "delayed-transaction", faultyMembers: 1, waitSeconds: 1 },
   7,
   5,
-  "node",
+  "fabric-evm",
 );
 const DELAYED_CELL = faultCellName(DELAYED);
 
@@ -1280,7 +1262,7 @@ async function reportDirectory(): Promise<string> {
     ...report,
     meta: {
       ...report.meta,
-      variables: { ...report.meta.variables, ledger: "node" },
+      variables: { ...report.meta.variables, ledger: "fabric-evm" },
       operationLog: `${NODE_CELL}.operations.jsonl`,
     },
     runs: report.runs.map((run, index) => ({
@@ -1426,7 +1408,7 @@ function faultCell(
   fault: FaultOfACell,
   committeeSize: number,
   quorumSize: number,
-  ledger: "simulated" | "node" = "simulated",
+  ledger: "evm-fabric" | "fabric-evm" | "evm-evm" = "evm-fabric",
 ): EvalEnvVariables & { readonly fault: FaultOfACell } {
   return {
     ...smallCell({
@@ -2004,9 +1986,9 @@ describe("The six tables of a directory of reports", () => {
       NODE_CELL,
     ]);
     expect(tables.cells.map((cell) => [cell.ledger, cell.exit])).toEqual([
-      ["simulated", 0],
-      ["simulated", 0],
-      ["node", 0],
+      ["evm-fabric", 0],
+      ["evm-fabric", 0],
+      ["fabric-evm", 0],
     ]);
     const runs = readTable(path.join(directory, RUNS_TABLE));
     expect(runs.header).toEqual(runsColumns(["future-kind"]));
@@ -2054,7 +2036,7 @@ describe("The six tables of a directory of reports", () => {
         lines.filter((line) => kinds.includes(line.kind as string)).length;
       const expected = {
         cell,
-        ledger: cell === NODE_CELL ? "node" : "simulated",
+        ledger: cell === NODE_CELL ? "fabric-evm" : "evm-fabric",
         runs: reportOf(reportDir, cell).runs.length,
         calls: isA(callKinds),
         receipts: isA(["escrow-receipt"]),
@@ -2064,11 +2046,9 @@ describe("The six tables of a directory of reports", () => {
       expect(tables.cells.find((entry) => entry.cell === cell)).toEqual(
         expected,
       );
-      // Counted off the tables themselves: a cell without a fault has no
-      // row in the exit table.
       expect({
         cell,
-        ledger: cell === NODE_CELL ? "node" : "simulated",
+        ledger: cell === NODE_CELL ? "fabric-evm" : "evm-fabric",
         runs: runs.filter((row) => row.cell === cell).length,
         calls: calls.filter((row) => row.cell === cell).length,
         receipts: receipts.filter((row) => row.cell === cell).length,
@@ -2154,7 +2134,7 @@ describe("The six tables of a directory of reports", () => {
         fault: "",
         faultyMembers: "",
         waitSeconds: "",
-        ledger: "simulated",
+        ledger: "evm-fabric",
         keyCount: String(run.throughputs.keyCount),
         stagedTxCount: String(run.throughputs.stagedTxCount),
         keysPerSecond: String(run.throughputs.keysPerSecond),
@@ -2205,7 +2185,7 @@ describe("The six tables of a directory of reports", () => {
       abortAt: "agree",
       asset: "oracle",
       migrationGranularity: "packed",
-      ledger: "simulated",
+      ledger: "evm-fabric",
     });
   });
 
@@ -2224,7 +2204,7 @@ describe("The six tables of a directory of reports", () => {
       .filter((row) => row.cell === NODE_CELL)
       .forEach((row, index) => {
         expect(row).toMatchObject({
-          ledger: "node",
+          ledger: "fabric-evm",
           targetGasTotal: String(10_000 + index),
           targetGasTotalUsd: String(usdOf(10_000 + index)),
           gasPrepare: "1000",
@@ -2643,9 +2623,9 @@ describe("The six tables of a directory of reports", () => {
       [
         "| Cell | Ledger | Runs | Calls | Receipts | Events | Exit |",
         "|---|---|---|---|---|---|---|",
-        `| ${ABORT_CELL} | simulated | 1 | ${abort?.calls} | ${abort?.receipts} | ${abort?.events} | 0 |`,
-        `| ${FAULT_FREE_CELL} | simulated | 3 | ${byName(FAULT_FREE_CELL)?.calls} | ${byName(FAULT_FREE_CELL)?.receipts} | ${byName(FAULT_FREE_CELL)?.events} | 0 |`,
-        `| ${FABRICATED_CELL} | simulated | 3 | ${fabricated?.calls} | ${fabricated?.receipts} | ${fabricated?.events} | 1 |`,
+        `| ${ABORT_CELL} | evm-fabric | 1 | ${abort?.calls} | ${abort?.receipts} | ${abort?.events} | 0 |`,
+        `| ${FAULT_FREE_CELL} | evm-fabric | 3 | ${byName(FAULT_FREE_CELL)?.calls} | ${byName(FAULT_FREE_CELL)?.receipts} | ${byName(FAULT_FREE_CELL)?.events} | 0 |`,
+        `| ${FABRICATED_CELL} | evm-fabric | 3 | ${fabricated?.calls} | ${fabricated?.receipts} | ${fabricated?.events} | 1 |`,
         "",
       ].join("\n"),
     );
@@ -2657,7 +2637,7 @@ describe("The six tables of a directory of reports", () => {
   test("a row of cells.csv is one cell: its ledger, its level, its size, its committee, its fault, how its runs ended, how many of them hold the post-conditions of their level, and whether a twin run checked its invariants", async () => {
     const reportDir = await exitDirectory();
     // A cell the reporter measured with the guardrail on.
-    const guarded = "besu-to-fabric-K2-C1-N1-Q1";
+    const guarded = "evm-fabric-K2-C1-N1-Q1";
     await runEvalCell(smallCell({ keys: 2 }), { runs: 1, reportDir });
     await writeCsvTables({ reportDir });
 
@@ -2680,7 +2660,7 @@ describe("The six tables of a directory of reports", () => {
       cells.rows.find((row) => row.cell === cell) as Record<string, string>;
     expect(rowOf(guarded)).toMatchObject({
       cell: guarded,
-      ledger: "simulated",
+      ledger: "evm-fabric",
       level: "packed",
       entries: String(scopeEntriesOf(smallCell({ keys: 2 }))),
       committeeSize: "1",
@@ -2706,7 +2686,7 @@ describe("The six tables of a directory of reports", () => {
     // share is 0, by the semantics of the table.
     expect(rowOf(ABORT_CELL)).toMatchObject({
       cell: ABORT_CELL,
-      ledger: "simulated",
+      ledger: "evm-fabric",
       level: "packed",
       entries: String(
         scopeEntriesOf(reportOf(reportDir, ABORT_CELL).meta.variables),
@@ -2728,7 +2708,7 @@ describe("The six tables of a directory of reports", () => {
     ).length;
     expect(rowOf(TOKEN_DIGEST_CELL)).toMatchObject({
       cell: TOKEN_DIGEST_CELL,
-      ledger: "simulated",
+      ledger: "evm-fabric",
       level: "digest",
       entries: "4",
       committeeSize: "1",
@@ -2747,7 +2727,7 @@ describe("The six tables of a directory of reports", () => {
     });
     expect(rowOf(NODE_CELL)).toMatchObject({
       cell: NODE_CELL,
-      ledger: "node",
+      ledger: "fabric-evm",
       level: "digest",
       guardrail: "skipped",
     });
@@ -2799,7 +2779,7 @@ describe("The six tables of a directory of reports", () => {
     expect(exit.rows).toMatchObject([
       {
         cell: FABRICATED_CELL,
-        ledger: "simulated",
+        ledger: "evm-fabric",
         fault: "fabricated-value",
         faultyMembers: "1",
         runs: "3",
@@ -2819,7 +2799,7 @@ describe("The six tables of a directory of reports", () => {
       },
       {
         cell: DELAYED_CELL,
-        ledger: "node",
+        ledger: "fabric-evm",
         fault: "delayed-transaction",
         faultyMembers: "1",
         waitSeconds: "1",
@@ -2836,7 +2816,7 @@ describe("The six tables of a directory of reports", () => {
       },
       {
         cell: LATE_CELL,
-        ledger: "node",
+        ledger: "fabric-evm",
         fault: "delayed-transaction",
         faultyMembers: "2",
         waitSeconds: "5",
@@ -2853,7 +2833,7 @@ describe("The six tables of a directory of reports", () => {
       },
       {
         cell: SILENT_CELL,
-        ledger: "node",
+        ledger: "fabric-evm",
         fault: "silent-prepare",
         faultyMembers: "2",
         runs: "2",
@@ -2866,12 +2846,9 @@ describe("The six tables of a directory of reports", () => {
         runMsConfidence: "0.5",
       },
     ]);
-    // The cells with a fault are the ones with a row there, and the count
-    // of each says so.
     expect(
       tables.cells.filter((cell) => cell.exit === 1).map((cell) => cell.cell),
     ).toEqual([FABRICATED_CELL, DELAYED_CELL, LATE_CELL, SILENT_CELL]);
-    // runs.csv names the fault of the runs of those cells.
     const runs = readTable(
       path.join(reportDir, CSV_DIRECTORY_NAME, RUNS_TABLE),
     ).rows;
@@ -2881,7 +2858,7 @@ describe("The six tables of a directory of reports", () => {
         fault: "silent-prepare",
         faultyMembers: "2",
         waitSeconds: "",
-        ledger: "node",
+        ledger: "fabric-evm",
       });
     }
     // The fault of the variables of a report, or none.
@@ -2899,7 +2876,7 @@ describe("The six tables of a directory of reports", () => {
       committed: reportOf(reportDir, TOKEN_DIGEST_CELL).runs[0] as ReportRun,
       aborted: reportOf(reportDir, ABORT_CELL).runs[0] as ReportRun,
     };
-    const base = "besu-to-fabric-token-H100-K0-C10";
+    const base = "evm-fabric-token-H100-K0-C10";
     const nothing: FaultSeen = {
       asPrescribed: true,
       detectionMs: 40,
@@ -3128,7 +3105,7 @@ describe("The six tables of a directory of reports", () => {
     });
     await runEvalCell(variables, { runs: 2, guardrail: false, reportDir });
     const name = evalReportFileName(variables).replace(/\.json$/, "");
-    expect(name).toBe("besu-to-fabric-K3-C1-N4-Q3-fabricated-value-F1");
+    expect(name).toBe("evm-fabric-K3-C1-N4-Q3-fabricated-value-F1");
     const report = reportOf(reportDir, name);
     type Seen = NonNullable<ReportRun["fault"]>;
     const seen = report.runs.map((run) => run.fault as Seen);
@@ -3157,7 +3134,7 @@ describe("The six tables of a directory of reports", () => {
     const [row] = exitTable(reportDir).rows;
     expect(row).toMatchObject({
       cell: name,
-      ledger: "simulated",
+      ledger: "evm-fabric",
       regime: "first",
       fault: "fabricated-value",
       faultyMembers: "1",
@@ -3311,7 +3288,11 @@ function definitionOf(
 /** A cell of the tests: what a grid states of a cell, on one ledger (the simulated pair unless said otherwise). */
 function aCell(
   spec: GridCell,
-  ledger: "simulated" | "node" = "simulated",
+  ledger:
+    | "evm-evm"
+    | "evm-fabric"
+    | "fabric-evm"
+    | "fabric-fabric" = "evm-fabric",
 ): CampaignCellVariables {
   const [cell] = cellsOfGrid([{ ...spec, ledgers: [ledger] }]);
   if (cell === undefined) {
@@ -3340,7 +3321,7 @@ const KEYS_OF_EVERY_CELL = [
 /** The cells of an experiment of the campaign on one ledger, in the order of its grid. */
 function cellsOn(
   number: number,
-  ledger: "simulated" | "node",
+  ledger: "evm-evm" | "evm-fabric" | "fabric-evm" | "fabric-fabric",
 ): readonly CampaignCellVariables[] {
   return experimentOf(number).cells.filter((cell) => cell.ledger === ledger);
 }
@@ -3368,8 +3349,10 @@ describe("The experiments as data", () => {
     ]);
     for (const experiment of EXPERIMENTS) {
       expect(experiment.cells).toEqual(cellsOfGrid(experiment.grid));
-      expect(cellsOn(experiment.number, "simulated").length).toBeGreaterThan(0);
-      expect(cellsOn(experiment.number, "node").length).toBeGreaterThan(0);
+      expect(cellsOn(experiment.number, "evm-evm").length).toBeGreaterThan(0);
+    }
+    for (const number of [1, 2, 4]) {
+      expect(cellsOn(number, "evm-fabric").length).toBeGreaterThan(0);
     }
     // No two cells of an experiment without faults write the same report.
     for (const number of [1, 2, 4]) {
@@ -3379,10 +3362,10 @@ describe("The experiments as data", () => {
     }
   });
 
-  test("what a grid states of a cell becomes a cell of the campaign on each ledger it names; what it leaves out is that of the campaign: the token from Besu to Fabric, ten holders, a committee of four with a quorum of three, packed, both ledgers, and the band of its number of entries", () => {
-    const [onThePair, onTheNode] = cellsOfGrid([{ contracts: 4 }]);
+  test("what a grid states of a cell becomes a cell of the campaign on each ledger it names; what it leaves out is that of the campaign: the token, ten holders, a committee of four with a quorum of three, packed, the two default pairs (evm-evm and evm-fabric), and the band of its number of entries", () => {
+    const [onTheNode, onThePair] = cellsOfGrid([{ contracts: 4 }]);
 
-    expect(onThePair).toEqual({
+    expect(onTheNode).toEqual({
       direction: "besu-to-fabric",
       asset: "token",
       keys: 0,
@@ -3395,14 +3378,12 @@ describe("The experiments as data", () => {
       seed: CAMPAIGN.seed,
       conflicts: 0,
       abortAt: undefined,
-      ledger: "simulated",
+      ledger: "evm-evm",
       band: "40 entries",
     });
-    expect(onTheNode).toEqual({ ...onThePair, ledger: "node" });
-    expect(cellName(onTheNode)).toBe("evm-to-evm-token-H10-K0-C4-N4-Q3-node");
+    expect(onThePair).toEqual({ ...onTheNode, ledger: "evm-fabric" });
+    expect(cellName(onTheNode)).toBe("evm-evm-token-H10-K0-C4-N4-Q3");
 
-    // The level at packed is left out of the variables, as the environment
-    // leaves it out; the other levels are named.
     expect("migrationGranularity" in onThePair).toBe(false);
     expect(aCell({ contracts: 1, level: "digest" }).migrationGranularity).toBe(
       "digest",
@@ -3411,8 +3392,6 @@ describe("The experiments as data", () => {
       aCell({ contracts: 1, level: "packed" }).migrationGranularity,
     ).toBeUndefined();
 
-    // The oracle: no holders, its records in KEYS, and its entries are its
-    // records and one nonce per contract.
     const oracle = aCell({
       asset: "oracle",
       keys: 7,
@@ -3428,9 +3407,8 @@ describe("The experiments as data", () => {
       band: "9 entries",
     });
     expect("holdersPerContract" in oracle).toBe(false);
-    expect(cellName(oracle)).toBe("besu-to-fabric-K7-C2-N7-Q5");
+    expect(cellName(oracle)).toBe("evm-fabric-K7-C2-N7-Q5");
 
-    // A band and a quorum of its own.
     expect(
       aCell({
         contracts: 1,
@@ -3443,25 +3421,22 @@ describe("The experiments as data", () => {
       quorumSize: 3,
       band: "a band of the test",
     });
-    // A committee with no setting in the design needs its quorum stated.
     expect(() => cellsOfGrid([{ contracts: 1, committeeSize: 5 }])).toThrow(
       /state the quorum of the cell in its grid/,
     );
 
-    // A cell on each ledger its line names; every line runs on the
-    // simulated pair before any runs on the node.
     expect(
       cellsOfGrid([
         { contracts: 1 },
-        { contracts: 2, ledgers: ["node"] },
-        { contracts: 3, ledgers: ["node", "simulated"] },
+        { contracts: 2, ledgers: ["evm-evm"] },
+        { contracts: 3, ledgers: ["evm-evm", "evm-fabric"] },
       ]).map((cell) => [cell.contracts, cell.ledger]),
     ).toEqual([
-      [1, "simulated"],
-      [3, "simulated"],
-      [1, "node"],
-      [2, "node"],
-      [3, "node"],
+      [1, "evm-evm"],
+      [2, "evm-evm"],
+      [3, "evm-evm"],
+      [1, "evm-fabric"],
+      [3, "evm-fabric"],
     ]);
   });
 
@@ -3491,44 +3466,54 @@ describe("The experiments as data", () => {
     }
   });
 
-  test("the grids cover all four experiments across both ledgers", () => {
-    for (const number of [1, 2, 3, 4]) {
-      for (const ledger of EVAL_LEDGERS) {
-        expect(cellsOn(number, ledger).length).toBeGreaterThan(0);
-      }
+  test("the grids cover all four experiments across the real ledger pairs", () => {
+    for (const number of [1, 2]) {
+      expect(cellsOn(number, "evm-evm").length).toBeGreaterThan(0);
+      expect(cellsOn(number, "evm-fabric").length).toBeGreaterThan(0);
+    }
+    expect(cellsOn(3, "evm-evm")).toHaveLength(32);
+    expect(cellsOn(3, "evm-fabric")).toHaveLength(0);
+    for (const ledger of EVAL_LEDGERS) {
+      expect(cellsOn(4, ledger)).toHaveLength(3);
     }
     for (const cell of EXPERIMENTS[0]?.cells ?? []) {
       expect([cell.committeeSize, cell.quorumSize]).toEqual([4, 3]);
       expect(scopeEntriesOf(cell)).toBeLessThanOrEqual(10_000);
+      expect(scopeEntriesOf(cell)).not.toBe(3_000);
     }
-    expect(cellsOn(1, "simulated").map(cellName)).toContain(
-      "besu-to-fabric-token-H100-K0-C10-N4-Q3",
+    expect(cellsOn(1, "evm-fabric").map(cellName)).toContain(
+      "evm-fabric-token-H100-K0-C10-N4-Q3",
     );
   });
 
-  test("the oracle track is 1,000 records at the three levels on both ledgers, with the committee of the campaign", () => {
+  test("the oracle track is 1,000 records across 10 contracts at the three levels across all four real ledger pairs, with the committee of the campaign", () => {
     const cells = experimentOf(4).cells;
     expect(cells.map(cellName)).toEqual([
-      "besu-to-fabric-K1000-C1-N4-Q3",
-      "besu-to-fabric-K1000-C1-N4-Q3-digest",
-      "besu-to-fabric-K1000-C1-N4-Q3-packed-digest",
-      "evm-to-evm-K1000-C1-N4-Q3-node",
-      "evm-to-evm-K1000-C1-N4-Q3-digest-node",
-      "evm-to-evm-K1000-C1-N4-Q3-packed-digest-node",
+      "evm-evm-K1000-C10-N4-Q3",
+      "evm-evm-K1000-C10-N4-Q3-digest",
+      "evm-evm-K1000-C10-N4-Q3-packed-digest",
+      "evm-fabric-K1000-C10-N4-Q3",
+      "evm-fabric-K1000-C10-N4-Q3-digest",
+      "evm-fabric-K1000-C10-N4-Q3-packed-digest",
+      "fabric-evm-K1000-C10-N4-Q3",
+      "fabric-evm-K1000-C10-N4-Q3-digest",
+      "fabric-evm-K1000-C10-N4-Q3-packed-digest",
+      "fabric-fabric-K1000-C10-N4-Q3",
+      "fabric-fabric-K1000-C10-N4-Q3-digest",
+      "fabric-fabric-K1000-C10-N4-Q3-packed-digest",
     ]);
-    // The records and one nonce: 1,001 entries.
-    expect(cells.map(scopeEntriesOf)).toEqual(Array(6).fill(1_001));
+    expect(cells.map(scopeEntriesOf)).toEqual(Array(12).fill(1_010));
     expect(cells[0]).toMatchObject({
       asset: "oracle",
       keys: 1_000,
-      contracts: 1,
+      contracts: 10,
       committeeSize: 4,
       quorumSize: 3,
-      band: "1,001 entries",
+      band: "1,010 entries",
     });
   });
 
-  test("the exit experiment runs every fault of the catalogue plus fault-free controls on every committee", () => {
+  test("the exit experiment runs every fault of the catalogue plus fault-free control on EVM–EVM", () => {
     expect(EXIT_FAULTS).toEqual(
       expect.arrayContaining(EVAL_FAULTS.map((fault) => fault.id)),
     );
@@ -3536,17 +3521,14 @@ describe("The experiments as data", () => {
     for (const id of WAIT_SWEPT_FAULTS) {
       expect(WAIT_SWEPT_BY_THE_CATALOGUE).toContain(id);
     }
-    expect(WAITS_OF_THE_EXIT_SECONDS).toEqual(EVAL_WAIT_SECONDS);
+    expect(WAITS_OF_THE_EXIT_SECONDS).toEqual([1, 5, 15]);
     expect(WAIT_SWEPT_FAULTS).toEqual(["delayed-transaction", "silent-view"]);
 
-    for (const ledger of EVAL_LEDGERS) {
-      const cells = cellsOn(3, ledger);
-      const controls = cells.filter((cell) => cell.fault === undefined);
-      expect(controls.map((c) => [c.committeeSize, c.quorumSize])).toEqual([
-        [4, 3],
-        [7, 5],
-      ]);
-    }
+    const cells = cellsOn(3, "evm-evm");
+    const controls = cells.filter((cell) => cell.fault === undefined);
+    expect(controls.map((c) => [c.committeeSize, c.quorumSize])).toEqual([
+      [4, 3],
+    ]);
   });
 
   test("the quorum of a committee is that of the design: one member alone; three members with unanimity; then 3f + 1 members committing on 2f + 1; a committee of another size has no setting and is refused", () => {
@@ -3604,15 +3586,15 @@ describe("The experiments as data", () => {
     }
   });
 
-  test("the ledger of a cell is the one its variables name, and the simulated pair when they name none", () => {
-    expect(ledgerOf(smallCell())).toBe("simulated");
-    expect(ledgerOf(smallCell({ ledger: "node" }))).toBe("node");
-    expect(ledgerOf(aCell({ contracts: 1 }))).toBe("simulated");
+  test("the ledger of a cell is the one its variables name, and the direction's real pair when they name none", () => {
+    expect(ledgerOf(smallCell())).toBe("evm-fabric");
+    expect(ledgerOf(smallCell({ ledger: "evm-evm" }))).toBe("evm-evm");
+    expect(ledgerOf(aCell({ contracts: 1 }))).toBe("evm-fabric");
   });
 
-  test("the builder of the campaign is the builder of the reporter: a cell on the simulated pair gets the scenario of the campaign, four members with a quorum of three", async () => {
+  test("the builder of the campaign is the builder of the reporter: simulatedScenarioFactory builds four members with a quorum of three", async () => {
     expect(campaignScenarioFactory).toBe(defaultScenarioFactory);
-    const scenario = await campaignScenarioFactory(
+    const scenario = await simulatedScenarioFactory(
       aCell({ contracts: 1, holdersPerContract: 4 }),
     );
     expect(scenario.members).toHaveLength(4);
@@ -3655,28 +3637,25 @@ describe("The experiments as data", () => {
         .cells.filter(
           (cell) =>
             cell.fault?.id === "delayed-transaction" &&
-            cell.fault.faultyMembers === 2 &&
-            cell.ledger === "node",
+            cell.fault.faultyMembers === 1 &&
+            cell.ledger === "evm-evm",
         )
         .map(evalReportFileName),
     ).toEqual([
-      "evm-to-evm-token-H100-K0-C10-N7-Q5-delayed-transaction-F2-wait-1s-node.json",
-      "evm-to-evm-token-H100-K0-C10-N7-Q5-delayed-transaction-F2-wait-5s-node.json",
-      "evm-to-evm-token-H100-K0-C10-N7-Q5-delayed-transaction-F2-wait-15s-node.json",
-      "evm-to-evm-token-H100-K0-C10-N7-Q5-delayed-transaction-F2-wait-60s-node.json",
+      "evm-evm-token-H100-K0-C10-N4-Q3-delayed-transaction-F1-wait-1s.json",
+      "evm-evm-token-H100-K0-C10-N4-Q3-delayed-transaction-F1-wait-5s.json",
+      "evm-evm-token-H100-K0-C10-N4-Q3-delayed-transaction-F1-wait-15s.json",
     ]);
     expect(
       experimentOf(3)
         .cells.filter(
           (cell) =>
             cell.fault?.id === "silent-prepare" &&
-            cell.fault.faultyMembers === 2 &&
-            cell.ledger === "node",
+            cell.fault.faultyMembers === 1 &&
+            cell.ledger === "evm-evm",
         )
         .map(evalReportFileName),
-    ).toEqual([
-      "evm-to-evm-token-H100-K0-C10-N7-Q5-silent-prepare-F2-node.json",
-    ]);
+    ).toEqual(["evm-evm-token-H100-K0-C10-N4-Q3-silent-prepare-F1.json"]);
     // Two cells that differ by what the reporter puts in no name, here the
     // seed, are refused: the second would write over the report of the first.
     expect(() => assertDistinctNames([{ ...first, seed: 2 }, first])).toThrow(
@@ -3756,7 +3735,7 @@ const SELECTION = definitionOf(7, "A selection of the test", [
   { contracts: 1, holdersPerContract: 1_000 },
   { contracts: 1, holdersPerContract: 1_000, level: "digest" },
   { contracts: 1, holdersPerContract: 1_000, level: "packed-digest" },
-  { contracts: 10, holdersPerContract: 100, ledgers: ["node"] },
+  { contracts: 10, holdersPerContract: 100, ledgers: ["evm-evm"] },
 ]);
 
 /** An experiment of the tests with four committees of the design on both ledgers, all in one band. */
@@ -3770,10 +3749,10 @@ const COMMITTEES = definitionOf(
   })),
 );
 
-/** The cell of COMMITTEES of that committee size, on the simulated pair unless said otherwise. */
+/** The cell of COMMITTEES of that committee size, on EVM–Fabric unless said otherwise. */
 function committeeCell(
   size: number,
-  ledger: "simulated" | "node" = "simulated",
+  ledger: "evm-fabric" | "evm-evm" = "evm-fabric",
 ): CampaignCellVariables {
   return aCell(
     { contracts: 10, holdersPerContract: 100, committeeSize: size },
@@ -3894,7 +3873,10 @@ describe("What the runner decides before it runs a cell", () => {
 
     // The simulated pair ran; the node did not.
     const pairOnly = withRecord(emptyState(1), doneRecord(TEN, 1_000));
-    const onTheNode = aCell({ contracts: 1, holdersPerContract: 10 }, "node");
+    const onTheNode = aCell(
+      { contracts: 1, holdersPerContract: 10 },
+      "evm-evm",
+    );
     expect(estimateSlotMs(onTheNode, pairOnly)).toBeNull();
     expect(estimateSlotMs(TEN, pairOnly)).toBe(1_000);
   });
@@ -3980,7 +3962,7 @@ describe("What the runner decides before it runs a cell", () => {
     // A cell of a ledger nothing is known about ends the sweep before it.
     const onTheNode = aCell(
       { contracts: 1, holdersPerContract: 1_000, level: "digest" },
-      "node",
+      "evm-evm",
     );
     expect(
       planSweep([HUNDRED_OF_ONE, onTheNode], state, {
@@ -4009,22 +3991,18 @@ describe("What the runner decides before it runs a cell", () => {
     expect(planProbe(TEN, fresh, budget())).toEqual({
       action: "run",
       estimatedMs: null,
-      reason: `nothing is known yet of the simulated ledger: the probe of ${cellName(TEN)} tells`,
+      reason: `nothing is known yet of the evm-fabric ledger: the probe of ${cellName(TEN)} tells`,
       beyondTheChunk: false,
     });
-    // The first such probe tells what a run costs: no second one is
-    // started at the end of an invocation.
     expect(
       planProbe(HUNDRED_OF_ONE, fresh, budget({ firstProbes: 1 })),
     ).toEqual({
       action: "defer",
       estimatedMs: null,
       reason:
-        "nothing is known yet of the simulated ledger, and a first probe is not started at the end of an invocation",
+        "nothing is known yet of the evm-fabric ledger, and a first probe is not started at the end of an invocation",
       beyondTheChunk: false,
     });
-    // Once that probe ran, the next cell is estimated off it: 1,200 ms over
-    // 50 work units is 24 ms the unit, and 500 work units a run of 12,000 ms.
     const probed = withRecord(fresh, probedRecord(TEN, 1_200));
     expect(planProbe(HUNDRED_OF_ONE, probed, budget())).toEqual({
       action: "run",
@@ -4056,37 +4034,40 @@ describe("What the runner decides before it runs a cell", () => {
       reason: `the probe of ${cellName(HUNDRED_OF_ONE)} is estimated at 0.2 min, more than the whole chunk of 0.2 min: give the invocation a larger --chunk-minutes`,
       beyondTheChunk: true,
     });
-    // The ledgers are told apart: nothing known of the node says so.
-    const onTheNode = aCell({ contracts: 1, holdersPerContract: 100 }, "node");
+    const onTheNode = aCell(
+      { contracts: 1, holdersPerContract: 100 },
+      "evm-evm",
+    );
     expect(planProbe(onTheNode, probed, budget())).toMatchObject({
       action: "run",
       estimatedMs: null,
-      reason: `nothing is known yet of the node ledger: the probe of ${cellName(onTheNode)} tells`,
+      reason: `nothing is known yet of the evm-evm ledger: the probe of ${cellName(onTheNode)} tells`,
     });
   });
 
   test("the cells an invocation selects: those of the ledger asked for, with a name that the filter takes", () => {
-    const thousand = "besu-to-fabric-token-H1000-K0-C1-N4-Q3";
-    const nodeThousand = "evm-to-evm-token-H1000-K0-C1-N4-Q3";
-    expect(selectCells(SELECTION, { ledger: "node" }).map(cellName)).toEqual([
-      `${nodeThousand}-node`,
-      `${nodeThousand}-digest-node`,
-      `${nodeThousand}-packed-digest-node`,
-      "evm-to-evm-token-H100-K0-C10-N4-Q3-node",
-    ]);
+    const thousand = "evm-fabric-token-H1000-K0-C1-N4-Q3";
+    const nodeThousand = "evm-evm-token-H1000-K0-C1-N4-Q3";
+    expect(selectCells(SELECTION, { ledger: "evm-evm" }).map(cellName)).toEqual(
+      [
+        nodeThousand,
+        `${nodeThousand}-digest`,
+        `${nodeThousand}-packed-digest`,
+        "evm-evm-token-H100-K0-C10-N4-Q3",
+      ],
+    );
     expect(
       selectCells(SELECTION, { only: "H1000-K0-C1-N4-Q3" }).map(cellName),
     ).toEqual([
+      nodeThousand,
+      `${nodeThousand}-digest`,
+      `${nodeThousand}-packed-digest`,
       thousand,
       `${thousand}-digest`,
       `${thousand}-packed-digest`,
-      `${nodeThousand}-node`,
-      `${nodeThousand}-digest-node`,
-      `${nodeThousand}-packed-digest-node`,
     ]);
-    // The line of the node alone comes after the others on the node too.
     expect(
-      selectCells(SELECTION, { ledger: "simulated", only: thousand }),
+      selectCells(SELECTION, { ledger: "evm-fabric", only: thousand }),
     ).toEqual([THOUSAND_PACKED]);
     expect(selectCells(SELECTION, { only: "no-cell-is-named-so" })).toEqual([]);
     expect(selectCells(SELECTION)).toHaveLength(7);
@@ -4151,7 +4132,7 @@ describe("What the runner decides before it runs a cell", () => {
       slotsDone: number,
     ): SweepRecord => ({
       band: "10 entries",
-      ledger: "simulated",
+      ledger: "evm-fabric",
       cells,
       runs: CAMPAIGN.runs,
       warmups: CAMPAIGN.warmups,
@@ -4232,7 +4213,7 @@ describe("What the runner decides before it runs a cell", () => {
     const measured = {
       schemaVersion: 1,
       variables: { ...TEN, runs: CAMPAIGN.runs },
-      ledger: "simulated",
+      ledger: "evm-fabric",
       order: [],
       software: {},
       hardware: {},
@@ -4283,14 +4264,14 @@ describe("What the runner decides before it runs a cell", () => {
     expect(measuredAlready(TEN, manifestAlone)).toBeNull();
     expect(
       measuredAlready(
-        aCell({ contracts: 1, holdersPerContract: 10 }, "node"),
+        aCell({ contracts: 1, holdersPerContract: 10 }, "evm-evm"),
         reportDir,
       ),
     ).toBeNull();
 
     expect(measuredAlready(TEN, reportDir)).toEqual({
       cell: name,
-      ledger: "simulated",
+      ledger: "evm-fabric",
       variables: { ...TEN, runs: CAMPAIGN.runs },
       status: "done",
       startedAt: "2026-12-04T10:00:00.000Z",
@@ -4387,7 +4368,7 @@ describe("What the runner decides before it runs a cell", () => {
           "--only",
           "token",
           "--ledger",
-          "node",
+          "evm-evm",
           "--runs",
           "3",
         ],
@@ -4398,7 +4379,7 @@ describe("What the runner decides before it runs a cell", () => {
       reportDir: "x",
       chunkMinutes: 0.5,
       only: "token",
-      ledger: "node",
+      ledger: "evm-evm",
       remeasure: "",
       maxLoad: undefined,
       runs: 3,
@@ -4428,7 +4409,7 @@ describe("What the runner decides before it runs a cell", () => {
       /--chunk-minutes is a number of minutes > 0, got soon$/,
     );
     expect(refusal(["--experiment", "1", "--ledger", "cloud"])).toMatch(
-      /--ledger is simulated or node, got cloud$/,
+      /--ledger is evm-evm, evm-fabric, fabric-evm or fabric-fabric, got cloud$/,
     );
     expect(refusal(["--only"])).toMatch(/--only needs a value$/);
   });
@@ -4446,7 +4427,7 @@ describe("What the runner decides before it runs a cell", () => {
       ...emptyState(9),
       cells: [
         doneRecord(of(1), 1_000),
-        doneRecord(committeeCell(1, "node"), 1_000),
+        doneRecord(committeeCell(1, "evm-evm"), 1_000),
         { ...doneRecord(of(3), 1_000), status: "too-long", runs: null },
         {
           ...doneRecord(of(4), 1_000),
@@ -4461,7 +4442,7 @@ describe("What the runner decides before it runs a cell", () => {
       countCells(
         COMMITTEES,
         state,
-        selectCells(COMMITTEES, { ledger: "simulated" }),
+        selectCells(COMMITTEES, { ledger: "evm-fabric" }),
       ),
     ).toEqual({
       total: 8,
@@ -4469,8 +4450,6 @@ describe("What the runner decides before it runs a cell", () => {
       done: 2,
       tooLong: 1,
       failed: 1,
-      // The cell that failed and the one whose probe alone ran are both
-      // cells an invocation would run.
       pending: 2,
     });
     expect(countCells(COMMITTEES, emptyState(9), COMMITTEES.cells)).toEqual({
@@ -4481,7 +4460,6 @@ describe("What the runner decides before it runs a cell", () => {
       failed: 0,
       pending: 8,
     });
-    // A cell done with other than what its cell asks is a cell to run.
     const otherAsking = withRecord(
       withRecord(emptyState(9), doneRecord(of(1), 1_000)),
       doneRecord(of(3), 1_000, CAMPAIGN.runs - 1),
@@ -4490,7 +4468,7 @@ describe("What the runner decides before it runs a cell", () => {
       countCells(
         COMMITTEES,
         otherAsking,
-        selectCells(COMMITTEES, { ledger: "simulated" }),
+        selectCells(COMMITTEES, { ledger: "evm-fabric" }),
       ),
     ).toEqual({
       total: 8,
@@ -4506,7 +4484,9 @@ describe("What the runner decides before it runs a cell", () => {
       0,
     );
     expect(
-      exitCodeOf(chunkReportOf({ blocked: { ledger: "node", reason: "x" } })),
+      exitCodeOf(
+        chunkReportOf({ blocked: { ledger: "evm-evm", reason: "x" } }),
+      ),
     ).toBe(3);
     expect(
       exitCodeOf(
@@ -4519,7 +4499,7 @@ describe("What the runner decides before it runs a cell", () => {
               error: "x",
             },
           ],
-          blocked: { ledger: "node", reason: "x" },
+          blocked: { ledger: "evm-evm", reason: "x" },
         }),
       ),
     ).toBe(1);
@@ -4773,8 +4753,9 @@ function invocationOf(
   return runChunk({
     experiment: SMALL,
     reportDir,
-    ledger: "simulated",
+    ledger: "evm-fabric",
     cellRunner: runner,
+    scenarioFactory: simulatedScenarioFactory,
     now: clock.now,
     log: (line) => lines.push(line),
     ...overrides,
@@ -4873,7 +4854,7 @@ describe("One invocation of the runner", () => {
       ],
     ]);
     expect(report.ran[0]).toMatchObject({
-      ledger: "simulated",
+      ledger: "evm-fabric",
       variables: { ...committeeCell(1), runs: 3, warmups: 1 },
       error: null,
     });
@@ -4902,13 +4883,13 @@ describe("One invocation of the runner", () => {
       pending: 0,
     });
     expect(lines).toEqual([
-      `${ONE}: probing (simulated, 1,000 entries)`,
+      `${ONE}: probing (evm-fabric, 1,000 entries)`,
       `${ONE}: a run takes 1.0 s; 3 measured runs`,
-      `${THREE}: probing (simulated, 1,000 entries)`,
+      `${THREE}: probing (evm-fabric, 1,000 entries)`,
       `${THREE}: a run takes 2.0 s; 3 measured runs`,
-      `${FOUR}: probing (simulated, 1,000 entries)`,
+      `${FOUR}: probing (evm-fabric, 1,000 entries)`,
       `${FOUR}: a run takes 2.5 s; 3 measured runs`,
-      `${SEVEN}: probing (simulated, 1,000 entries)`,
+      `${SEVEN}: probing (evm-fabric, 1,000 entries)`,
       `${SEVEN}: a run takes 4.0 s; 3 measured runs`,
       `${ONE}, ${THREE}, ${FOUR}, ${SEVEN}: a sweep of 4 cells, 20 runs interleaved`,
       `${ONE}: done in 6.0 s`,
@@ -4927,7 +4908,7 @@ describe("One invocation of the runner", () => {
     expect(state.sweeps).toEqual([
       {
         band: "1,000 entries",
-        ledger: "simulated",
+        ledger: "evm-fabric",
         cells: [ONE, THREE, FOUR, SEVEN],
         runs: 3,
         warmups: 1,
@@ -5180,7 +5161,7 @@ describe("One invocation of the runner", () => {
       [FOUR, false, 3, 1],
     ]);
     expect(lines).toEqual([
-      `${FOUR}: probing (simulated, 1,000 entries)`,
+      `${FOUR}: probing (evm-fabric, 1,000 entries)`,
       `${FOUR}: a run takes 2.5 s; 3 measured runs`,
       `${FOUR}: a sweep of 1 cell, 5 runs interleaved`,
       `${FOUR}: failed, the escrow refused every approval`,
@@ -5220,7 +5201,7 @@ describe("One invocation of the runner", () => {
     ]);
     expect(lines).toEqual([
       `${FOUR}: failed in an earlier invocation (the escrow refused every approval); tried again`,
-      `${FOUR}: probing (simulated, 1,000 entries)`,
+      `${FOUR}: probing (evm-fabric, 1,000 entries)`,
       `${FOUR}: a run takes 2.5 s; 3 measured runs`,
       `${FOUR}: a sweep of 1 cell, 5 runs interleaved`,
       `${FOUR}: failed, the escrow refused every approval`,
@@ -5333,7 +5314,7 @@ describe("One invocation of the runner", () => {
     expect(report.ran).toEqual([
       {
         cell: THREE,
-        ledger: "simulated",
+        ledger: "evm-fabric",
         variables: SMALL.cells.find((cell) => cellName(cell) === THREE),
         status: "failed",
         startedAt: "2026-12-04T10:00:00.000Z",
@@ -5408,7 +5389,7 @@ describe("One invocation of the runner", () => {
     ]);
     expect(lines).toEqual([
       `${THREE}: failed in an earlier invocation (the source would not seed); tried again`,
-      `${THREE}: probing (simulated, 1,000 entries)`,
+      `${THREE}: probing (evm-fabric, 1,000 entries)`,
       `${THREE}: a run takes 2.0 s; 3 measured runs`,
       `${THREE}: a sweep of 1 cell, 5 runs interleaved`,
       `${THREE}: done in 12.0 s`,
@@ -5424,17 +5405,16 @@ describe("One invocation of the runner", () => {
     });
   });
 
-  test("a cell of the node cannot run through a reporter that builds no scenario through the factory it was given: the invocation stops, the cells wait with no measured record, and the script exits with 3; the same reporter is trusted with the simulated pair", async () => {
+  test("no real-ledger cell can run through a reporter that builds no scenario through the factory it was given: the invocation stops, the cells wait with no measured record, and the script exits with 3", async () => {
     const reportDir = scratchDirectory("blocked");
     const clock = clockOf();
     const { runner, calls } = runnerWithoutTheSeam(clock);
     const lines: string[] = [];
 
     const report = await invocationOf(reportDir, clock, runner, lines, {
-      ledger: "node",
+      ledger: "evm-evm",
     });
 
-    // The probes ran; the one sweep of the four cells built nothing.
     expect(calls.map((call) => [call.cells.length, call.probe])).toEqual([
       [1, true],
       [1, true],
@@ -5444,11 +5424,11 @@ describe("One invocation of the runner", () => {
     ]);
     expect(report.ran).toEqual([]);
     expect(report.blocked).toEqual({
-      ledger: "node",
-      reason: new ScenarioFactoryIgnoredError("node").message,
+      ledger: "evm-evm",
+      reason: new ScenarioFactoryIgnoredError("evm-evm").message,
     });
     expect(report.stopped).toBe(
-      "the node ledger cannot run in this build, and its cells wait",
+      "the evm-evm ledger cannot run in this build, and its cells wait",
     );
     expect([report.halt, exitCodeOf(report)]).toEqual(["blocked", 3]);
     const state = readState(path.join(reportDir, stateFileName(9)), 9);
@@ -5460,14 +5440,13 @@ describe("One invocation of the runner", () => {
     ]);
     expect(state.sweeps.map((sweep) => sweep.outcome)).toEqual(["failed"]);
 
-    // On the simulated pair the same reporter is trusted.
     const onThePair = await invocationOf(
-      scratchDirectory("trusted"),
+      scratchDirectory("also-blocked"),
       clock,
       runnerWithoutTheSeam(clock).runner,
       [],
     );
-    expect([onThePair.halt, exitCodeOf(onThePair)]).toEqual(["settled", 0]);
+    expect([onThePair.halt, exitCodeOf(onThePair)]).toEqual(["blocked", 3]);
   });
 
   test("a cell measured in the directory already is recorded as it stands, wherever it stands in the band, not run again, and costs the invocation nothing; the cells after it are still probed and swept", async () => {
@@ -5475,17 +5454,13 @@ describe("One invocation of the runner", () => {
     const clock = clockOf();
     const { runner, calls } = fakeRunnerOf(clock, { slotMs: aRunOf });
     const lines: string[] = [];
-    // The report of the cell of three members and the manifest beside it,
-    // from a campaign that measured it before; and a state in which the
-    // smallest cell was too long, so that nothing is known of what a run
-    // costs.
     writeFileSync(path.join(reportDir, `${THREE}.json`), "{}");
     writeFileSync(
       path.join(reportDir, `${THREE}.manifest.json`),
       JSON.stringify({
         schemaVersion: 1,
         variables: { ...committeeCell(3), runs: 3, warmups: 1 },
-        ledger: "simulated",
+        ledger: "evm-fabric",
         order: [],
         software: {},
         hardware: {},
@@ -5509,7 +5484,7 @@ describe("One invocation of the runner", () => {
     );
     const tooLong: CellRecord = {
       cell: ONE,
-      ledger: "simulated",
+      ledger: "evm-fabric",
       variables: committeeCell(1),
       status: "too-long",
       startedAt: "2026-12-04T09:00:00.000Z",
@@ -5526,9 +5501,6 @@ describe("One invocation of the runner", () => {
 
     const report = await invocationOf(reportDir, clock, runner, lines);
 
-    // The cell of three members was asked for nothing. The ones of four
-    // and of seven members, which nothing is known about, were probed:
-    // the first as a first probe, and swept together.
     expect(askedOf(calls)).toEqual([
       [FOUR, true, 1, 0],
       [SEVEN, true, 1, 0],
@@ -5536,9 +5508,9 @@ describe("One invocation of the runner", () => {
     ]);
     expect(lines).toEqual([
       `${THREE}: measured in this directory already; its report and its manifest are kept`,
-      `${FOUR}: probing (simulated, 1,000 entries)`,
+      `${FOUR}: probing (evm-fabric, 1,000 entries)`,
       `${FOUR}: a run takes 2.5 s; 3 measured runs`,
-      `${SEVEN}: probing (simulated, 1,000 entries)`,
+      `${SEVEN}: probing (evm-fabric, 1,000 entries)`,
       `${SEVEN}: a run takes 4.0 s; 3 measured runs`,
       `${FOUR}, ${SEVEN}: a sweep of 2 cells, 10 runs interleaved`,
       `${FOUR}: done in 15.0 s`,
@@ -5547,7 +5519,7 @@ describe("One invocation of the runner", () => {
     expect(report.ran.map((cell) => cell.cell)).toEqual([THREE, FOUR, SEVEN]);
     expect(report.ran[0]).toEqual({
       cell: THREE,
-      ledger: "simulated",
+      ledger: "evm-fabric",
       variables: { ...committeeCell(3), runs: 3, warmups: 1 },
       status: "done",
       startedAt: "2026-12-03T09:00:00.000Z",
@@ -5558,7 +5530,6 @@ describe("One invocation of the runner", () => {
       error: null,
       measuredBefore: true,
     });
-    // Only the probes and the sweep of the other two took time of the chunk.
     expect(report.elapsedMs).toBe(39_000);
     expect(report.counts).toEqual({
       total: 8,
@@ -5568,16 +5539,15 @@ describe("One invocation of the runner", () => {
       failed: 0,
       pending: 0,
     });
-    // Its report and its manifest are as they were.
     expect(readFileSync(path.join(reportDir, `${THREE}.json`), "utf8")).toBe(
       "{}",
     );
     const table = formatChunkTable(report);
     expect(table).toContain(
-      `| ${THREE} | 1,000 entries | simulated | packed | done, measured before | 3 | none | 14.0 s |`,
+      `| ${THREE} | 1,000 entries | evm-fabric | packed | done, measured before | 3 | none | 14.0 s |`,
     );
     expect(table).toContain(
-      `| ${FOUR} | 1,000 entries | simulated | packed | done | 3 | 2.5 s | 15.0 s |`,
+      `| ${FOUR} | 1,000 entries | evm-fabric | packed | done | 3 | 2.5 s | 15.0 s |`,
     );
   });
 
@@ -5586,23 +5556,18 @@ describe("One invocation of the runner", () => {
     const clock = clockOf();
     const { runner, calls } = fakeRunnerOf(clock, { slotMs: aRunOf });
     const lines: string[] = [];
-    // A former invocation measured the cells of one and of three members
-    // with two runs; the cells ask for three since.
     const former = withRecord(
       withRecord(emptyState(9), doneRecord(committeeCell(1), 1_000, 2, 1)),
       doneRecord(committeeCell(3), 2_000, 2, 1),
     );
     saveState(path.join(reportDir, stateFileName(9)), former);
-    // The cell of four members was measured as its cell asks by another
-    // experiment of this directory: the state of this one says nothing of
-    // it.
     writeFileSync(path.join(reportDir, `${FOUR}.json`), "{}");
     writeFileSync(
       path.join(reportDir, `${FOUR}.manifest.json`),
       JSON.stringify({
         schemaVersion: 1,
         variables: { ...committeeCell(4), runs: 3, warmups: 1 },
-        ledger: "simulated",
+        ledger: "evm-fabric",
         order: [],
         software: {},
         hardware: {},
@@ -5620,9 +5585,6 @@ describe("One invocation of the runner", () => {
 
     const report = await invocationOf(reportDir, clock, runner, lines);
 
-    // The cells of one and of three members were asked for everything
-    // again, the one of seven for its probe and sweep; the one of four
-    // members for nothing.
     expect(askedOf(calls)).toEqual([
       [ONE, true, 1, 0],
       [THREE, true, 1, 0],
@@ -5632,12 +5594,12 @@ describe("One invocation of the runner", () => {
     expect(lines).toEqual([
       `${FOUR}: measured in this directory already; its report and its manifest are kept`,
       measuredAgain(ONE, 2, 1),
-      `${ONE}: probing (simulated, 1,000 entries)`,
+      `${ONE}: probing (evm-fabric, 1,000 entries)`,
       `${ONE}: a run takes 1.0 s; 3 measured runs`,
       measuredAgain(THREE, 2, 1),
-      `${THREE}: probing (simulated, 1,000 entries)`,
+      `${THREE}: probing (evm-fabric, 1,000 entries)`,
       `${THREE}: a run takes 2.0 s; 3 measured runs`,
-      `${SEVEN}: probing (simulated, 1,000 entries)`,
+      `${SEVEN}: probing (evm-fabric, 1,000 entries)`,
       `${SEVEN}: a run takes 4.0 s; 3 measured runs`,
       `${ONE}, ${THREE}, ${SEVEN}: a sweep of 3 cells, 15 runs interleaved`,
       `${ONE}: done in 6.0 s`,
@@ -5662,8 +5624,6 @@ describe("One invocation of the runner", () => {
     });
     const state = readState(path.join(reportDir, stateFileName(9)), 9);
     expect(state.cells).toHaveLength(4);
-    // A record written again moves to the end of the state: the cell kept
-    // from the directory, whose record was not written again, stays first.
     expect(
       state.cells.map((cell) => [cell.cell, cell.status, cell.runs]),
     ).toEqual([
@@ -5680,8 +5640,6 @@ describe("One invocation of the runner", () => {
     const { runner, calls } = fakeRunnerOf(clock, { slotMs: aRunOf });
     const lines: string[] = [];
     const stateFile = path.join(reportDir, stateFileName(9));
-    // The state as an invocation stopped in the seventh run of the sweep
-    // of the band left it: every cell probed, the sweep never ended.
     const stopped: ExperimentState = {
       schemaVersion: 2,
       experiment: 9,
@@ -5691,7 +5649,7 @@ describe("One invocation of the runner", () => {
       sweeps: [
         {
           band: "1,000 entries",
-          ledger: "simulated",
+          ledger: "evm-fabric",
           cells: [ONE, THREE, FOUR, SEVEN],
           runs: 3,
           warmups: 1,
@@ -5714,15 +5672,11 @@ describe("One invocation of the runner", () => {
       `${ONE}, ${THREE}, ${FOUR}, ${SEVEN}: stopped after 7 of 20 runs of their sweep, and no journal of it is left; measured again from the first run`,
       `${ONE}, ${THREE}, ${FOUR}, ${SEVEN}: a sweep of 4 cells, 20 runs interleaved`,
       `${ONE}: done in 6.0 s`,
-      // The probes of the state were a second a member: 1 s, 3 s, 4 s and
-      // 7 s.
       `${THREE}: done in 13.0 s`,
       `${FOUR}: done in 16.5 s`,
       `${SEVEN}: done in 27.0 s`,
     ]);
     expect([report.halt, exitCodeOf(report)]).toEqual(["settled", 0]);
-    // The sweep is closed as it is recorded, at the moment of the recording:
-    // the clock of the invocation still stands where it began.
     expect(readState(stateFile, 9).sweeps).toMatchObject([
       {
         slotsDone: 7,
@@ -5740,18 +5694,16 @@ describe("One invocation of the runner", () => {
     const secondLines: string[] = [];
     const stateFile = path.join(reportDir, stateFileName(9));
     const { runner } = fakeRunnerOf(clock, { slotMs: aRunOf });
-    // Every cell of the simulated pair probed: the cells of the node are
-    // not selected by an invocation on the simulated pair.
     const probed: ExperimentState = {
       schemaVersion: 2,
       experiment: 9,
       cells: (SMALL.cells as readonly CampaignCellVariables[])
-        .filter((cell) => cell.ledger === "simulated")
+        .filter((cell) => cell.ledger === "evm-fabric")
         .map((cell) => probedRecord(cell, 1_000 * cell.committeeSize)),
       sweeps: [
         {
           band: "1,000 entries",
-          ledger: "simulated",
+          ledger: "evm-fabric",
           cells: [ONE, THREE, FOUR, SEVEN],
           runs: 3,
           warmups: 1,
@@ -5802,7 +5754,7 @@ describe("One invocation of the runner", () => {
         "",
         "| Cell | Band | Ledger | Level | Status | Measured runs | Probe | Duration |",
         "|---|---|---|---|---|---|---|---|",
-        `| ${ONE} | 1,000 entries | simulated | packed | done | 3 | 1.0 s | 6.0 s |`,
+        `| ${ONE} | 1,000 entries | evm-fabric | packed | done | 3 | 1.0 s | 6.0 s |`,
         "",
         "Stopped: every selected cell is done, too long, or was tried in this invocation.",
         `The invocation took 6.0 s of its chunk of 10 min. The state is in ${report.stateFile}.`,
@@ -5823,7 +5775,7 @@ describe("One invocation of the runner", () => {
     );
     const withFailure = formatChunkTable(failed);
     expect(withFailure).toContain(
-      `| ${THREE} | 1,000 entries | simulated | packed | failed | none | 0.0 s | 0.0 s |`,
+      `| ${THREE} | 1,000 entries | evm-fabric | packed | failed | none | 0.0 s | 0.0 s |`,
     );
     expect(withFailure).toContain(`${THREE} failed: the view was rejected`);
     expect(withFailure).toContain(
@@ -5870,23 +5822,19 @@ describe("One invocation of the runner", () => {
       }),
     ).rejects.toThrow(/runChunk: no cell of experiment 1 is selected/);
     const [first, second] = selectCells(experimentOf(1), {
-      ledger: "simulated",
+      ledger: "evm-fabric",
     });
     await expect(
       runChunk({
         experiment: 1,
         reportDir,
-        ledger: "simulated",
+        ledger: "evm-fabric",
         only: cellName(first),
         remeasure: cellName(second),
         cellRunner: runner,
       }),
     ).rejects.toThrow("no selected cell of experiment 1");
 
-    // One cell in two bands: the band is what the runner schedules a cell
-    // by, and it is in no name of a report; the second cell would write
-    // over the first. The fault of a cell is in the name of its report, so
-    // two faults of one cell are two reports (the grids' tests say so).
     const twice = definitionOf(12, "One cell in two bands", [
       { contracts: 10, holdersPerContract: 100 },
       {
@@ -5899,7 +5847,7 @@ describe("One invocation of the runner", () => {
       runChunk({
         experiment: twice,
         reportDir,
-        ledger: "simulated",
+        ledger: "evm-fabric",
         cellRunner: runner,
       }),
     ).rejects.toThrow(
@@ -5923,7 +5871,6 @@ describe("The runner and the reporter", () => {
     const cell = evalCellName(variables);
     const reportPath = path.join(reportDir, `${cell}.json`);
     const operationLog = path.join(reportDir, `${cell}.operations.jsonl`);
-    // A reporter that says it wrote the report of every cell it is allowed to.
     const aReporter: CellRunOfTheReporter = async (cells, options) =>
       cells.map(
         (vars): EvalCellResult => ({
@@ -5936,7 +5883,7 @@ describe("The runner and the reporter", () => {
     const through = reporterCellRunnerOf(aReporter);
     const cellVars = {
       ...variables,
-      ledger: "simulated" as const,
+      ledger: "evm-fabric" as const,
       band: "10 entries",
     };
 
@@ -6036,14 +5983,11 @@ describe("The runner and the reporter", () => {
     expect(readRegistry(reportDir).map((entry) => entry.cell)).toEqual([cell]);
   });
 
-  test("the reporter of the package builds the scenario of every run through the factory it is given: a cell named after the node runs on the scenario the factory builds, and its report closes with the node", async () => {
+  test("the reporter of the package builds the scenario of every run through the factory it is given: a cell named after evm-evm runs on the scenario the factory builds, and its report carries the evm-evm prefix", async () => {
     const reportDir = scratchDirectory("seam");
-    const cell = aCell({ contracts: 1, holdersPerContract: 4 }, "node");
+    const cell = aCell({ contracts: 1, holdersPerContract: 4 }, "evm-evm");
     const name = cellName(cell);
     let built = 0;
-    // A builder of the test that builds the scenario of the simulated pair
-    // for a cell named after the node: what matters here is that the
-    // reporter builds through the factory it was given, not what it builds.
     const standIn: EvalScenarioFactory = (variables) => {
       built += 1;
       const { ledger: _ledger, ...ofThePair } = variables;
@@ -6058,10 +6002,10 @@ describe("The runner and the reporter", () => {
       scenarioFactory: standIn,
     });
 
-    expect(name).toMatch(/-node$/);
+    expect(name.startsWith("evm-evm-")).toBe(true);
     expect(built).toBe(1);
     expect(result?.reportPath).toBe(path.join(reportDir, `${name}.json`));
-    expect(result?.variables.ledger).toBe("node");
+    expect(result?.variables.ledger).toBe("evm-evm");
     expect(result !== undefined && "band" in result.variables).toBe(false);
     expect(readdirSync(reportDir).sort()).toEqual([
       `${name}.json`,
@@ -6071,7 +6015,7 @@ describe("The runner and the reporter", () => {
     ]);
     expect(readRegistry(reportDir)[0]).toMatchObject({
       cell: name,
-      ledger: "node",
+      ledger: "evm-evm",
       manifest: `${name}.manifest.json`,
     });
   });
@@ -6079,15 +6023,15 @@ describe("The runner and the reporter", () => {
 
 // ---- A cell of the campaign, end to end -------------------------------------
 
-/** A small cell of the tests: one token of ten holders under the committee of the campaign. */
-const SMALLEST = aCell({ contracts: 1, holdersPerContract: 10 });
+/** A small cell of the tests: one token of ten holders under the committee of the campaign on Docker Anvil (evm-evm). */
+const SMALLEST = aCell({ contracts: 1, holdersPerContract: 10 }, "evm-evm");
 
 /** The name of that cell. */
 const SMALLEST_NAME = cellName(SMALLEST);
 
-/** An experiment of the tests that holds that cell alone, on the simulated pair. */
+/** An experiment of the tests that holds that cell alone, on EVM–EVM. */
 const ONE_CELL = definitionOf(9, "One cell of the test", [
-  { contracts: 1, holdersPerContract: 10, ledgers: ["simulated"] },
+  { contracts: 1, holdersPerContract: 10, ledgers: ["evm-evm"] },
 ]);
 
 /** What a script printed and how it ended. */
@@ -6127,7 +6071,7 @@ function runScript(
   });
 }
 
-describe("A cell of the campaign, end to end", () => {
+describeIfDocker("A cell of the campaign, end to end", () => {
   test("a small cell runs through the reporter and leaves its report, the log of its runs, its manifest, its line in the registry and the state of its experiment", async () => {
     const reportDir = scratchDirectory("campaign");
     const lines: string[] = [];
@@ -6137,11 +6081,10 @@ describe("A cell of the campaign, end to end", () => {
       reportDir,
       only: SMALLEST_NAME,
       log: (line) => lines.push(line),
-      // However busy the machine is while the test runs, no run is noted.
       maxLoad: Number.POSITIVE_INFINITY,
     });
 
-    expect(SMALLEST_NAME).toBe("besu-to-fabric-token-H10-K0-C1-N4-Q3");
+    expect(SMALLEST_NAME).toBe("evm-evm-token-H10-K0-C1-N4-Q3");
     expect(readdirSync(reportDir).sort()).toEqual([
       `${SMALLEST_NAME}.json`,
       `${SMALLEST_NAME}.manifest.json`,
@@ -6153,7 +6096,7 @@ describe("A cell of the campaign, end to end", () => {
     expect(report.ran).toEqual([
       expect.objectContaining({
         cell: SMALLEST_NAME,
-        ledger: "simulated",
+        ledger: "evm-evm",
         status: "done",
         runs: CAMPAIGN.runs,
         error: null,
@@ -6170,7 +6113,7 @@ describe("A cell of the campaign, end to end", () => {
       pending: 0,
     });
     expect(lines).toEqual([
-      `${SMALLEST_NAME}: probing (simulated, 10 entries)`,
+      `${SMALLEST_NAME}: probing (evm-evm, 10 entries)`,
       expect.stringMatching(
         new RegExp(
           `^${SMALLEST_NAME}: a run takes [\\d.]+ s; ${CAMPAIGN.runs} measured runs$`,
@@ -6240,12 +6183,10 @@ describe("A cell of the campaign, end to end", () => {
       runs: CAMPAIGN.runs,
       warmups: CAMPAIGN.warmups,
       seed: CAMPAIGN.seed,
-      ledger: "simulated",
+      ledger: "evm-evm",
     });
-    // The band is not a variable of the reporter: it stays out of the
-    // report, of the manifest and of the registry.
     expect("band" in manifest.variables).toBe(false);
-    expect(manifest.ledger).toBe("simulated");
+    expect(manifest.ledger).toBe("evm-evm");
     expect(manifest.order).toEqual(cellReport.meta.order);
     expect(manifest.software.commit).toBe(headOfRepository());
     expect(manifest.runs.map((run) => run.name)).toEqual(
@@ -6285,7 +6226,7 @@ describe("A cell of the campaign, end to end", () => {
       cell: SMALLEST_NAME,
       direction: "besu-to-fabric",
       asset: "token",
-      ledger: "simulated",
+      ledger: "evm-evm",
       level: "packed",
       variables: { runs: CAMPAIGN.runs, warmups: CAMPAIGN.warmups },
       report: `${SMALLEST_NAME}.json`,
@@ -6351,7 +6292,7 @@ describe("A cell of the campaign, end to end", () => {
     expect(tables.cells).toEqual([
       expect.objectContaining({
         cell: SMALLEST_NAME,
-        ledger: "simulated",
+        ledger: "evm-evm",
         runs: CAMPAIGN.runs,
       }),
     ]);
@@ -6359,9 +6300,6 @@ describe("A cell of the campaign, end to end", () => {
       readTable(path.join(tables.directory, RUNS_TABLE)).rows,
     ).toHaveLength(CAMPAIGN.runs);
 
-    // An invocation over a cell that is done runs nothing, and the
-    // registry keeps its one line. A sweep that is done is not taken up
-    // again: its journal is as it was.
     const again = await runChunk({
       experiment: ONE_CELL,
       reportDir,
@@ -6371,12 +6309,10 @@ describe("A cell of the campaign, end to end", () => {
     expect(again.suspended).toEqual([]);
     expect(readRegistry(reportDir)).toHaveLength(1);
     expect(readSweepJournal(journalFile)).toEqual(journal);
-  });
+  }, 180_000);
 
   test("the scripts run from the command line: the runner without its experiment says how it is called and exits with 2; with it, it runs the first cell of the experiment; the tables follow, and a filter nothing matches is an error", async () => {
-    // The first cell of the first experiment on the simulated pair, the
-    // cheapest of the grid as it stands.
-    const [first] = selectCells(experimentOf(1), { ledger: "simulated" });
+    const [first] = selectCells(experimentOf(1), { ledger: "evm-evm" });
     const name = cellName(first as CampaignCellVariables);
     const reportDir = scratchDirectory("scripts");
 
@@ -6386,7 +6322,7 @@ describe("A cell of the campaign, end to end", () => {
         "--experiment",
         "1",
         "--ledger",
-        "simulated",
+        "evm-evm",
         "--report-dir",
         reportDir,
         "--only",
@@ -6399,9 +6335,9 @@ describe("A cell of the campaign, end to end", () => {
     );
     expect(usage.stderr).toContain("--experiment is required");
     expect(run.status).toBe(0);
-    expect(run.stderr).toContain(`${name}: probing (simulated, `);
+    expect(run.stderr).toContain(`${name}: probing (evm-evm, `);
     expect(run.stdout).toContain(
-      `| ${name} | ${first?.band} | simulated | ${first?.migrationGranularity ?? "packed"} | done | ${CAMPAIGN.runs} | `,
+      `| ${name} | ${first?.band} | evm-evm | ${first?.migrationGranularity ?? "packed"} | done | ${CAMPAIGN.runs} | `,
     );
     expect(run.stdout).toMatch(
       new RegExp(
@@ -6426,7 +6362,7 @@ describe("A cell of the campaign, end to end", () => {
     // The cell ran without a fault: the exit table holds its header alone.
     expect(tables.stdout).toContain("| exit.csv | 0 |");
     expect(tables.stdout).toContain(
-      `| ${name} | simulated | ${CAMPAIGN.runs} | `,
+      `| ${name} | evm-evm | ${CAMPAIGN.runs} | `,
     );
     expect(
       readdirSync(path.join(reportDir, CSV_DIRECTORY_NAME)).sort(),

@@ -1,11 +1,12 @@
 """Paper-direct derived CSV tables emitted under ``figures/data/`` alongside
 the twelve frame panels:
 
-* ``cost-g-shapes-node.csv``            - per-shape sub-phase latency on EVM-EVM
+* ``cost-g-shapes-evm-evm.csv``         - per-shape sub-phase latency on EVM–EVM
 * ``cost-h-baseline-gas.csv``           - baseline gas per entry (store + native ERC-20)
 * ``cost-i-committee-extrapolation.csv`` - linear + quadratic committee extrapolation to 512
 * ``cost-j-batch-callers.csv``          - batch-size, packed-batching & multi-caller sweeps
 * ``cost-k-multiprocess.csv``           - multi-process vs in-process latency, IPC & RSS
+* ``cost-l-four-pairs.csv``             - 4-pair oracle comparison (EVM–EVM, EVM–Fabric, Fabric–EVM, Fabric–Fabric)
 """
 
 from __future__ import annotations
@@ -98,7 +99,7 @@ def _fit_curve_exact(points: Sequence[tuple[int, float]]) -> tuple[float, float,
 
 def _write_shapes_and_baseline(runs_primary: io.Table, data_dir: Path) -> list[Path]:
     written: list[Path] = []
-    node_runs = io.select(runs_primary, ledger="node", committee=(4, 3))
+    node_runs = io.select(runs_primary, ledger="evm-evm", committee=(4, 3))
     if not len(node_runs):
         return written
     ent = io.entries(node_runs)
@@ -109,9 +110,9 @@ def _write_shapes_and_baseline(runs_primary: io.Table, data_dir: Path) -> list[P
         else np.full(len(node_runs), np.nan)
     )
     active_bands = _active_phases(node_runs)[:-1]
-    # 1. cost-g-shapes-node.csv across multi-shape sizes (1000, 3000, 10000).
+    # 1. cost-g-shapes-evm-evm.csv across multi-shape sizes (1000, 10000).
     shape_rows: list[list[object]] = []
-    for target_entries in (1000.0, 3000.0, 10000.0):
+    for target_entries in (1000.0, 10000.0):
         at_size = node_runs.take(np.flatnonzero(ent == target_entries))
         if not len(at_size):
             continue
@@ -137,7 +138,7 @@ def _write_shapes_and_baseline(runs_primary: io.Table, data_dir: Path) -> list[P
                     continue
                 total_cv = _variation(total_vals)
                 head = [
-                    "node",
+                    "evm-evm",
                     lvl,
                     repr(float(target_entries)),
                     str(c_int),
@@ -181,7 +182,7 @@ def _write_shapes_and_baseline(runs_primary: io.Table, data_dir: Path) -> list[P
                     finite_count = int(np.isfinite(b_vals).sum())
                     shape_rows.append(
                         [
-                            "node",
+                            "evm-evm",
                             "baseline",
                             repr(float(target_entries)),
                             str(c_int),
@@ -197,7 +198,7 @@ def _write_shapes_and_baseline(runs_primary: io.Table, data_dir: Path) -> list[P
                         ]
                     )
     if shape_rows:
-        p_g = data_dir / "cost-g-shapes-node.csv"
+        p_g = data_dir / "cost-g-shapes-evm-evm.csv"
         _write_csv(
             p_g,
             (
@@ -284,7 +285,7 @@ def _write_committee_extrapolation(data_dir: Path) -> list[Path]:
     with cost_e.open(newline="", encoding="utf-8") as handle:
         rows = [r for r in csv.DictReader(handle) if r.get("series") == "total"]
     out_rows: list[list[object]] = []
-    for ledger in ("simulated", "node"):
+    for ledger in style.LEDGER_ORDER:
         points = sorted(
             (int(float(r["committeeSize"])), float(r["ms"]))
             for r in rows
@@ -448,7 +449,7 @@ def _write_batch_and_multiprocess(runs_all: io.Table, data_dir: Path) -> list[Pa
                             _cell(tot_stat.cv),
                         ]
                     )
-                if ledger == "node" and grp.has("targetGasTotal"):
+                if ledger in style.EVM_TARGET_LEDGERS and grp.has("targetGasTotal"):
                     per_entry_tot = grp.numbers("targetGasTotal") / size
                     g_tot = io.stats(per_entry_tot)
                     tx_cnt = io.median(grp.numbers("targetTxCount")) if grp.has("targetTxCount") else None
@@ -463,6 +464,7 @@ def _write_batch_and_multiprocess(runs_all: io.Table, data_dir: Path) -> list[Pa
                         gas_per_tx = (eh * size / stage_txs) if eband.key == "stage" else None
                         k_rows.append(
                             [
+                                ledger,
                                 lvl,
                                 repr(float(size)),
                                 bs_val,
@@ -483,6 +485,7 @@ def _write_batch_and_multiprocess(runs_all: io.Table, data_dir: Path) -> list[Pa
                     if g_tot is not None:
                         k_rows.append(
                             [
+                                ledger,
                                 lvl,
                                 repr(float(size)),
                                 bs_val,
@@ -500,7 +503,7 @@ def _write_batch_and_multiprocess(runs_all: io.Table, data_dir: Path) -> list[Pa
                                 "yes",
                             ]
                         )
-            # Record non-fitting node batch sizes (F7 / Part B, item 7).
+            # Record non-fitting EVM batch sizes (F7 / Part B, item 7).
             for non_fit_lvl, bad_bs, why in (
                 ("packed", 256, "no:exceeds-eip-7825-and-block-gas-limit"),
                 ("packed", 1024, "no:exceeds-eip-7825-and-block-gas-limit"),
@@ -509,7 +512,7 @@ def _write_batch_and_multiprocess(runs_all: io.Table, data_dir: Path) -> list[Pa
                 ("packed-digest", 1024, "no:exceeds-eip-7825-tx-gas-cap"),
             ):
                 k_rows.append(
-                    [non_fit_lvl, "1000.0", bad_bs, "1", 0, 0, "stage", "", "", "", "", "", math.ceil(1000 / bad_bs), "", why]
+                    ["evm-evm", non_fit_lvl, "1000.0", bad_bs, "1", 0, 0, "stage", "", "", "", "", "", math.ceil(1000 / bad_bs), "", why]
                 )
             if j_rows:
                 p_j = data_dir / "cost-j-batching-latency.csv"
@@ -524,6 +527,7 @@ def _write_batch_and_multiprocess(runs_all: io.Table, data_dir: Path) -> list[Pa
                 _write_csv(
                     p_k,
                     (
+                        "ledger",
                         "level",
                         "entries",
                         "batchSize",
@@ -602,8 +606,80 @@ def _write_batch_and_multiprocess(runs_all: io.Table, data_dir: Path) -> list[Pa
     return written
 
 
+def _write_four_pairs(runs_primary: io.Table, data_dir: Path) -> list[Path]:
+    """Emits ``cost-l-four-pairs.csv`` summarizing the 4-pair oracle comparison without pooling pairs."""
+    oracle = io.select(runs_primary, asset="oracle")
+    if not len(oracle):
+        return []
+    ledgers = oracle.texts("ledger") if oracle.has("ledger") else np.full(len(oracle), "")
+    lvls = io.levels(oracle)
+    ent = io.entries(oracle)
+    out_rows: list[list[object]] = []
+    for (ledger, lvl, size), idxs in io.groups(
+        oracle, {"ledger": ledgers, "level": lvls, "entries": ent}
+    ):
+        if not math.isfinite(size) or size <= 0:
+            continue
+        grp = oracle.take(idxs)
+        t_stat = io.stats(grp.numbers("totalMs"))
+        if t_stat is None:
+            continue
+        tx_cnt = io.median(grp.numbers("targetTxCount")) if grp.has("targetTxCount") else None
+        byt = io.median(grp.numbers("targetWrittenBytes")) if grp.has("targetWrittenBytes") else None
+        gas = (
+            io.median(grp.numbers("targetGasTotal"))
+            if ledger in style.EVM_TARGET_LEDGERS and grp.has("targetGasTotal")
+            else None
+        )
+        out_rows.append(
+            [
+                ledger,
+                lvl,
+                repr(float(size)),
+                io.cell_count(grp),
+                len(grp),
+                _cell(t_stat.median),
+                _cell(t_stat.low),
+                _cell(t_stat.high),
+                _cell(t_stat.cv),
+                _cell(tx_cnt),
+                _cell(byt),
+                _cell(gas),
+            ]
+        )
+    if not out_rows:
+        return []
+    out_rows.sort(
+        key=lambda r: (
+            style.LEDGER_ORDER.index(str(r[0])) if str(r[0]) in style.LEDGER_ORDER else 99,
+            style.LEVEL_ORDER.index(str(r[1])) if str(r[1]) in style.LEVEL_ORDER else 99,
+            float(str(r[2])),
+        )
+    )
+    p_l = data_dir / "cost-l-four-pairs.csv"
+    _write_csv(
+        p_l,
+        (
+            "ledger",
+            "level",
+            "entries",
+            "blocks",
+            "runs",
+            "totalMs",
+            "low",
+            "high",
+            "cv",
+            "targetTxCount",
+            "targetWrittenBytes",
+            "targetGasTotal",
+        ),
+        out_rows,
+    )
+    return [p_l]
+
+
 def write_derived_tables(tables: io.Tables, data_dir: Path) -> list[Path]:
-    """Emits cost-g..cost-k derived CSVs under ``figures/data/`` when source data exists."""
+    """Emits cost-g..cost-l derived CSVs under ``figures/data/`` when source data exists."""
     if tables.runs is None:
         return []
     written: list[Path] = []
@@ -612,4 +688,5 @@ def write_derived_tables(tables: io.Tables, data_dir: Path) -> list[Path]:
     written.extend(_write_shapes_and_baseline(primary, data_dir))
     written.extend(_write_committee_extrapolation(data_dir))
     written.extend(_write_batch_and_multiprocess(all_measured, data_dir))
+    written.extend(_write_four_pairs(primary, data_dir))
     return written

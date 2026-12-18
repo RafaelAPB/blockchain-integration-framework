@@ -438,7 +438,7 @@ def select(table: Table, **conditions: object) -> Table:
     one value, a tuple of them (any one), or ``EMPTY`` for an empty field. A
     variable left out is left free.
 
-        select(runs, ledger="node", level="digest", committee=(4, 3), fault=EMPTY)
+        select(runs, ledger="evm-evm", level="digest", committee=(4, 3), fault=EMPTY)
     """
     mask = np.ones(len(table), dtype=bool)
     for name, value in conditions.items():

@@ -54,7 +54,7 @@ export function evalCellTitle(vars: EvalEnvVariables): string {
       : "ASSET=oracle";
   const granularity = evalGranularityOf(vars);
   const level = granularity === "packed" ? "" : ` GRANULARITY=${granularity}`;
-  const ledger = vars.ledger === "node" ? " LEDGER=node" : "";
+  const ledger = vars.ledger !== undefined ? ` LEDGER=${vars.ledger}` : "";
   return `${vars.direction} (${asset} KEYS=${vars.keys} CONTRACTS=${vars.contracts} N=${vars.committeeSize} QUORUM=${vars.quorumSize} RUNS=${vars.runs}${level}${ledger})`;
 }
 

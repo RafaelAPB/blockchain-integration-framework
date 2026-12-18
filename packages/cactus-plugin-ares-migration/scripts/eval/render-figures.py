@@ -17,12 +17,12 @@ panel shows, from how many blocks and runs, and what was skipped.
 
 ``frame-cost`` (six panels)
     What a migration costs: (a) the latency of each phase stacked against the
-    number of entries, on the simulated pair; (b) the same on the local node,
-    with the baseline of the single operator; (c) the entries per second
-    against the entries, on both ledgers; (d) the gas per entry on the local
-    node by entry point and by level, with its cost in USD; (e) the latency
-    against the size of the committee, in total and per member; (f) the
-    fixed cost and the cost per member of each phase, with their intervals.
+    number of entries, on EVM–Fabric; (b) the same on EVM–EVM, with the
+    baseline of the single operator; (c) the entries per second against the
+    entries, by ledger pair and level; (d) the gas per entry on EVM–EVM by
+    entry point and by level, with its cost in ETH; (e) the latency against
+    the size of the committee, in total and per member; (f) the fixed cost and
+    the cost per member of each phase, with their intervals.
 ``frame-exit`` (three panels)
     What a run does when a member is at fault: (a) the time of the verifier,
     at verification and at blame; (b) the size of the views, of the proofs
@@ -216,6 +216,8 @@ def write_index(
         "# Figures of the evaluation",
         "",
         f"The frames are drawn from the tables under `{report_dir / io.CSV_DIRECTORY}`.",
+        "",
+        style.LEDGER_TESTBEDS_NOTE,
         "",
         cell_line(tables),
         "",

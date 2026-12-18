@@ -99,9 +99,9 @@ const LATER = "[2026-12-05T12:00:00.000Z] ";
 /** An hour, in milliseconds. */
 const HOUR = 3_600_000;
 
-/** The cells of an experiment on the simulated pair. */
+/** The cells of an experiment on EVM–EVM (present in all 4 experiments). */
 function onSimulated(experiment: number): readonly CampaignCellVariables[] {
-  return selectCells(experimentOf(experiment), { ledger: "simulated" });
+  return selectCells(experimentOf(experiment), { ledger: "evm-evm" });
 }
 
 /** Reads a file of JSON. */
@@ -127,7 +127,7 @@ function commandOf(fake: FakePackage, experiment: number): string {
     ...chunkArguments({
       experiment,
       chunkMinutes: 10,
-      ledger: "simulated",
+      ledger: "evm-evm",
       only: undefined,
       reportDir: fake.reportDir,
     }),
@@ -136,11 +136,11 @@ function commandOf(fake: FakePackage, experiment: number): string {
 
 /** The first line of the log of an invocation, for the options the tests give by default. */
 function beginsWith(fake: FakePackage, budget: string): string {
-  return `${STAMP}the invocation begins with: run --experiment 4 --ledger simulated --chunk-minutes 10 --report-dir ${fake.reportDir}; ${budget}`;
+  return `${STAMP}the invocation begins with: run --experiment 4 --ledger evm-evm --chunk-minutes 10 --report-dir ${fake.reportDir}; ${budget}`;
 }
 
 /**
- * Runs the campaign on the fake package, on the simulated pair, with a clock
+ * Runs the campaign on the fake package, on EVM–EVM, with a clock
  * that stands still and began at T0.
  */
 function run(
@@ -154,7 +154,7 @@ function run(
     chunkMinutes: undefined,
     maxHours: undefined,
     beganAt: T0,
-    ledger: "simulated",
+    ledger: "evm-evm",
     only: undefined,
     launch: fake.launch,
     now: STILL,
@@ -248,11 +248,11 @@ describe("The campaign", () => {
       expect(experimentsAskedFor(COMMITTEE)).toEqual([COMMITTEE]);
     });
 
-    it("the smallest cell is the one whose run does the least work on the simulated pair, without a fault", () => {
+    it("the smallest cell is the one whose run does the least work on EVM–EVM, without a fault", () => {
       const candidates = [1, 2, 3, 4]
         .flatMap((number) => experimentOf(number).cells)
         .filter(
-          (cell) => cell.ledger === "simulated" && cell.fault === undefined,
+          (cell) => cell.ledger === "evm-evm" && cell.fault === undefined,
         );
       const least = Math.min(...candidates.map(workUnitsOf));
       const first = candidates.find((cell) => workUnitsOf(cell) === least);
@@ -272,7 +272,7 @@ describe("The campaign", () => {
         chunkArguments({
           experiment: ORACLE,
           chunkMinutes: 30,
-          ledger: "node",
+          ledger: "evm-evm",
           only: "digest",
           reportDir: "/tmp/reports",
         }),
@@ -282,7 +282,7 @@ describe("The campaign", () => {
         "--chunk-minutes",
         "30",
         "--ledger",
-        "node",
+        "evm-evm",
         "--only",
         "digest",
         "--report-dir",
@@ -316,7 +316,7 @@ describe("The campaign", () => {
         args: chunkArguments({
           experiment: ORACLE,
           chunkMinutes: 10,
-          ledger: "simulated",
+          ledger: "evm-fabric",
           only: "zzz-no-such-cell",
           reportDir,
         }),
@@ -336,11 +336,7 @@ describe("The campaign", () => {
 
   describe("asks of each experiment what its selection holds, and of none what it does not", () => {
     it("the selection is the runner's reading of the grid, the experiments in their order", () => {
-      const selections = selectionsAskedFor(
-        [ORACLE, 1],
-        "simulated",
-        undefined,
-      );
+      const selections = selectionsAskedFor([ORACLE, 1], "evm-evm", undefined);
 
       expect(selections.map((selection) => selection.experiment)).toEqual([
         1,
@@ -357,21 +353,21 @@ describe("The campaign", () => {
       const selections = selectionsAskedFor([1, 2, 3, 4], undefined, "K1000");
 
       expect(selections.map((selection) => selection.cells.length)).toEqual([
-        0, 0, 0, 6,
+        0, 0, 0, 12,
       ]);
       expect(
         selections[3]?.cells.every((cell) => cellName(cell).includes("K1000")),
       ).toBe(true);
     });
 
-    it("an experiment a cell of which is on the local node asks for forge and anvil", () => {
+    it("an experiment a cell of which uses an EVM ledger asks for forge and anvil", () => {
       expect(
         selectsTheLocalNode(
-          selectionsAskedFor([ORACLE], "simulated", undefined),
+          selectionsAskedFor([ORACLE], "fabric-fabric", undefined),
         ),
       ).toBe(false);
       expect(
-        selectsTheLocalNode(selectionsAskedFor([ORACLE], "node", undefined)),
+        selectsTheLocalNode(selectionsAskedFor([ORACLE], "evm-evm", undefined)),
       ).toBe(true);
       expect(
         selectsTheLocalNode(
@@ -385,7 +381,7 @@ describe("The campaign", () => {
       ).toBe(true);
       expect(
         selectsTheLocalNode(
-          selectionsAskedFor([1, 2, 3, 4], "simulated", "K1000"),
+          selectionsAskedFor([1, 2, 3, 4], "fabric-fabric", "K1000"),
         ),
       ).toBe(false);
     });
@@ -393,7 +389,7 @@ describe("The campaign", () => {
     it("with several experiments asked for and a text that holds for one, that one alone gets chunks; the others are shown with no cell", async () => {
       const fake = makeFakePackage("campaign-one-of-four");
       const k1000 = selectCells(experimentOf(ORACLE), { only: "K1000" });
-      expect(k1000).toHaveLength(6);
+      expect(k1000).toHaveLength(12);
       fake.plan({ records: fakeRecords(k1000, "done") });
 
       const outcome = await run(fake, {
@@ -426,10 +422,10 @@ describe("The campaign", () => {
         [1, 0, true, 0],
         [2, 0, true, 0],
         [3, 0, true, 0],
-        [4, 6, true, 1],
+        [4, 12, true, 1],
       ]);
       expect(outcome.table.split("\n")[0]).toBe(
-        "4 of 4 experiments settled; 6 of 6 cells done, 0 failed, 0 remaining; 1 chunk in this invocation, 0.0 s.",
+        "4 of 4 experiments settled; 12 of 12 cells done, 0 failed, 0 remaining; 1 chunk in this invocation, 0.0 s.",
       );
     });
 
@@ -473,7 +469,7 @@ describe("The campaign", () => {
       fake.plan({});
 
       await expect(run(fake, { only: "zzz-no-such-cell" })).rejects.toThrow(
-        `no cell of experiment ${String(ORACLE)} is selected by --only zzz-no-such-cell and --ledger simulated`,
+        `no cell of experiment ${String(ORACLE)} is selected by --only zzz-no-such-cell and --ledger evm-evm`,
       );
     });
   });
@@ -579,7 +575,9 @@ describe("The campaign", () => {
     });
 
     it("counts the selected cells alone", () => {
-      const onTheNode = selectCells(experimentOf(ORACLE), { ledger: "node" });
+      const onTheNode = selectCells(experimentOf(ORACLE), {
+        ledger: "evm-fabric",
+      });
       expect(
         counts(
           stateWith(...fakeRecords(onTheNode, "done")),
@@ -681,7 +679,7 @@ describe("The campaign", () => {
       fake.plan(
         {
           records: fakeRecords(onSimulated(ORACLE).slice(0, 1), "done"),
-          err: ["a: probing (simulated, 1,000 entries)"],
+          err: ["a: probing (evm-fabric, 1,000 entries)"],
         },
         {
           records: fakeRecords(onSimulated(ORACLE).slice(1), "done"),
@@ -704,7 +702,7 @@ describe("The campaign", () => {
       const asked = chunkArguments({
         experiment: ORACLE,
         chunkMinutes: 10,
-        ledger: "simulated",
+        ledger: "evm-evm",
         only: undefined,
         reportDir: fake.reportDir,
       });
@@ -1624,11 +1622,11 @@ describe("The campaign", () => {
         experiments: [ORACLE, COMMITTEE],
         chunkMinutes: 30,
         maxHours: 2,
-        only: "K1000-C1-N4-Q3-digest",
+        only: "K1000-C10-N4-Q3-digest",
       });
 
       expect(readLines(outcome.logFile)[0]).toBe(
-        `${STAMP}the invocation begins with: run --experiment 2,4 --ledger simulated --chunk-minutes 30 --only K1000-C1-N4-Q3-digest --report-dir ${fake.reportDir}; a budget of 2 h`,
+        `${STAMP}the invocation begins with: run --experiment 2,4 --ledger evm-evm --chunk-minutes 30 --only K1000-C10-N4-Q3-digest --report-dir ${fake.reportDir}; a budget of 2 h`,
       );
     });
 
@@ -1815,7 +1813,7 @@ describe("The campaign", () => {
       );
       fake.plan({ records: fakeRecords(digest, "done") });
 
-      const outcome = await run(fake, { only: "K1000-C1-N4-Q3-digest" });
+      const outcome = await run(fake, { only: "K1000-C10-N4-Q3-digest" });
 
       expect(outcome.code).toBe(0);
       expect(digest).toHaveLength(1);
@@ -1823,8 +1821,8 @@ describe("The campaign", () => {
         chunkArguments({
           experiment: ORACLE,
           chunkMinutes: 10,
-          ledger: "simulated",
-          only: "K1000-C1-N4-Q3-digest",
+          ledger: "evm-evm",
+          only: "K1000-C10-N4-Q3-digest",
           reportDir: fake.reportDir,
         }),
       );
@@ -1858,11 +1856,11 @@ describe("The campaign", () => {
         records: records.map((record) => ({ ...record, durationMs: 900 })),
       });
 
-      const outcome = await run(fake, { remeasure: "K1000-C1-N4-Q3" });
+      const outcome = await run(fake, { remeasure: "K1000-C10-N4-Q3" });
 
       expect(outcome.code).toBe(0);
       expect(fake.runnerCalls().map((call) => call.argv)).toEqual([
-        expect.arrayContaining(["--remeasure", "K1000-C1-N4-Q3"]),
+        expect.arrayContaining(["--remeasure", "K1000-C10-N4-Q3"]),
       ]);
     });
 
@@ -1884,7 +1882,7 @@ describe("The campaign", () => {
         { records: fakeRecords(cells.slice(0, 1), "done") },
         { records: fakeRecords(cells.slice(1), "done") },
       );
-      const options = { remeasure: "K1000-C1-N4-Q3", maxHours: 1 };
+      const options = { remeasure: "K1000-C10-N4-Q3", maxHours: 1 };
       let now = T0;
 
       const first = await run(fake, {
@@ -1954,7 +1952,7 @@ describe("The campaign", () => {
       );
 
       const outcome = await run(fake, {
-        remeasure: "K1000-C1-N4-Q3",
+        remeasure: "K1000-C10-N4-Q3",
         maxLoad: 2,
       });
 
@@ -1963,14 +1961,14 @@ describe("The campaign", () => {
         chunkArguments({
           experiment: ORACLE,
           chunkMinutes: 10,
-          ledger: "simulated",
+          ledger: "evm-evm",
           only: undefined,
           remeasure,
           maxLoad: 2,
           reportDir: fake.reportDir,
         });
       expect(fake.runnerCalls().map((call) => call.argv)).toEqual([
-        asked("K1000-C1-N4-Q3"),
+        asked("K1000-C10-N4-Q3"),
         asked(undefined),
       ]);
       // The flags are on the command line of the runner as it reads them.
@@ -2010,7 +2008,7 @@ describe("The campaign", () => {
 
       const outcome = await run(fake, {
         experiments: [COMMITTEE, ORACLE],
-        remeasure: "K1000-C1-N4-Q3",
+        remeasure: "K1000-C10-N4-Q3",
       });
 
       expect(outcome.code).toBe(0);

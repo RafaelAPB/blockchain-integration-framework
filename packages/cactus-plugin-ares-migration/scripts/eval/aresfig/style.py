@@ -19,11 +19,9 @@ One rule holds in every frame.
   drawn by phases, the bands
   are the phases and the level of a stack is told by a strip of its colour
   under the stack.
-* A ledger is told by its line style: the simulated pair draws a solid line
-  and the local node a dashed one, a little thicker, that a dash reads as a
-  dash at the size of the paper. Where a ledger is the series of a panel
-  on its own, it takes a colour: the deep purple for the simulated pair, the
-  gold for the local node.
+* A ledger pair is told by its line style: EVM–Fabric draws a solid line,
+  EVM–EVM a dashed line, Fabric–EVM a dash-dot line, and Fabric–Fabric a
+  dotted line. A figure never pools two ledger pairs.
 * A phase has one colour in every frame, and an entry point of the escrow
   takes the colour of the phase that times its calls: staging, approvals and
   commit read alike in a latency and in a gas. Red marks a limit and what is
@@ -212,9 +210,22 @@ LEVEL_LABEL = {
 # entry is differs from one to the other, a balance from a record.
 ASSET_LABEL = {"token": "migration tokens", "oracle": "SATP oracle"}
 
-# The ledgers in the order the runner takes them.
-LEDGER_ORDER = ("simulated", "node")
-LEDGER_LABEL = {"simulated": "EVM–Fabric", "node": "EVM–EVM"}
+# The four real ledger pairs in canonical order, and their fixed display labels.
+# EVM = Foundry anvil 1.5.1 in Docker; Fabric = FabricTestLedgerV1 v2.1.0 (Fabric 2.5.6, LevelDB).
+LEDGER_ORDER = ("evm-evm", "evm-fabric", "fabric-evm", "fabric-fabric")
+LEDGER_LABEL = {
+    "evm-evm": "EVM–EVM",
+    "evm-fabric": "EVM–Fabric",
+    "fabric-evm": "Fabric–EVM",
+    "fabric-fabric": "Fabric–Fabric",
+}
+EVM_TARGET_LEDGERS = ("evm-evm", "fabric-evm")
+LEDGER_TESTBEDS_NOTE = (
+    "Ledger testbeds: EVM = Foundry anvil 1.5.1 in Docker "
+    "(ghcr.io/foundry-rs/foundry:v1.5.1@sha256:3a70bfa9bd2c732a767bb60d12c8770b40e8f9b6cca28efc4b12b1be81c7f28e); "
+    "Fabric = FabricTestLedgerV1 v2.1.0 "
+    "(ghcr.io/hyperledger-cacti/cactus-fabric2-all-in-one:v2.1.0, Hyperledger Fabric 2.5.6, LevelDB)."
+)
 
 # The violations of the exit experiment by their id in the catalogue, in the
 # order of the catalogue (experiments.ts). The rows of the exit panel follow
@@ -266,8 +277,8 @@ class Palette(NamedTuple):
     # A ledger is told by the style and the width of its line, never by a
     # colour: the colours of the palette belong to the levels.
     ledger_lines: dict[str, str]
-    # The width of the line of a ledger, in points: the dashes of the local
-    # node are wider than the solid line of the simulated pair.
+    # The width of the line of a ledger pair, in points: dashed/dotted styles
+    # are slightly wider than the solid line so every pair reads distinctly.
     ledger_widths: dict[str, float]
     # The single-operator baseline: grey, a line of its own, square markers.
     baseline: Band
@@ -282,8 +293,18 @@ PALETTE = Palette(
         "packed-digest": MAUVE,
     },
     level_markers={"full": "d", "packed": "o", "digest": "s", "packed-digest": "^"},
-    ledger_lines={"simulated": "-", "node": "--"},
-    ledger_widths={"simulated": 1.3, "node": 1.7},
+    ledger_lines={
+        "evm-evm": "--",
+        "evm-fabric": "-",
+        "fabric-evm": "-.",
+        "fabric-fabric": ":",
+    },
+    ledger_widths={
+        "evm-evm": 1.7,
+        "evm-fabric": 1.3,
+        "fabric-evm": 1.5,
+        "fabric-fabric": 1.6,
+    },
     baseline=Band(
         "baseline",
         "single operator on EVM–EVM (baseline)",

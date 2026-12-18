@@ -1011,7 +1011,7 @@ describe("The factory of a cell on a local node: what it asks of the builder of 
   });
 
   test("a minute for the receipt of a transaction, where the builder allows ten seconds on its own", async () => {
-    const variables = smallCell({ ledger: "node" });
+    const variables = smallCell({ ledger: "evm-evm" });
 
     // Over the node of the caller, the factory hands back what the builder
     // built, and stops nothing.
@@ -1035,7 +1035,7 @@ describe("The factory of a cell on a local node: what it asks of the builder of 
   });
 
   test("unless the caller names another wait for the scenario of the cell", async () => {
-    await factory(smallCell({ ledger: "node" }), {
+    await factory(smallCell({ ledger: "evm-evm" }), {
       node,
       scenario: { receiptWaitMs: 5_000, receiptPauseMs: 7 },
     });
@@ -1047,7 +1047,7 @@ describe("The factory of a cell on a local node: what it asks of the builder of 
   });
 
   test("the requests that no measured number passes through over the kept connections, and those that a reported number passes through over the global fetch, as every figure of the reports so far was", async () => {
-    await factory(smallCell({ ledger: "node" }), { node });
+    await factory(smallCell({ ledger: "evm-evm" }), { node });
     const naming = jest.requireActual<
       typeof import("./utils/eval-node-factory")
     >("./utils/eval-node-factory");
@@ -1064,7 +1064,7 @@ describe("The factory of a cell on a local node: what it asks of the builder of 
   });
 
   test("unless the caller names other transports for the scenario of the cell, and a batch for the reads of the run", async () => {
-    await factory(smallCell({ ledger: "node" }), {
+    await factory(smallCell({ ledger: "evm-evm" }), {
       node,
       scenario: { measuredTransport: "http", readBatchSize: 100 },
     });

@@ -36,7 +36,7 @@ const OPTION_OF_ANOTHER_SUBCOMMAND: readonly (readonly [
   string,
 ])[] = [
   ["setup", ["--experiment", "1"], "run, report and all"],
-  ["setup", ["--ledger", "node"], "run, report and all"],
+  ["setup", ["--ledger", "evm-evm"], "run, report and all"],
   ["setup", ["--chunk-minutes", "5"], "run and all"],
   ["setup", ["--max-hours", "5"], "run and all"],
   ["setup", ["--only", "digest"], "run, report and all"],
@@ -45,7 +45,7 @@ const OPTION_OF_ANOTHER_SUBCOMMAND: readonly (readonly [
   ["render", ["--install"], "setup and all"],
   ["render", ["--smoke"], "setup and all"],
   ["render", ["--experiment", "1"], "run, report and all"],
-  ["render", ["--ledger", "node"], "run, report and all"],
+  ["render", ["--ledger", "evm-evm"], "run, report and all"],
   ["render", ["--chunk-minutes", "5"], "run and all"],
   ["render", ["--max-hours", "5"], "run and all"],
   ["render", ["--only", "digest"], "run, report and all"],
@@ -112,7 +112,7 @@ describe("The arguments of the command", () => {
           "--experiment",
           "3",
           "--ledger",
-          "node",
+          "evm-evm",
           "--chunk-minutes",
           "30",
           "--max-hours",
@@ -127,7 +127,7 @@ describe("The arguments of the command", () => {
         command: "run",
         reportDir: "/tmp/reports",
         experiment: 3,
-        ledger: "node",
+        ledger: "evm-evm",
         chunkMinutes: 30,
         maxHours: 2.5,
         only: "digest",
@@ -156,7 +156,7 @@ describe("The arguments of the command", () => {
           "--experiment",
           "all",
           "--ledger",
-          "node",
+          "evm-evm",
           "--only",
           "digest",
           "--runs",
@@ -169,7 +169,7 @@ describe("The arguments of the command", () => {
         command: "report",
         reportDir: "/tmp/reports",
         experiment: "all",
-        ledger: "node",
+        ledger: "evm-evm",
         only: "digest",
         runs: 3,
       });
@@ -227,7 +227,7 @@ describe("The arguments of the command", () => {
         smoke: true,
         python: "/usr/bin/python3",
         experiment: "all",
-        ledger: "simulated",
+        ledger: "evm-fabric",
         chunkMinutes: 10,
         maxHours: 8,
         only: "H1-",
@@ -249,7 +249,7 @@ describe("The arguments of the command", () => {
           "--experiment",
           "all",
           "--ledger",
-          "simulated",
+          "evm-fabric",
           "--chunk-minutes",
           "10",
           "--max-hours",
@@ -277,7 +277,7 @@ describe("The arguments of the command", () => {
           "all",
           "--install",
           "--ledger",
-          "simulated",
+          "evm-fabric",
           "--report-dir",
           "/tmp/reports",
           "--python",
@@ -354,7 +354,10 @@ describe("The arguments of the command", () => {
 
     it("refuses a ledger that is not one of the campaign", () => {
       expect(reasonOf(["run", "--ledger", "cloud"])).toBe(
-        "--ledger is simulated or node, got cloud",
+        "--ledger is evm-evm, evm-fabric, fabric-evm or fabric-fabric, got cloud",
+      );
+      expect(reasonOf(["run", "--ledger", "simulated"])).toBe(
+        "--ledger is evm-evm, evm-fabric, fabric-evm or fabric-fabric, got simulated",
       );
     });
 

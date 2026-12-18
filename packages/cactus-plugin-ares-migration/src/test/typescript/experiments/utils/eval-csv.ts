@@ -797,7 +797,7 @@ export interface CsvTables {
 /** One line of an operation log as it is read: what every line carries, and the fields of its kind. */
 type LogLine = Record<string, unknown>;
 
-/** The values of the variables of a cell, in the order of the columns: the level and the ledger are written as they take effect, packed and simulated when the cell names none; the fault, the members at fault and the wait are empty for a cell without a fault, and the wait for a cell that names none. */
+/** The values of the variables of a cell, in the order of the columns: the level and the ledger pair are written as they take effect, packed and evm-fabric when the cell names none; the fault, the members at fault and the wait are empty for a cell without a fault, and the wait for a cell that names none. */
 function variableValues(variables: EvalEnvVariables): unknown[] {
   const fault = faultOfVariables(variables);
   return [
@@ -952,7 +952,7 @@ function runValues(
         )
       : "",
     run.multiprocess?.memberPeakRssBytes ?? "",
-    // A run without a baseline (every run on the simulated pair) leaves
+    // A run without a baseline (pairs other than evm-evm) leaves
     // its columns empty.
     ...besideUsd(run.baseline, BASELINE, BASELINE_COLUMNS),
     ...kinds.map((kind) =>

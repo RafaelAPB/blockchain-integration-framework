@@ -36,6 +36,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
 
+import { isDockerAvailableSync } from "../utils/docker-anvil-node";
 import {
   EvalRunResult,
   evalLedgerOf,
@@ -51,18 +52,14 @@ import {
 } from "./utils/eval-assertions";
 
 const vars = readEvalEnvVars("fabric-to-besu");
+const pair = evalLedgerOf(vars);
+const hasBaseline = pair === "evm-evm";
+const describeIfDocker = isDockerAvailableSync() ? describe : describe.skip;
 
-/** Whether the cell runs on a local node (LEDGER=node): there each run has the baseline of the single operator beside it. */
-const onNode = evalLedgerOf(vars) === "node";
-
-/** A clean run of this pair: the assertions of the oracle at its level, on a target that meters gas. */
+/** A clean run of this pair: the assertions of the oracle at its level, on an EVM target that meters gas. */
 function expectCleanRun(run: EvalRunResult): void {
   expectCommittedWithCleanPostConditions(vars, run);
-  // The baseline of the single operator is taken on a node alone.
-  expect(run.baseline !== null).toBe(onNode);
-  // Besu target: gas accounting is present, and staging and the commit were
-  // paid for. Staging is one stage per entry at packed, and one stageBatch
-  // per block of entries at digest and packed digest.
+  expect(run.baseline !== null).toBe(hasBaseline);
   expect(run.costs.targetGasTotal).not.toBeNull();
   expect(run.costs.targetGasByMethod?.storeBatch).toBeGreaterThan(0);
   expect(run.costs.targetGasByMethod?.commit).toBeGreaterThan(0);
@@ -76,7 +73,7 @@ function expectCleanRun(run: EvalRunResult): void {
   }
 }
 
-describe(`ares eval: ${evalCellTitle(vars)}`, () => {
+describeIfDocker(`ares eval: ${evalCellTitle(vars)}`, () => {
   /** The directory of the reports of the suite: a temporary one of its own. */
   let reportDir: string;
 

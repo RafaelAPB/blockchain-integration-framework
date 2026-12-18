@@ -401,12 +401,12 @@ interface Cell {
   readonly quorumSize: number;
   /** The level of the cell: the granularity of the migration. */
   readonly level: string;
-  readonly ledger: "simulated" | "node";
+  readonly ledger: "evm-fabric" | "evm-evm";
 }
 
 /** A cell of the oracle, of a thousand records and one contract, over a committee of four whose quorum is three. */
 const PACKED: Cell = {
-  cell: "besu-to-fabric-K1000-C1-N4-Q3",
+  cell: "evm-fabric-K1000-C1-N4-Q3",
   asset: "oracle",
   keys: 1000,
   contracts: 1,
@@ -414,12 +414,12 @@ const PACKED: Cell = {
   committeeSize: 4,
   quorumSize: 3,
   level: "packed",
-  ledger: "simulated",
+  ledger: "evm-fabric",
 };
 
 /** A cell of five runs alone: under six, no interval of the median reaches 95 percent. */
 const DIGEST: Cell = {
-  cell: "besu-to-fabric-token-H100-K0-C10-N4-Q3-digest",
+  cell: "evm-fabric-token-H100-K0-C10-N4-Q3-digest",
   asset: "token",
   keys: 0,
   contracts: 10,
@@ -427,12 +427,12 @@ const DIGEST: Cell = {
   committeeSize: 4,
   quorumSize: 3,
   level: "digest",
-  ledger: "simulated",
+  ledger: "evm-fabric",
 };
 
 /** A cell under a fault of the catalogue, with a bounded wait, whose runs abort. */
 const FAULT: Cell = {
-  cell: "besu-to-fabric-K1000-C1-N4-Q3-fabricated-value-F1-wait-5s",
+  cell: "evm-fabric-K1000-C1-N4-Q3-fabricated-value-F1-wait-5s",
   asset: "oracle",
   keys: 1000,
   contracts: 1,
@@ -440,12 +440,12 @@ const FAULT: Cell = {
   committeeSize: 4,
   quorumSize: 3,
   level: "packed",
-  ledger: "simulated",
+  ledger: "evm-fabric",
 };
 
-/** A cell at packed digest on the local node, where the users claim their records after the run. */
+/** A cell at packed digest on EVM–EVM, where the users claim their records after the run. */
 const CLAIMS: Cell = {
-  cell: "besu-to-fabric-K1000-C1-N4-Q3-packed-digest-node",
+  cell: "evm-evm-K1000-C1-N4-Q3-packed-digest",
   asset: "oracle",
   keys: 1000,
   contracts: 1,
@@ -453,12 +453,12 @@ const CLAIMS: Cell = {
   committeeSize: 4,
   quorumSize: 3,
   level: "packed-digest",
-  ledger: "node",
+  ledger: "evm-evm",
 };
 
-/** A cell of the token, at the full level, on the local node, over the smallest committee. */
+/** A cell of the token, at the full level, on EVM–EVM, over the smallest committee. */
 const FULL: Cell = {
-  cell: "besu-to-fabric-token-H10-K0-C1-N1-Q1-node",
+  cell: "evm-evm-token-H10-K0-C1-N1-Q1",
   asset: "token",
   keys: 0,
   contracts: 1,
@@ -466,7 +466,7 @@ const FULL: Cell = {
   committeeSize: 1,
   quorumSize: 1,
   level: "full",
-  ledger: "node",
+  ledger: "evm-evm",
 };
 
 /** The size and the quorum of the three committees of the second experiment. */
@@ -479,7 +479,7 @@ const COMMITTEES = [
 /** Three cells of the token that differ by the size of their committee alone: with one, three and four members. */
 const COMMITTEE: readonly Cell[] = COMMITTEES.map(
   ([committeeSize, quorumSize]) => ({
-    cell: `besu-to-fabric-token-H100-K0-C10-N${committeeSize}-Q${quorumSize}`,
+    cell: `evm-fabric-token-H100-K0-C10-N${committeeSize}-Q${quorumSize}`,
     asset: "token",
     keys: 0,
     contracts: 10,
@@ -487,7 +487,7 @@ const COMMITTEE: readonly Cell[] = COMMITTEES.map(
     committeeSize,
     quorumSize,
     level: "packed",
-    ledger: "simulated",
+    ledger: "evm-fabric",
   }),
 );
 
@@ -585,7 +585,7 @@ function lineOfCell(
 function exitOf(cell: string, variables: Row): Row {
   return {
     cell,
-    ledger: "simulated",
+    ledger: "evm-fabric",
     fault: "",
     faultyMembers: 1,
     waitSeconds: "",
@@ -637,7 +637,7 @@ const HALF_NOTE =
 /** The line of a phase in extrapolation.csv, for a group of seven cells of the oracle at the packed level over a committee of four: its fit is empty where none is given. */
 function fitOf(variables: Row): Row {
   return {
-    ledger: "simulated",
+    ledger: "evm-fabric",
     asset: "oracle",
     level: "packed",
     direction: "besu-to-fabric",
@@ -689,7 +689,7 @@ function campaign(extraCells = 0): Campaign {
   const more: readonly Cell[] = Array.from(
     { length: extraCells },
     (_, index) => ({
-      cell: `besu-to-fabric-K1-C1-N1-Q1-${index}`,
+      cell: `evm-fabric-K1-C1-N1-Q1-${index}`,
       asset: "oracle",
       keys: 1,
       contracts: 1,
@@ -697,7 +697,7 @@ function campaign(extraCells = 0): Campaign {
       committeeSize: 1,
       quorumSize: 1,
       level: "packed",
-      ledger: "simulated",
+      ledger: "evm-fabric",
     }),
   );
   return {
@@ -834,9 +834,9 @@ function campaign(extraCells = 0): Campaign {
         writtenBytesBeforeOutcomeMedian: 864658,
         blamedMembers: "M2;M3;M4;M5;M6;M7 (11) | M1 (9)",
       }),
-      // Synthetic node rows where the remaining views did not cover the scope.
-      exitOf(`${PACKED.cell}-unsigned-view-F2-node`, {
-        ledger: "node",
+      // Synthetic EVM–EVM rows where the remaining views did not cover the scope.
+      exitOf(`${PACKED.cell}-unsigned-view-F2-evm-evm`, {
+        ledger: "evm-evm",
         fault: "unsigned-view",
         faultyMembers: 2,
         detection: "view-rejected",
@@ -892,9 +892,9 @@ function campaign(extraCells = 0): Campaign {
         multiple: "10",
         costPerEntryMs: 0.001,
       }),
-      // A group of the local node with three sizes: it has no halves.
+      // A group of EVM–EVM with three sizes: it has no halves.
       fitOf({
-        ledger: "node",
+        ledger: "evm-evm",
         asset: "token",
         phase: "agreeMs",
         entries: 1,
@@ -903,7 +903,7 @@ function campaign(extraCells = 0): Campaign {
         costPerEntryMs: 0.004,
       }),
       fitOf({
-        ledger: "node",
+        ledger: "evm-evm",
         asset: "token",
         phase: "agreeMs",
         entries: 10,
@@ -911,7 +911,7 @@ function campaign(extraCells = 0): Campaign {
         runs: 80,
       }),
       fitOf({
-        ledger: "node",
+        ledger: "evm-evm",
         asset: "token",
         phase: "agreeMs",
         entries: 100,
@@ -1012,8 +1012,10 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     // The index names the six in the order of the paper: what each holds,
     // from how many cells and runs, and nothing skipped.
     const lines = written(out, "index.md").split("\n");
-    expect(lines.slice(0, 6)).toEqual([
+    expect(lines.slice(0, 8)).toEqual([
       "# The tables of the campaign",
+      "",
+      expect.stringMatching(/^Ledger testbeds: EVM = Foundry anvil 1\.5\.1/),
       "",
       `Read under \`${report}\`: runs.csv (63 runs of 8 blocks); cells.csv (8 blocks); exit.csv (4 blocks); extrapolation.csv (9 rows).`,
       "",
@@ -1022,7 +1024,7 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     ]);
     const cells = ["8", "8", "4", "2", "3", "11"];
     const runs = ["61", "61", "66", "7", "9", "220"];
-    expect(lines.slice(6, 12)).toEqual(
+    expect(lines.slice(8, 14)).toEqual(
       TABLES.map((name, position) =>
         expect.stringMatching(
           indexLine(
@@ -1034,7 +1036,7 @@ describeWithTheEnvironment("The tables of the campaign", () => {
         ),
       ),
     );
-    expect(lines.slice(12)).toEqual([
+    expect(lines.slice(14)).toEqual([
       "",
       `The tables are in \`${path.join(out, "tables")}\`.`,
       "",
@@ -1069,14 +1071,14 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     // gas shows a dash.
     expect(pipeRows(markdown)).toEqual([
       "| Ledger | Asset | Shape | Entries | Level | N/Q | Fault | Runs | Met (%) | Latency (ms) | Gas |",
+      "| EVM–EVM | token | 1 × 10 | 10 | full | 1/1 |  | 3 | 66.7 | 7.0 [7.0, 7.0] | 20,000 |",
+      "| EVM–EVM | oracle | 1,000 + 1 | 1,000 | packed digest | 4/3 |  | 4 | 75.0 | 50.0 [50.0, 50.0] | 181,000 |",
       "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 1/1 |  | 3 | 100.0 | 10.0 [10.0, 10.0] | -- |",
       "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 3/3 |  | 3 | 100.0 | 20.0 [20.0, 20.0] | -- |",
       "| EVM–Fabric | token | 10 × 100 | 1,000 | packed | 4/3 |  | 3 | 100.0 | 30.0 [30.0, 30.0] | -- |",
       "| EVM–Fabric | token | 10 × 100 | 1,000 | digest | 4/3 |  | 5 | 100.0 | 30.0 [10.0, 50.0] | -- |",
       "| EVM–Fabric | oracle | 1,000 + 1 | 1,000 | packed | 4/3 |  | 20 | 100.0 | 10.5 [6.0, 15.0] | -- |",
       "| EVM–Fabric | oracle | 1,000 + 1 | 1,000 | packed | 4/3 | fabricated-value (1), wait 5 s | 20 | 0.0 | 100.0 [100.0, 100.0] | -- |",
-      "| EVM–EVM | token | 1 × 10 | 10 | full | 1/1 |  | 3 | 66.7 | 7.0 [7.0, 7.0] | 20,000 |",
-      "| EVM–EVM | oracle | 1,000 + 1 | 1,000 | packed digest | 4/3 |  | 4 | 75.0 | 50.0 [50.0, 50.0] | 181,000 |",
     ]);
     expect(markdown).toContain(
       "In brackets, the order-statistic confidence interval of the median (target 95%; obtained 75.0% at 3 runs, 87.5% at 4 runs, 93.8% at 5 runs, 95.9% at 20 runs).",
@@ -1123,10 +1125,10 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     const rows = pipeRows(markdown);
     expect(rows.slice(0, 5)).toEqual([
       "| Violation | Ledger | N/Q | Outcome (as prescribed) | Saw the fault (ms) | Outcome (ms) |",
+      "| unsigned-view (2) | EVM–EVM | 4/3 | aborts: merge-abort:incomplete-coverage (6/6) | 4.50 [1.50, 9.50] | 100.25 [90.75, 111.25] |",
       "| fabricated-value (1), wait 5 s | EVM–Fabric | 4/3 | commits (20/20) | 500.13 [480.50, 530.25] | 5,125.50 [5,100.00, 5,200.00] |",
       `| off-plan-staging (1) | EVM–Fabric | 4/3 | aborts: ${PLAN_REFUSED}, on time \\| in full (20/20) | 0.27 [0.25, 0.31] | 86.82 [83.99, 89.08] |`,
       "| silent-approve (1), wait 5 s†‡ | EVM–Fabric | 7/5 | commits 12, aborts 8: budget-exhausted (12/20) | -- | -- |",
-      "| unsigned-view (2) | EVM–EVM | 4/3 | aborts: merge-abort:incomplete-coverage (6/6) | 4.50 [1.50, 9.50] | 100.25 [90.75, 111.25] |",
     ]);
     const tex = written(out, "exit.tex");
     expect(tex).toContain(
@@ -1142,16 +1144,16 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     expect(markdown).toContain("**Gas per entry**");
     expect(markdown).toContain("**Cost per entry (USD)**");
     expect(pipeRows(markdown)).toEqual([
-      "| Asset | Shape | Level | N/Q | Prepare | StoreBatch | Claim† | Approve | Commit | All |",
-      "| token | 1 × 10 | full | 1/1 | 200 | 350 | -- | 400 | 550 | 2,000 |",
-      "| oracle | 1,000 + 1 | packed digest | 4/3 | 100 | 60 | 4 | 8 | 12 | 181 |",
-      "| Asset | Shape | Level | N/Q | Prepare | StoreBatch | Claim† | Approve | Commit | All |",
-      "| token | 1 × 10 | full | 1/1 | 0.0000175 | 0.0000307 | -- | 0.0000351 | 0.0000482 | 0.000175 |",
-      "| oracle | 1,000 + 1 | packed digest | 4/3 | 0.00000877 | 0.00000526 | 3.51 × 10⁻⁷ | 7.01 × 10⁻⁷ | 0.00000105 | 0.0000159 |",
+      "| Ledger | Asset | Shape | Level | N/Q | Prepare | StoreBatch | Claim† | Approve | Commit | All |",
+      "| EVM–EVM | token | 1 × 10 | full | 1/1 | 200 | 350 | -- | 400 | 550 | 2,000 |",
+      "| EVM–EVM | oracle | 1,000 + 1 | packed digest | 4/3 | 100 | 60 | 4 | 8 | 12 | 181 |",
+      "| Ledger | Asset | Shape | Level | N/Q | Prepare | StoreBatch | Claim† | Approve | Commit | All |",
+      "| EVM–EVM | token | 1 × 10 | full | 1/1 | 0.0000175 | 0.0000307 | -- | 0.0000351 | 0.0000482 | 0.000175 |",
+      "| EVM–EVM | oracle | 1,000 + 1 | packed digest | 4/3 | 0.00000877 | 0.00000526 | 3.51 × 10⁻⁷ | 7.01 × 10⁻⁷ | 0.00000105 | 0.0000159 |",
     ]);
     const tex = written(out, "gas.tex");
     expect(tex).toContain(
-      String.raw`oracle & 1{,}000 + 1 & packed digest & 4/3 & 100 & 60 & 4 & 8 & 12 & 181 \\`,
+      String.raw`EVM--EVM & oracle & 1{,}000 + 1 & packed digest & 4/3 & 100 & 60 & 4 & 8 & 12 & 181 \\`,
     );
   });
 
@@ -1183,12 +1185,12 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     );
     expect(pipeRows(markdown)).toEqual([
       "| Phase | Slope (ms) | Smaller half: entries | Smaller half (ms) | Larger half: entries | Larger half (ms) |",
+      "| Agreement | 4.00 | -- | -- | -- | -- |",
+      "| Phase | Slope (ms) | Smaller half: entries | Smaller half (ms) | Larger half: entries | Larger half (ms) |",
       "| Agreement | 1.00 | -- | -- | -- | -- |",
       "| P_root endorsement | 2.00 | -- | -- | -- | -- |",
       "| Batch storage | 1.23 [1.00, 1.50] | 10–100 | 2.00 [1.50, 2.50] | 1,000–10,000 | 0.500 [-0.500, 1.50] |",
       "| Total | 0.333 | -- | -- | -- | -- |",
-      "| Phase | Slope (ms) | Smaller half: entries | Smaller half (ms) | Larger half: entries | Larger half (ms) |",
-      "| Agreement | 4.00 | -- | -- | -- | -- |",
     ]);
   });
 
@@ -1255,7 +1257,7 @@ describeWithTheEnvironment("The tables of the campaign", () => {
       `extrapolation: skipped, no extrapolation.csv in ${csv}`,
     ]);
     const lines = written(kept.out, "index.md").split("\n");
-    expect(lines.slice(6, 12)).toEqual([
+    expect(lines.slice(8, 14)).toEqual([
       expect.stringMatching(
         indexLine("blocks", bothFiles("blocks"), "8", "61"),
       ),
@@ -1313,7 +1315,7 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     ]);
     // Only the index is written.
     expect(filesOf(out)).toEqual(["index.md"]);
-    expect(written(out, "index.md").split("\n").slice(6, 12)).toEqual([
+    expect(written(out, "index.md").split("\n").slice(8, 14)).toEqual([
       expect.stringMatching(
         indexLine(
           "blocks",
@@ -1416,12 +1418,12 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     expect([run.status, run.stderr]).toEqual([0, ""]);
     const rows = pipeRows(written(out, "gas.md"));
     expect(rows.slice(3)).toEqual([
-      "| Asset | Shape | Level | N/Q | Prepare | StoreBatch | Claim† | Approve | Commit | All |",
-      "| token | 1 × 10 | full | 1/1 | -- | -- | -- | -- | -- | -- |",
-      "| oracle | 1,000 + 1 | packed digest | 4/3 | -- | -- | -- | -- | -- | -- |",
+      "| Ledger | Asset | Shape | Level | N/Q | Prepare | StoreBatch | Claim† | Approve | Commit | All |",
+      "| EVM–EVM | token | 1 × 10 | full | 1/1 | -- | -- | -- | -- | -- | -- |",
+      "| EVM–EVM | oracle | 1,000 + 1 | packed digest | 4/3 | -- | -- | -- | -- | -- | -- |",
     ]);
     expect(rows[2]).toBe(
-      "| oracle | 1,000 + 1 | packed digest | 4/3 | 100 | 60 | 4 | 8 | 12 | 181 |",
+      "| EVM–EVM | oracle | 1,000 + 1 | packed digest | 4/3 | 100 | 60 | 4 | 8 | 12 | 181 |",
     );
     expect(written(out, "gas.md")).toContain(
       "\nruns.csv holds no cost in USD beside its gas: the price of the gas is not known, and the cost is not shown.\n",
@@ -1440,7 +1442,7 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     });
     expect([run.status, run.stderr]).toEqual([0, ""]);
     expect(run.stdout.split("\n").slice(3, 5)).toEqual([
-      "gas: skipped, no measured run of a block without a fault on the local node",
+      "gas: skipped, no measured run of a block without a fault on an EVM-target pair",
       "committee: skipped, no blocks of one ledger and one shape of the scope differ by the size of their committee alone over three sizes at least",
     ]);
     expect(filesOf(out)).toEqual(
@@ -1484,7 +1486,7 @@ describeWithTheEnvironment("The tables of the campaign", () => {
     const row = String.raw`EVM--Fabric & oracle & 1 + 1 & 1 & packed & 1/1 &  & 1 & 100.0 & 1.0 & -- \\`;
     expect(
       floats.map((lines) => lines.filter((line) => line === row).length),
-    ).toEqual([39, 21]);
+    ).toEqual([37, 23]);
     const all = floats.flatMap((lines) =>
       lines.filter((line) => line.endsWith(" \\\\")),
     );

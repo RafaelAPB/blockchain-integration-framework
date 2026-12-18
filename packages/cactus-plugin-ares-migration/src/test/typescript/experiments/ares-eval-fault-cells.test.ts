@@ -94,6 +94,7 @@ import {
   evalReportFileName,
   readEvalEnvVars,
   runEvalCells,
+  simulatedScenarioFactory,
 } from "./utils/eval-reporter";
 
 /** A committee the faults run on, with its quorum and the members at fault: the committees of the design. */
@@ -219,6 +220,7 @@ const WITHOUT_REPORT = {
   guardrail: true,
   writeReport: false,
   delayMs: SHORT_DELAY_MS,
+  scenarioFactory: simulatedScenarioFactory,
 } as const;
 
 describe("The fault of a cell in the environment", () => {
@@ -344,11 +346,11 @@ describe("The fault of a cell in the environment", () => {
   test("FAULT is refused when it names no fault of the catalogue, naming the variable and the cell", () => {
     refuses(
       { FAULT: "no-such-fault" },
-      /^eval env: FAULT must name a fault of the catalogue, for the cell besu-to-fabric-K10-C1-N4-Q3: no fault of the catalogue is named "no-such-fault"/,
+      /^eval env: FAULT must name a fault of the catalogue, for the cell evm-fabric-K10-C1-N4-Q3: no fault of the catalogue is named "no-such-fault"/,
     );
     refuses(
       { FAULT: "silent_view" },
-      /FAULT must name a fault of the catalogue, for the cell besu-to-fabric-K10-C1-N4-Q3/,
+      /FAULT must name a fault of the catalogue, for the cell evm-fabric-K10-C1-N4-Q3/,
     );
   });
 
@@ -357,22 +359,20 @@ describe("The fault of a cell in the environment", () => {
       refuses(
         { FAULT: "fabricated-value", FAULTY_MEMBERS: raw },
         new RegExp(
-          `^eval env: FAULTY_MEMBERS must be an integer >= 1, for the cell besu-to-fabric-K10-C1-N4-Q3: got ${raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
+          `^eval env: FAULTY_MEMBERS must be an integer >= 1, for the cell evm-fabric-K10-C1-N4-Q3: got ${raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
         ),
       );
     }
   });
 
   test("FAULTY_MEMBERS is refused above what the committee tolerates: one on four members, two on seven, and the quorum must be reachable without the members at fault", () => {
-    // Four members with a quorum of three tolerate one.
     refuses(
       { FAULT: "fabricated-value", FAULTY_MEMBERS: "2" },
-      /^eval env: FAULTY_MEMBERS must be at most 1, the number of members the committee of the cell tolerates at fault, for the cell besu-to-fabric-K10-C1-N4-Q3: got 2$/,
+      /^eval env: FAULTY_MEMBERS must be at most 1, the number of members the committee of the cell tolerates at fault, for the cell evm-fabric-K10-C1-N4-Q3: got 2$/,
     );
-    // Seven with a quorum of five tolerate two.
     refuses(
       { FAULT: "fabricated-value", N: "7", QUORUM: "5", FAULTY_MEMBERS: "3" },
-      /for the cell besu-to-fabric-K10-C1-N7-Q5: got 3$/,
+      /for the cell evm-fabric-K10-C1-N7-Q5: got 3$/,
     );
     under(
       { FAULT: "fabricated-value", N: "7", QUORUM: "5", FAULTY_MEMBERS: "2" },
@@ -380,22 +380,19 @@ describe("The fault of a cell in the environment", () => {
         expect(readEvalEnvVars("besu-to-fabric").fault?.faultyMembers).toBe(2);
       },
     );
-    // A quorum of every member leaves no member the quorum can do without.
     refuses(
       { FAULT: "withheld-signature", N: "2", QUORUM: undefined },
-      /FAULTY_MEMBERS must be at most 0, .* for the cell besu-to-fabric-K10-C1-N2-Q2/,
+      /FAULTY_MEMBERS must be at most 0, .* for the cell evm-fabric-K10-C1-N2-Q2/,
     );
-    // Three also require unanimity, including when QUORUM is omitted.
     refuses(
       { FAULT: "fabricated-value", N: "3", QUORUM: undefined },
-      /FAULTY_MEMBERS must be at most 0, .* for the cell besu-to-fabric-K10-C1-N3-Q3/,
+      /FAULTY_MEMBERS must be at most 0, .* for the cell evm-fabric-K10-C1-N3-Q3/,
     );
-    // A committee of one, which the environment names by default.
     under(
       { FAULT: "fabricated-value", N: undefined, QUORUM: undefined },
       () => {
         expect(() => readEvalEnvVars("besu-to-fabric")).toThrow(
-          /FAULTY_MEMBERS must be at most 0, .* for the cell besu-to-fabric-K10-C1-N1-Q1/,
+          /FAULTY_MEMBERS must be at most 0, .* for the cell evm-fabric-K10-C1-N1-Q1/,
         );
       },
     );
@@ -404,7 +401,7 @@ describe("The fault of a cell in the environment", () => {
   test("WAIT_S is refused without FAULT, naming the variable and the cell", () => {
     refuses(
       { WAIT_S: "5" },
-      /^eval env: WAIT_S bounds the wait of a fault, and FAULT names none, for the cell besu-to-fabric-K10-C1-N4-Q3: set FAULT, or leave WAIT_S out$/,
+      /^eval env: WAIT_S bounds the wait of a fault, and FAULT names none, for the cell evm-fabric-K10-C1-N4-Q3: set FAULT, or leave WAIT_S out$/,
     );
   });
 
@@ -447,13 +444,12 @@ describe("The fault of a cell in the environment", () => {
   test("FAULT is refused beside CONFLICTS or ABORT_AT, since a cell runs one fault; the message names the variable and the cell with its knob", () => {
     refuses(
       { FAULT: "fabricated-value", CONFLICTS: "2" },
-      /^eval env: FAULT cannot be set with CONFLICTS=2, for the cell besu-to-fabric-K10-C1-N4-Q3-D2: a cell runs one fault, and CONFLICTS=2 injects one of its own$/,
+      /^eval env: FAULT cannot be set with CONFLICTS=2, for the cell evm-fabric-K10-C1-N4-Q3-D2: a cell runs one fault, and CONFLICTS=2 injects one of its own$/,
     );
     refuses(
       { FAULT: "silent-approve", ABORT_AT: "agree" },
-      /^eval env: FAULT cannot be set with ABORT_AT=agree, for the cell besu-to-fabric-K10-C1-N4-Q3-abort-agree: a cell runs one fault, and ABORT_AT=agree injects one of its own$/,
+      /^eval env: FAULT cannot be set with ABORT_AT=agree, for the cell evm-fabric-K10-C1-N4-Q3-abort-agree: a cell runs one fault, and ABORT_AT=agree injects one of its own$/,
     );
-    // The two knobs stay as they were for the cells that use them alone.
     under({ CONFLICTS: "2" }, () => {
       expect(readEvalEnvVars("besu-to-fabric").conflicts).toBe(2);
     });
@@ -467,7 +463,7 @@ describe("The fault of a cell in the environment", () => {
       refuses(
         { FAULT: "silent-view", WAIT_S: raw },
         new RegExp(
-          `^eval env: WAIT_S must be a number of seconds over zero, for the cell besu-to-fabric-K10-C1-N4-Q3: got ${raw}$`,
+          `^eval env: WAIT_S must be a number of seconds over zero, for the cell evm-fabric-K10-C1-N4-Q3: got ${raw}$`,
         ),
       );
     }
@@ -475,10 +471,23 @@ describe("The fault of a cell in the environment", () => {
 
   test("the name the refusals give the cell is that of its report without the fault: the ledger, the level and the pair are in it", () => {
     under(
-      { FAULT: "no-such-fault", LEDGER: "node", GRANULARITY: "digest" },
+      { FAULT: "no-such-fault", LEDGER: "evm-evm", GRANULARITY: "digest" },
+      () => {
+        expect(() => readEvalEnvVars("besu-to-fabric")).toThrow(
+          /for the cell evm-evm-K10-C1-N4-Q3-digest/,
+        );
+      },
+    );
+    under(
+      {
+        LEDGER: "fabric-evm",
+        GRANULARITY: "digest",
+        FAULT: "fabricated-value",
+        FAULTY_MEMBERS: "99",
+      },
       () => {
         expect(() => readEvalEnvVars("fabric-to-besu")).toThrow(
-          /for the cell evm-to-evm-reverse-K10-C1-N4-Q3-digest-node/,
+          /for the cell fabric-evm-K10-C1-N4-Q3-digest/,
         );
       },
     );
@@ -486,35 +495,35 @@ describe("The fault of a cell in the environment", () => {
 });
 
 describe("The name of the report of a fault cell", () => {
-  test("carries the fault, the members at fault and the wait, before the ledger; a second form loses its slash; a cell without a fault keeps its name", () => {
+  test("carries the fault, the members at fault and the wait, after the ledger pair; a second form loses its slash; a cell without a fault keeps its name", () => {
     const cell = faultCell("fabricated-value", COMMITTEES[0] as Committee);
     expect(evalReportFileName(cell)).toBe(
-      "besu-to-fabric-K4-C1-N4-Q3-fabricated-value-F1.json",
+      "evm-fabric-K4-C1-N4-Q3-fabricated-value-F1.json",
     );
     expect(evalOperationLogFileName(cell)).toBe(
-      "besu-to-fabric-K4-C1-N4-Q3-fabricated-value-F1.operations.jsonl",
+      "evm-fabric-K4-C1-N4-Q3-fabricated-value-F1.operations.jsonl",
     );
     expect(
       evalReportFileName(
         faultCell("withheld-signature/on-d-star", SEVEN_WITH_TWO),
       ),
-    ).toBe("besu-to-fabric-K4-C1-N7-Q5-withheld-signature-on-d-star-F2.json");
+    ).toBe("evm-fabric-K4-C1-N7-Q5-withheld-signature-on-d-star-F2.json");
     expect(
       evalReportFileName(
         faultCell(
           "delayed-transaction",
           SEVEN_WITH_TWO,
           { waitSeconds: 15 },
-          { ledger: "node" },
+          { ledger: "evm-evm" },
         ),
       ),
-    ).toBe("evm-to-evm-K4-C1-N7-Q5-delayed-transaction-F2-wait-15s-node.json");
+    ).toBe("evm-evm-K4-C1-N7-Q5-delayed-transaction-F2-wait-15s.json");
     const { fault: _fault, ...withoutTheFault } = faultCell(
       "fabricated-value",
       SEVEN_WITH_TWO,
     );
     expect(evalReportFileName(withoutTheFault)).toBe(
-      "besu-to-fabric-K4-C1-N7-Q5.json",
+      "evm-fabric-K4-C1-N7-Q5.json",
     );
   });
 
@@ -524,12 +533,15 @@ describe("The name of the report of a fault cell", () => {
       ...EVAL_WAIT_SECONDS,
     ];
     const names: string[] = [];
-    for (const ledger of ["simulated", "node"] as const) {
+    for (const ledger of [
+      "evm-evm",
+      "evm-fabric",
+      "fabric-evm",
+      "fabric-fabric",
+    ] as const) {
       for (const committee of COMMITTEES) {
         for (const ref of EVAL_FAULT_REFS) {
           for (const waitSeconds of waits) {
-            // Every form at every wait and at none, whatever the waits the
-            // design sweeps a form over.
             const { fault: _defaulted, ...cell } = faultCell(
               ref,
               committee,
@@ -546,29 +558,24 @@ describe("The name of the report of a fault cell", () => {
             };
             const name = evalReportFileName(vars);
             expect(name).not.toContain("/");
-            // The cell without the fault is another cell, with its own name.
             const { fault, ...withoutTheFault } = vars;
             const faultOfTheCell = fault as EvalCellFault;
             const bare = evalReportFileName(withoutTheFault);
             expect(name).not.toBe(bare);
-            // The fault has its part of the name after the name of the cell
-            // without it, and before the ledger that closes the name.
             expect(name).toBe(
-              `${bare.replace(/-node\.json$/, "").replace(/\.json$/, "")}-${faultOfTheCell.id.replace("/", "-")}-F${faultOfTheCell.faultyMembers}${
+              `${bare.replace(/\.json$/, "")}-${faultOfTheCell.id.replace("/", "-")}-F${faultOfTheCell.faultyMembers}${
                 faultOfTheCell.waitSeconds === undefined
                   ? ""
                   : `-wait-${faultOfTheCell.waitSeconds}s`
-              }${ledger === "node" ? "-node" : ""}.json`,
+              }.json`,
             );
-            // One member at fault and two are two cells.
             names.push(name);
           }
         }
       }
     }
-    // Twenty forms, three committees, four waits and none, two ledgers.
     expect(names).toHaveLength(
-      EVAL_FAULT_REFS.length * COMMITTEES.length * waits.length * 2,
+      EVAL_FAULT_REFS.length * COMMITTEES.length * waits.length * 4,
     );
     expect(new Set(names).size).toBe(names.length);
     // On one committee of the same N and QUORUM, one member at fault and

@@ -38,6 +38,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
 
+import { isDockerAvailableSync } from "../utils/docker-anvil-node";
 import {
   EvalRunResult,
   evalLedgerOf,
@@ -53,22 +54,19 @@ import {
 } from "./utils/eval-assertions";
 
 const vars = readEvalEnvVars("besu-to-fabric");
+const pair = evalLedgerOf(vars);
+const evmTarget = pair === "evm-evm" || pair === "fabric-evm";
+const hasBaseline = pair === "evm-evm";
+const describeIfDocker = isDockerAvailableSync() ? describe : describe.skip;
 
-/** Whether the cell runs on a local node (LEDGER=node): there the target meters gas, and each run has a baseline; the simulated Fabric has neither. */
-const onNode = evalLedgerOf(vars) === "node";
-
-/** A clean run of this pair: the assertions of either asset at its level, on a target that meters gas only where it is a node. */
+/** A clean run of this pair: the assertions of either asset at its level, on a target that meters gas only where it is EVM. */
 function expectCleanRun(run: EvalRunResult): void {
   expectCommittedWithCleanPostConditions(vars, run);
-  // Fabric, simulated, meters no gas, for the claims at packed digest as
-  // for the run; on a node every transaction has its receipt. No level but
-  // packed digest makes a claim.
-  expect(run.costs.targetGasTotal !== null).toBe(onNode);
+  expect(run.costs.targetGasTotal !== null).toBe(evmTarget);
   expect(run.claims.gasTotal !== null).toBe(
-    onNode && evalGranularityOf(vars) === "packed-digest",
+    evmTarget && evalGranularityOf(vars) === "packed-digest",
   );
-  // The baseline of the single operator is taken on a node alone.
-  expect(run.baseline !== null).toBe(onNode);
+  expect(run.baseline !== null).toBe(hasBaseline);
   // Staging uses storeBatch across all granularities: fewer calls than entries
   // whenever batchSize > 1 and scope > 1.
   expect(run.stageCall.stageBatchCount).toBe(run.stageCall.count);
@@ -77,7 +75,7 @@ function expectCleanRun(run: EvalRunResult): void {
   }
 }
 
-describe(`ares eval: ${evalCellTitle(vars)}`, () => {
+describeIfDocker(`ares eval: ${evalCellTitle(vars)}`, () => {
   /** The directory of the reports of the suite: a temporary one of its own. */
   let reportDir: string;
 

@@ -97,7 +97,7 @@ const HOUR = 3_600_000;
 
 /** The three cells of the experiment on the oracle, on the simulated pair. */
 const ORACLE = selectCells(experimentOf(4), {
-  ledger: "simulated",
+  ledger: "fabric-fabric",
 }) as readonly [
   CampaignCellVariables,
   CampaignCellVariables,
@@ -195,8 +195,8 @@ const textOf = (lines: readonly string[]): string => lines.join("\n");
  */
 function campaignLines(fake: FakePackage): readonly string[] {
   return [
-    `${STAMP}the invocation begins with: run --experiment 4 --ledger simulated --chunk-minutes 10 --report-dir ${fake.reportDir}; no budget of time`,
-    `${STAMP}chunk 1 of experiment 4: ${fake.launch.command} scripts/eval/run-experiment.ts --experiment 4 --chunk-minutes 10 --ledger simulated --report-dir ${fake.reportDir}`,
+    `${STAMP}the invocation begins with: run --experiment 4 --ledger fabric-fabric --chunk-minutes 10 --report-dir ${fake.reportDir}; no budget of time`,
+    `${STAMP}chunk 1 of experiment 4: ${fake.launch.command} scripts/eval/run-experiment.ts --experiment 4 --chunk-minutes 10 --ledger fabric-fabric --report-dir ${fake.reportDir}`,
     `${STAMP}chunk 1 of experiment 4 ended with the code 0 in 0.0 s`,
     `${STAMP}the invocation ends with the code 0: every experiment asked for is settled.`,
   ];
@@ -208,7 +208,7 @@ const askOf = (fake: FakePackage): readonly string[] => [
   "--experiment",
   "4",
   "--ledger",
-  "simulated",
+  "fabric-fabric",
   "--report-dir",
   fake.reportDir,
 ];
@@ -381,7 +381,7 @@ describe("The command, in process", () => {
           "--experiment",
           "4",
           "--only",
-          "K1000-C1-N4-Q3",
+          "K1000-C10-N4-Q3",
           "--report-dir",
           fake.reportDir,
         ],
@@ -435,7 +435,7 @@ describe("The command, in process", () => {
         "--chunk-minutes",
         "10",
         "--ledger",
-        "simulated",
+        "fabric-fabric",
         "--report-dir",
         fake.reportDir,
       ]);
@@ -594,7 +594,7 @@ describe("The command, in process", () => {
           "--experiment",
           "4",
           "--ledger",
-          "simulated",
+          "fabric-fabric",
           "--report-dir",
           aFile,
         ],
@@ -742,7 +742,7 @@ describe("The command, in process", () => {
       "--experiment",
       "4",
       "--ledger",
-      "simulated",
+      "fabric-fabric",
       "--report-dir",
       fake.reportDir,
     ];

@@ -31,6 +31,8 @@ import {
 } from "../../../../main/typescript/migration/baseline";
 import { AresRunOutcome } from "../../../../main/typescript/protocol/run";
 import { capabilitySourceOf } from "../../../../main/typescript/ledgers/adapter-registry";
+import { parseFabricGetAllOutput } from "../../../../main/typescript/ledgers/fabric/fabric-client";
+import { namespacedKey } from "../../../../main/typescript/ledgers/simulated/simulated-kv-core";
 import { BuiltEvalScenario } from "../scenarios/eval-scenario";
 import {
   NODE_READ_BATCH_SIZE,
@@ -82,6 +84,30 @@ export interface EvalBaselineResult {
  * scope, key for key: what the scenario expects its target to hold.
  */
 export function baselineSourceOf(scenario: BuiltEvalScenario): BaselineSource {
+  if (scenario.source.facade.kind === "fabric") {
+    const fabricFacade = scenario.source.facade.fabric;
+    return {
+      ledgerId: scenario.source.ledgerId,
+      readState: async (height) => {
+        const state = new Map<string, string>();
+        for (const deployment of scenario.sourceDescriptor.contracts.kv) {
+          const response = await fabricFacade.transact({
+            channelName: deployment.channelName ?? "mychannel",
+            contractName: deployment.contractId,
+            invocationType: "CALL",
+            methodName: "GetAll",
+            atHeight: height,
+            params: [],
+          });
+          const parsed = parseFabricGetAllOutput(response.functionOutput);
+          for (const [key, value] of Object.entries(parsed.entries)) {
+            state.set(namespacedKey(deployment.name, key), value);
+          }
+        }
+        return state;
+      },
+    };
+  }
   const operator = nodeAccount("issuer").address;
   const namespaces = scenario.sourceDescriptor.contracts.kv.map(
     (deployment) => ({

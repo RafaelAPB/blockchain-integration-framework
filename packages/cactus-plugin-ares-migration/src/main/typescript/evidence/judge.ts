@@ -1972,7 +1972,9 @@ export function judgeReport(
         !committedMembers &&
         (hasRawObservation ||
           held.approvers.some(
-            (key) => /^0x[0-9a-f]{40}$/i.test(key) && !committee.has(key),
+            (key) =>
+              (/^0x[0-9a-f]{40}$/i.test(key) || /^x509::.+::.+$/.test(key)) &&
+              !committee.has(key),
           ));
       if (unlinkedControllers)
         findAgainstNobody(

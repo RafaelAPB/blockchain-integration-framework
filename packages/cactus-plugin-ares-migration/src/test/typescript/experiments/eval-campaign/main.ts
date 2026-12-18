@@ -61,9 +61,14 @@ import {
   selectionsAskedFor,
   selectsTheLocalNode,
 } from "./campaign";
-import { CachePlaces, cleanCaches, placesOf } from "./clean";
+import {
+  CachePlaces,
+  cleanCaches,
+  cleanDockerLeftovers,
+  placesOf,
+} from "./clean";
 import { EXIT } from "./codes";
-import { defaultPython, Launch, Run } from "./process";
+import { defaultPython, Launch, resolveOnPath, Run } from "./process";
 import { RenderOutcome, render } from "./render";
 import { CheckName, checkSetup, formatSetupTable, runSetup } from "./setup";
 
@@ -113,6 +118,8 @@ export interface Environment {
    * the number of their parent and their command; `ps` when undefined.
    */
   readonly processes?: Run;
+  /** Optional runner for Docker container/network cleanup in `clean`. */
+  readonly docker?: Run;
   readonly now: () => number;
 }
 
@@ -346,6 +353,23 @@ async function cleanCommand(
   });
   for (const line of outcome.lines) {
     io.out(line);
+  }
+  const dockerExecutable =
+    environment.docker !== undefined
+      ? "docker"
+      : resolveOnPath("docker", environment.pathValue);
+  if (dockerExecutable !== null && outcome.code !== EXIT.refused) {
+    const dockerOutcome = cleanDockerLeftovers({
+      apply: ask.apply,
+      dockerExecutable,
+      run: environment.docker,
+    });
+    for (const line of dockerOutcome.lines) {
+      io.out(line);
+    }
+    if (dockerOutcome.code !== EXIT.settled && outcome.code === EXIT.settled) {
+      return dockerOutcome.code;
+    }
   }
   return outcome.code;
 }

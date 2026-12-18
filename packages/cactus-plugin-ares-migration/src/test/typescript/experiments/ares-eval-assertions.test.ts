@@ -9,6 +9,7 @@
 import {
   EvalEnvVariables,
   EvalRunResult,
+  buildEvalScenario,
   runEvalCell,
 } from "./utils/eval-reporter";
 import {
@@ -102,20 +103,19 @@ describe("The assertions of an evaluation cell", () => {
     expect(evalCellTitle(cell({ migrationGranularity: "packed" }))).toBe(
       evalCellTitle(cell()),
     );
-    // A ledger other than the default one too, as in the name of the report.
-    expect(evalCellTitle(cell({ ledger: "node" }))).toBe(
-      "besu-to-fabric (ASSET=oracle KEYS=4 CONTRACTS=1 N=1 QUORUM=1 RUNS=1 LEDGER=node)",
+    // When a ledger pair is named explicitly, it appears in the title.
+    expect(evalCellTitle(cell({ ledger: "evm-evm" }))).toBe(
+      "besu-to-fabric (ASSET=oracle KEYS=4 CONTRACTS=1 N=1 QUORUM=1 RUNS=1 LEDGER=evm-evm)",
     );
     expect(
       evalCellTitle(
-        cell({ ledger: "node", migrationGranularity: "packed-digest" }),
+        cell({ ledger: "evm-evm", migrationGranularity: "packed-digest" }),
       ),
     ).toBe(
-      "besu-to-fabric (ASSET=oracle KEYS=4 CONTRACTS=1 N=1 QUORUM=1 RUNS=1 GRANULARITY=packed-digest LEDGER=node)",
+      "besu-to-fabric (ASSET=oracle KEYS=4 CONTRACTS=1 N=1 QUORUM=1 RUNS=1 GRANULARITY=packed-digest LEDGER=evm-evm)",
     );
-    // The simulated facades, named or not, are the default.
-    expect(evalCellTitle(cell({ ledger: "simulated" }))).toBe(
-      evalCellTitle(cell()),
+    expect(evalCellTitle(cell({ ledger: "evm-fabric" }))).toBe(
+      "besu-to-fabric (ASSET=oracle KEYS=4 CONTRACTS=1 N=1 QUORUM=1 RUNS=1 LEDGER=evm-fabric)",
     );
   });
 
@@ -142,6 +142,7 @@ describe("The assertions of an evaluation cell", () => {
         runs: 1,
         guardrail: false,
         writeReport: false,
+        scenarioFactory: buildEvalScenario,
       });
       const run = result.runs[0];
       if (run === undefined) {
@@ -201,6 +202,7 @@ describe("The assertions of an evaluation cell", () => {
           runs: 1,
           guardrail: false,
           writeReport: false,
+          scenarioFactory: buildEvalScenario,
         });
         ran.set(`${level}:${name}`, result.runs[0] as EvalRunResult);
       }
@@ -291,7 +293,11 @@ describe("The assertions of an evaluation cell", () => {
   });
 
   test("the assertion of the guardrail passes a cell whose twin ran and ended as the cell is meant to, and refuses one whose guardrail the caller skipped", async () => {
-    const ran = await runEvalCell(cell(), { runs: 1, writeReport: false });
+    const ran = await runEvalCell(cell(), {
+      runs: 1,
+      writeReport: false,
+      scenarioFactory: buildEvalScenario,
+    });
     expect(() => expectGuardrailRan(ran, "committed")).not.toThrow();
     // The twin ended as the run did: a committed one.
     expect(() => expectGuardrailRan(ran, "aborted")).toThrow();
@@ -300,6 +306,7 @@ describe("The assertions of an evaluation cell", () => {
       runs: 1,
       guardrail: false,
       writeReport: false,
+      scenarioFactory: buildEvalScenario,
     });
     expect(() => expectGuardrailRan(skipped, "committed")).toThrow(
       /the guardrail of the cell did not run: the caller turned the guardrail off/,
@@ -308,6 +315,7 @@ describe("The assertions of an evaluation cell", () => {
     const aborted = await runEvalCell(cell({ abortAt: "agree" }), {
       runs: 1,
       writeReport: false,
+      scenarioFactory: buildEvalScenario,
     });
     expect(() => expectGuardrailRan(aborted, "aborted")).not.toThrow();
   });
@@ -318,6 +326,7 @@ describe("The assertions of an evaluation cell", () => {
       runs: 1,
       guardrail: false,
       writeReport: false,
+      scenarioFactory: buildEvalScenario,
     });
     const run = result.runs[0];
     if (run === undefined) {

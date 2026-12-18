@@ -7,7 +7,7 @@
  * src/test/typescript/experiments/utils/eval-runner.ts; this file is the
  * command.
  *
- *   yarn eval:run --experiment 1 --ledger simulated
+ *   yarn eval:run --experiment 1 --ledger evm-evm
  *   yarn eval:run --experiment 2 --chunk-minutes 30
  *   yarn eval:run --experiment 1 --only digest
  *

@@ -229,7 +229,9 @@ A cell is set through environment variables:
 | `FAULTY_MEMBERS` | Members at fault: `1` through `n-Q`. Only `withheld-signature/on-c-star` also accepts 2 at `(n,Q)=(4,3)`, or 3 and 4 at `(7,5)`. These omissions leave too few endorsements to proceed. | `1` |
 | `WAIT_S` | The bounded wait of a run under a fault, in seconds: the budget of a call to a ledger port and of a round | the default budget of a call, ten minutes |
 | `GRANULARITY` | What the escrow stores for each entry ([Section 8](#8-migration-granularity)): `packed`, `digest` or `packed-digest` | `packed` |
-| `LEDGER` | `simulated`: the pair of simulated facades; `node`: a local EVM node, which needs anvil (Foundry) on the `PATH` and the compiled contracts | `simulated` |
+| `LEDGER` | Real ledger pair: `evm-evm` (`EVM–EVM`), `evm-fabric` (`EVM–Fabric`), `fabric-evm` (`Fabric–EVM`), or `fabric-fabric` (`Fabric–Fabric`) | `evm-fabric` |
+
+Across all reports, CSVs, figures, and tables, **EVM** always denotes Foundry `anvil` `1.5.1` in Docker (`ghcr.io/foundry-rs/foundry:v1.5.1@sha256:3a70bfa9bd2c732a767bb60d12c8770b40e8f9b6cca28efc4b12b1be81c7f28e`, explicit `--cpus` and `--memory` caps, `--cache-path` on container `tmpfs`, reset via `anvil_reset` between runs), and **Fabric** always denotes `FabricTestLedgerV1` (`ghcr.io/hyperledger-cacti/cactus-fabric2-all-in-one:v2.1.0`, Hyperledger Fabric `2.5.6`, 1 org `Org1MSP`, 1 peer, 1 orderer, LevelDB, `cryptogen` X.509 identities without CA, quiet container logs, and single multi-tenant `ares-kv` deployment per block via `PluginLedgerConnectorFabric`).
 
 A cell runs one fault: `FAULT` beside `CONFLICTS` or `ABORT_AT` is refused, since each of the three injects a fault of its own, and so is `WAIT_S` without `FAULT`.
 A cell that names a violation sets neither `CONFLICTS` nor `ABORT_AT`.
@@ -238,27 +240,24 @@ The members at fault are the last of the committee. Every member is reached
 unless the round deadline expires. Silence is recorded as absence, not blame.
 The deployment uses the returned target bindings. A member can return a binding and still fail to endorse the configuration; it then has no role in the subsequent rounds of this run.
 
-The token is the source of the Besu to Fabric direction only; the Fabric side deploys no token.
-Local node reports use the `evm-to-evm` prefix (or `evm-to-evm-reverse`
-for the reverse logical direction): both sides are contracts on the same
-EVM node. Historical report names are not rewritten.
+The token asset (`AresMigrationToken`) runs on EVM-source pairs (`evm-evm` and `evm-fabric`); the `oracle` asset runs across all four pairs (`evm-evm`, `evm-fabric`, `fabric-evm`, `fabric-fabric`).
 
 ```bash
-# an oracle cell: 100 records in four contracts, three members, ten measured runs after two warm-ups
-KEYS=100 CONTRACTS=4 N=3 QUORUM=3 RUNS=10 WARMUP=2 \
+# an oracle cell on EVM–Fabric: 100 records in four contracts, three members, ten measured runs after one warm-up
+LEDGER=evm-fabric KEYS=100 CONTRACTS=4 N=3 QUORUM=3 RUNS=10 WARMUP=1 \
   yarn exec jest src/test/typescript/experiments/ares-eval-besu-to-fabric.test.ts \
     --config=jest.config-experiments.js --runInBand
-# a token cell: two tokens of 100 holders
-ASSET=token HOLDERS=100 CONTRACTS=2 N=3 QUORUM=3 RUNS=3 \
+# a token cell on EVM–EVM: two tokens of 100 holders
+LEDGER=evm-evm ASSET=token HOLDERS=100 CONTRACTS=2 N=3 QUORUM=3 RUNS=10 WARMUP=1 \
   yarn exec jest src/test/typescript/experiments/ares-eval-besu-to-fabric.test.ts \
     --config=jest.config-experiments.js --runInBand
-# the oracle from Fabric to Besu, where the target meters gas
-KEYS=100 N=3 QUORUM=3 RUNS=3 \
+# the oracle on Fabric–EVM, where the EVM target meters gas
+LEDGER=fabric-evm KEYS=100 N=3 QUORUM=3 RUNS=10 WARMUP=1 \
   yarn exec jest src/test/typescript/experiments/ares-eval-fabric-to-besu.test.ts \
     --config=jest.config-experiments.js --runInBand
 ```
 
-Each cell writes three files under `local/reports/eval/` at the root of the repository, named `<direction>[-token-H<holders>]-K<keys>-C<contracts>-N<n>-Q<quorum>[-<granularity>][-D<conflicts>][-abort-<phase>][-<fault>-F<members at fault>[-wait-<seconds>s]][-node]`: the granularity is part of the name when a level other than `packed` is given; a cell with a fault carries its id, the number of its members at fault after `F`, and its wait when it has one, with the slash of the second form of a fault written as a hyphen; and a cell on the node closes its name with `-node`, so that its report never covers that of the same cell on the simulated facades.
+Each cell writes three files under `local/reports/eval/` at the root of the repository, named `<ledger-pair>[-token-H<holders>]-K<keys>-C<contracts>-N<n>-Q<quorum>[-<granularity>][-bs<batchSize>][-wc<callers>][-dup][-vc-<viewCheck>][-mp[-delay-<ms>ms]][-D<conflicts>][-abort-<phase>][-<fault>-F<members at fault>[-wait-<seconds>s]]`: every report stem begins with its unambiguous ledger pair (`evm-evm`, `evm-fabric`, `fabric-evm`, or `fabric-fabric`), and the granularity is part of the name when a level other than `packed` is given.
 
 - `<name>.json`, the report: `meta` (the variables, the runs, the order of the sweep, the guardrail, the name of the operation log), `runs` (one entry per measured run: the latency of each phase, the calls to the ledgers, the throughputs, the costs, the sizes of the artifacts, the verifier, the rounds of endorsements, the post-conditions, the operations counted by kind, the claims of the users at packed digest and what they cost, the single-operator baseline of a cell on the node, and what the run showed of its fault under `fault`), `statistics`, `median`, `guardrail` and `notes`.
 - `<name>.operations.jsonl`, the operation log of every run of the cell, the warm-up runs included ([Section 7](#7-the-operation-log)).
@@ -573,11 +572,10 @@ call `shutdown()` themselves.
 
 - By default, the committee runs in one process (`memberExecutionMode: "in-process"`); the evaluation harness also ships a child-process committee mode (`memberExecutionMode: "multiprocess"`, `multiprocess-runner.ts`) that spawns one OS process per member over IPC with configurable one-way wire delays (`messageDelayMs`). Distributed P2P networking across remote hosts and distributed key generation / threshold signature schemes (DKG/TSS) remain out of scope for this PoC: joint target control is realized via the `Q`-of-`N` multisignature `AresEscrow` contract (Invariant I2).
 - At `packed-digest`, `AresEscrow.sol` keeps per-leaf `mapping(uint256 => bool)` slots rather than bit-packing 256 leaves per EVM word; the `256x` slot-compression bound is reported analytically in `extrapolation-batching.csv`.
-- The Besu and Fabric ledgers of the demos and of the evaluation cells are simulated facades, built over the shapes the connectors put on the wire.
-  The gas they report is a documented model (the header of `simulated-besu-ledger.ts`), and a refused call burns none of it.
-  The EVM node path is the real one: it sends signed transactions and reads their receipts.
-- The adapters stop at simulation where the code says `TODO-MVP`: the registry constructs simulated facades where no facade is injected, the re-grant of `ORACLE_ROLE` at a redeploy is recorded rather than sent, and a real Fabric connector does not serve the roots of past heights cheaply.
-- The Fabric chaincode (`ares-kv.ts`) stores staged and claimed entries under per-leaf composite keys (`ares.staged`, `ares.claimed`, `ares.keyLeaf`) for `O(1)` `Commit` and `FinalGet`. It is compiled by the suites, and its rules, its hashing and its tree are run against those of the core; it has not been deployed to a live Fabric network by them.
+- The evaluation campaign runs exclusively on real containerized ledgers across all four pairs (`evm-evm`, `evm-fabric`, `fabric-evm`, `fabric-fabric`): Foundry `anvil` `1.5.1` in Docker (`DockerAnvilNode`) on EVM sides and `FabricTestLedgerV1` `v2.1.0` (Hyperledger Fabric `2.5.6`, LevelDB) driven through `ConnectorFabricLedgerFacade` and `@hyperledger-cacti/cactus-plugin-ledger-connector-fabric` on Fabric sides. In-memory and simulated facades (`SimulatedBesuLedger`, `SimulatedFabricLedger`, `InMemoryLedger`) are retained strictly for fast unit test suites and demos, and are never used by the evaluation campaign.
+- Real Hyperledger Fabric serves current world state rather than historical state tries at arbitrary past block heights. On Fabric-source pairs (`fabric-evm` and `fabric-fabric`), the source namespace invokes `Snapshot(namespace)` on `ares-kv` before extraction, freezing writes and recording `{ root, entryCount }` on-chain; `ConnectorFabricLedgerFacade` verifies the snapshot transaction's committed block number via `qscc.GetBlockByTxID` (`PluginLedgerConnectorFabric.getBlock`) and verifies `GetAll` against the snapshot root without substituting BUNGEE timestamps or proof-metadata roots for Ares heights or inclusion proofs.
+- Fabric latency includes orderer block cutting (`Orderer.BatchTimeout`, configured to `50ms` by default in `fabric-aio-ledger.ts` with `MaxMessageCount=100`, `AbsoluteMaxBytes=98 MB`, `PreferredMaxBytes=4 MB`); the exact orderer batch settings, container images, digests, and per-run ledger instance IDs are recorded in every `<block>.manifest.json`. Fabric meters no gas, so Fabric costs are reported as transaction counts, payload bytes, and call/commit latency.
+- Multi-tenant `ares-kv` chaincode (`ares-kv.ts`) prefixes all composite keys by an explicit `namespace` parameter (`PutBatch`, `Snapshot`, `GetSnapshot`, `Unfreeze`, `InitEscrow`, `Prepare`, `StoreBatch`, `IsStagedBatch`, `Claim`, `Approve`, `Commit`, `CommitAtHeight`, `FinalGet`, `FinalGetAll`, `Decommission`), allowing a single chaincode deployment per block to serve every warm-up, measured run, and invariant twin run with zero cross-run state leakage (including across suspended/resumed sweeps, which receive a fresh `sessionTag` prefix). `escrow-rules.ts` and `plan-digest.ts` remain byte-identical to `src/main/typescript/migration/`.
 - Batch submission (`applyBatch`) is an open procedure: if the primary writer stalls past `deltaWMs`, a backup committee member in `Migrating` takes over remaining batches (including partial-block overlap) under `deltaMMs`, and `Commit` is bounded on-chain by `globalTimeoutHeight` (`deltaGHeight`). Source freezes (`IMigratable.unfreeze`) may only be lifted after an abort once target height strictly exceeds `deltaGHeight`.
 - The source anchor decommissions the application **once**, after the target
   commit. The sample token and key-value store allow anyone to call
@@ -609,23 +607,19 @@ release latency, price, prediction interval or throughput claim.
 ### The experiments
 
 The experiments are data in `src/test/typescript/experiments/utils/experiments.ts`: one constant per experiment, a list of what its cells vary, and nothing else in the package names a cell of a grid.
-A cell of the campaign is a cell of [Section 6](#6-evaluation-cells) on one of two ledgers, named by the variable `ledger`: `simulated`, the pair of simulated facades, or `node`, a local EVM node.
-Every cell of the campaign gets 20 measured runs after 2 warm-up runs and runs with the seed 1; a cell whose line in the grid says nothing of the committee assembles four members with a quorum of three.
-These are the constants of that module, `CAMPAIGN`.
-Each cell belongs to a band, which names the size of its state (`1,000 entries`, for instance); the runner takes the band as an attribute of the cell and estimates a cell by the cells of its band.
-The reference cell, where the committee and the fault are varied, is 1,000 entries in ten contracts of 100 holders, at `packed`.
+A cell of the campaign is a cell of [Section 6](#6-evaluation-cells) on one of the four real ledger pairs (`EVAL_LEDGERS`): `evm-evm` (`EVM–EVM`), `evm-fabric` (`EVM–Fabric`), `fabric-evm` (`Fabric–EVM`), or `fabric-fabric` (`Fabric–Fabric`).
+By default (`CAMPAIGN`), every block executes `1` warm-up run, `10` measured runs, and `1` invariant-checked twin run with `SEED=1` and target `--confidence 0.95` (`[X_(2), X_(9)] = 97.85%` exact coverage at `n=10`); a block whose line in the grid says nothing of the committee assembles four members with a quorum of three.
+Each block owns its containerized ledger session (`BlockLedgerSession`): one `FabricTestLedgerV1` container (with `ares-kv` deployed once) per Fabric side and one Docker `anvil` container (reset via `anvil_reset` between runs) per EVM side, started before the block's probe, reused across its warm-up, measured runs, and twin run, and destroyed in `finally` when the block ends or suspends. No container is ever shared between two blocks.
+The reference block, where the committee and faults are varied, is 1,000 entries in ten contracts of 100 holders (`token`) or 1,000 records + 10 nonces across ten contracts (`oracle`), at `packed`.
 
-| Experiment | What its cells vary | Cells, on both ledgers |
+| Experiment | What its blocks vary | Pairs & block count |
 |---|---|---|
-| `1`, cost by state size and by level | Seven shapes of the state, each at the three levels of [Section 8](#8-migration-granularity): 1 entry; 10 entries and 100 entries in one contract; 100 entries in ten contracts; 1,000 entries in one contract, in ten and in a hundred | 21 × 2 = 42 |
-| `2`, cost by committee size | The committee: 1, 3, 4, 7, 10, 13, 16 and 19 members, at the reference cell | 8 × 2 = 16 |
-| `3`, exit under violations | Seventeen catalogue faults on four members with one at fault and on seven with one or two at fault. The delayed writer and silent view run at 1, 5, 15 and 60 seconds on seven with two at fault, and at 5 seconds on the other two configurations. Three additional cells withhold only the c\* endorsement: two of four members, or three or four of seven. | (57 + 3) × 2 = 120 |
-| `4`, cost of the oracle by level | The oracle of 1,000 records in one contract, which are 1,001 entries with its nonce, at the three levels, on the committee of four | 3 × 2 = 6 |
+| `1`, cost by state size and by level | Nine state shapes (1; 10; 100 in 1 or 10 contracts; 1,000 in 1, 10, or 100 contracts; 10,000 in 1 or 100 contracts; 3,000-entry shapes omitted) at the three levels (`packed`, `digest`, `packed-digest`), plus batch-size/caller/view-check sub-sweeps at the reference block | `evm-evm`, `evm-fabric` (`49 × 2 = 98` blocks) |
+| `2`, cost by committee size | Committees `N ∈ {1, 3, 4, 7, 10, 13, 16, 19, 25, 31}` at the reference block, plus child-process IPC committee sweeps (`N ∈ {4, 7}`, `messageDelayMs ∈ {0, 10, 50}`) | `evm-evm`, `evm-fabric` (`16 × 2 = 32` blocks) |
+| `3`, exit under violations | Fault-detection overhead on `evm-evm`: `1` fault-free control (`N=4, Q=3`), all `26` catalogue faults at `(N=4, F=1)`, wait points `[1, 15]` s on `delayed-transaction` and `silent-view`, and `1` `withheld-signature/on-c-star` availability block at `(N=4, F=2)` | `evm-evm` (`32` blocks) |
+| `4`, 4-pair oracle comparison by level | Comparable `oracle` asset at the 10-contract reference shape (`1,000` records + `10` nonces = `1,010` entries, seeded in `PutBatch` chunks on Fabric sources) across all three levels (`packed`, `digest`, `packed-digest`) on `N=4, Q=3` | `evm-evm`, `evm-fabric`, `fabric-evm`, `fabric-fabric` (`3 × 4 = 12` blocks) |
 
-The token sweep stops at 1,000 entries; the separate oracle workload also
-includes its nonce. There are 184 defined cells, of which 182 are distinct,
-since the first two experiments share the reference cell on each ledger.
-These are design counts, not counts of completed measurements.
+Across all four experiments there are 174 defined blocks (`98 + 32 + 32 + 12`), of which 172 are distinct (`Experiments 1 and 2` share the reference block on `evm-evm` and `evm-fabric`, and `Experiments 1 and 3` share the reference block on `evm-evm` when already measured in the same `--report-dir`).
 The first regime has `f ≤ n-Q`. The three G4c availability cells per ledger
 cover `n-Q < f < Q`: the remaining members cannot reach the unchanged quorum
 of three or five. The prescribed outcome is a signed abort at c\*; the source
@@ -651,14 +645,14 @@ An experiment is changed, or another is added, in that module alone: the runner 
 ### Running an experiment
 
 ```bash
-# one invocation of the first experiment on the simulated pair: bands of cells while they fit the chunk
-yarn eval:run --experiment 1 --ledger simulated --report-dir ../../local/reports/eval/campaign --chunk-minutes 60
+# one invocation of Experiment 1 on EVM–EVM: blocks run while they fit the chunk
+yarn eval:run --experiment 1 --ledger evm-evm --report-dir ../../local/reports/eval/campaign --chunk-minutes 60
 # the invocation that follows takes up where this one stopped; repeat it until nothing remains
-yarn eval:run --experiment 1 --ledger simulated --report-dir ../../local/reports/eval/campaign --chunk-minutes 60
-# the cells whose name contains a text: here the cell of 1,000 entries in one contract, at its three levels
-yarn eval:run --experiment 1 --ledger simulated --report-dir ../../local/reports/eval/campaign --only token-H1000-K0-C1-N4-Q3
+yarn eval:run --experiment 1 --ledger evm-evm --report-dir ../../local/reports/eval/campaign --chunk-minutes 60
+# the blocks whose name contains a text: here the block of 1,000 entries in one contract, at its three levels
+yarn eval:run --experiment 1 --ledger evm-fabric --report-dir ../../local/reports/eval/campaign --only token-H1000-K0-C1-N4-Q3
 # cap one runner invocation to at most 4 blocks or 1 sweep batch
-yarn eval:run --experiment 1 --ledger simulated --report-dir ../../local/reports/eval/campaign --max-blocks 4 --max-batches 1
+yarn eval:run --experiment 4 --report-dir ../../local/reports/eval/campaign --max-blocks 4 --max-batches 1
 ```
 
 A campaign has a directory of its own, given to the runner by `--report-dir`.
@@ -709,11 +703,9 @@ At the end, the standard output holds a table of the cells of the invocation (th
 | `4` | A cell remains whose probe is estimated longer than the whole chunk: give the invocation a larger `--chunk-minutes`. |
 | `5` | A sweep is suspended: the budget of the chunk was spent over it, the runs that ended are in its journal, and the invocation that follows resumes it. |
 
-A cell on the node needs anvil (Foundry) on the `PATH` and the compiled contracts ([Section 3](#3-building)): every run builds a scenario of its own and starts a node for it.
-The node keeps the states of its older blocks in a cache of its own under the temporary directory of the system, which goes with the node.
-Anvil puts that cache under `~/.foundry/anvil/tmp` by default and removes it for no node: about 2 GB for a cell of 1,000 entries, which a campaign would leave behind a thousand times.
-A node that was killed before it ended leaves its directory behind, and an anvil whose run died keeps running and holding its directory: `yarn campaign:clean` lists what is left and says what holds it, and `--apply` removes what no anvil holds ([Section 13](#13-the-campaign-from-one-command)).
-Select the simulated pair with `--ledger simulated` to measure it alone.
+Every block requires Docker on the host: EVM sides run Foundry `anvil` `1.5.1` in Docker with `--cache-path` mounted on container `tmpfs` (`/anvil-cache`, so no gigabyte-scale state caches accumulate on the host disk), and Fabric sides run `FabricTestLedgerV1` (`v2.1.0`) on an isolated per-block bridge network (`ares-fabric-net-*`).
+If an invocation is killed (`SIGKILL`) before its `finally` block runs, `yarn campaign:clean` lists any leftover `ares-anvil-*`, `ares-fabric-*`, or exited `cactus-connector-fabric-cli` containers, `ares-fabric-net-*` Docker networks, and legacy Anvil disk caches, and `--apply` removes them ([Section 13](#13-the-campaign-from-one-command)).
+Select a specific pair with `--ledger <evm-evm|evm-fabric|fabric-evm|fabric-fabric>` to measure it alone.
 
 ### What a cell leaves behind
 
@@ -724,7 +716,7 @@ Every cell that wrote its report leaves three files in the directory of the repo
 - `registry.jsonl`: one line per cell that finished, in the order they finished; appended to, never rewritten.
 - `experiment-<n>-sweep-<k>.journal.jsonl`: one line per run of the sweep that ended, from which an invocation resumes the sweep (Running an experiment).
 
-The manifest holds the version of its shape; the variables of the cell as it ran; its ledger; the order in which its runs executed; the software (the version of Node, the name and the version of the package, the commit of `HEAD`, whether the tree of the package differed from it, and the versions of forge and of the Solidity compiler when forge is on the `PATH`); the hardware (the platform, the release of its kernel, the architecture, the model and the number of its processors, and its memory); and one entry per run, the warm-up runs included: its name, when it started, how long it took and how it ended.
+The manifest holds the version of its shape; the variables of the cell as it ran; its ledger pair; the containerized ledger instances (`ledgers`, recording image, digest, CPU/memory limits, Fabric orderer `BatchTimeout` / batch settings, start time, and chaincode deploy latency) and per-run `ledgerInstances` mapping (so resumed sweeps that start a new container session record which ledger instance and `sessionTag` namespace prefix each run used); the order in which its runs executed; the software; the hardware; and one entry per run, the warm-up runs included.
 Each run also carries the load averages of the machine (1, 5 and 15 minutes) when the slot of the run began and when the run was over, and the memory free when the slot began.
 The manifest holds the median of the 1-minute load over the measured runs (`medianLoad1m`) and its notes (`notes`), one per measured run that began at or above the threshold of the load.
 The manifest reads no environment variable but `PATH`, and no file of the environment.
@@ -838,12 +830,12 @@ local/venv/bin/pip install -r packages/cactus-plugin-ares-migration/scripts/eval
 ```
 
 `scripts/eval/render-figures.py` and `scripts/eval/render-tables.py` (`scripts/eval/aresfig/`, invoked together by `campaign:render` in [Section 13](#13-the-campaign-from-one-command)) read `csv/` and write three 7.0-inch multi-panel frames at 300 DPI (`figures/{cost,exit,appendix}.{pdf,png}`), per-panel source CSVs (`figures/data/*.csv`) plus `figures/index.md`, and six formatted paper tables in Markdown and LaTeX (`tables/*.{md,tex}`).
-Cells with faults appear exclusively in `exit.csv` and the `exit` frame; gas panels draw from `node` cells only, priced directly from `runs.csv`.
+Cells with faults appear exclusively in `exit.csv` and the `exit` frame; gas panels and tables draw from EVM-target pairs (`evm-evm`, `fabric-evm`) without ever pooling two pairs, priced directly from `runs.csv`. Both `figures/index.md` and `tables/index.md` record the exact container images and versions of `EVM` and `Fabric`.
 `ares-eval-frames.test.ts` and `ares-eval-tables.test.ts` verify all panels and tables against synthetic CSV fixtures when `local/venv` is installed.
 
 ## 13. The campaign from one command
 
-`scripts/eval-bun/eval.ts` (run with Bun, or via `yarn campaign:*`) orchestrates setup, chunked experiment execution, progress reporting, cache cleanup, and full CSV/extrapolation/figure/table rendering from a single entry point and resumes cleanly across interruptions.
+`scripts/eval-bun/eval.ts` (run with Bun, or via `yarn campaign:*`) orchestrates setup, chunked experiment execution, progress reporting, cache/container cleanup, and full CSV/extrapolation/figure/table rendering from a single entry point and resumes cleanly across interruptions.
 
 ```bash
 # the whole campaign: setup, then run, then render
@@ -851,16 +843,18 @@ yarn campaign:all --report-dir ../../local/reports/eval/campaign
 
 # or one step at a time
 yarn campaign:setup --report-dir ../../local/reports/eval/campaign
-yarn campaign:run --report-dir ../../local/reports/eval/campaign --experiment 1 --ledger simulated
+yarn campaign:run --report-dir ../../local/reports/eval/campaign --experiment 1 --ledger evm-evm
 # run with explicit parallelism / CPU core allocation and bounded block / batch counts
-yarn campaign:run --report-dir ../../local/reports/eval/campaign --experiment 1 --workers 4 --cores 8 --max-blocks 12 --max-batches 3
+yarn campaign:run --report-dir ../../local/reports/eval/campaign --experiment 1 --ledger evm-fabric --workers 3 --cores 8 --max-blocks 12 --max-batches 3
 yarn campaign:render --report-dir ../../local/reports/eval/campaign
 yarn campaign:report --report-dir ../../local/reports/eval/campaign
 
-# what the nodes left on the disk: listed; --apply removes what no anvil holds
+# leftover Anvil state caches and Ares Docker containers/networks: listed; --apply removes them
 yarn campaign:clean
 yarn campaign:clean --apply
 ```
+
+Parallel `--workers` are automatically capped from measured container footprints (`FabricTestLedgerV1` ~0.5 GiB steady/peak RSS + ~0.45 GiB transient compiler container; Docker `anvil` ~14 MiB RSS) and host RAM (`maxWorkersForSelection` in `hardware.ts`): `4.5 GiB/worker` on single-Fabric pairs (`evm-fabric`, `fabric-evm`, i.e. max `3` workers on 15.8 GB WSL 2 and `4` on 20 GB), `5.0 GiB/worker` on `fabric-fabric`, `2.0 GiB/worker` (up to `8`) on `evm-evm`, and `1` worker whenever `memberExecutionMode === "multiprocess"` (Experiment 2's IPC blocks) is in the selection. Experiments 1, 3, and 4 may run with parallel workers up to the RAM cap; Experiment 2's multiprocess blocks run sequentially (`--workers 1`).
 
 | Subcommand | What it does | Options |
 |---|---|---|
@@ -868,7 +862,7 @@ yarn campaign:clean --apply
 | `run` | Runs the experiments chunk after chunk, until every experiment asked for is settled | `--report-dir`, `--experiment`, `--ledger`, `--chunk-minutes`, `--max-hours`, `--max-blocks`, `--max-batches`, `--workers`, `--cores`, `--only`, `--remeasure`, `--max-load`, `--warmups`, `--runs`, `--confidence` |
 | `render` | Writes the tables of CSV, the extrapolation, the figures and the tables of the paper | `--report-dir`, `--out-dir`, `--skip-post-process`, `--confidence`, `--python` |
 | `report` | Prints, per experiment and per ledger, a markdown table of where its blocks stand: the blocks done, those that remain and the time they are estimated at from their probes; it starts nothing | `--report-dir`, `--experiment`, `--ledger`, `--only`, `--warmups`, `--runs` |
-| `clean` | Lists the caches of states that anvil kept on the disk, under its directory by default and under the temporary directory of the system, and says what holds each; with `--apply`, stops the anvils of the package whose parent is gone and removes the directories that no anvil holds | `--apply` |
+| `clean` | Lists leftover Anvil disk state caches and Ares Docker containers/networks (`ares-anvil-*`, `ares-fabric-*`, exited `cactus-connector-fabric-cli`, `ares-fabric-net-*`); with `--apply`, stops orphan Anvil processes and removes unheld caches, containers, and networks | `--apply` |
 | `all` | `setup`, then `run`, then `render` | the options of the three |
 
 The six scripts of `package.json` are `campaign:setup`, `campaign:run`, `campaign:render`, `campaign:report`, `campaign:clean` and `campaign:all`.
@@ -1111,7 +1105,8 @@ Every binary and library version in `eval-runner.Dockerfile`, `setup.ts`, `found
 | --- | --- | --- |
 | Node.js | `24.22.1` (with native C `secp256k1`) | `CAMPAIGN_NODE_VERSION` in `src/test/typescript/experiments/eval-campaign/setup.ts` |
 | Bun | `1.4.4` | `eval-runner.Dockerfile` (`BUN_VERSION`) |
-| Foundry (`forge`, `anvil`) | `1.5.1` (`$HOME/.foundry/bin` and `PATH`) | `eval-runner.Dockerfile` (`FOUNDRY_VERSION`), `src/test/typescript/utils/local-evm-node.ts` |
+| Foundry (`forge`, `anvil`) | `1.5.1` (`ghcr.io/foundry-rs/foundry:v1.5.1@sha256:3a70bfa9bd2c732a767bb60d12c8770b40e8f9b6cca28efc4b12b1be81c7f28e` in Docker, plus `$HOME/.foundry/bin` for contract compilation) | `src/test/typescript/utils/docker-anvil-node.ts`, `eval-runner.Dockerfile` |
+| Hyperledger Fabric test ledger | `FabricTestLedgerV1` `v2.1.0` (`ghcr.io/hyperledger-cacti/cactus-fabric2-all-in-one:v2.1.0`, Fabric `2.5.6`, LevelDB, 1 org `Org1MSP`, `BatchTimeout=50ms`) | `src/test/typescript/utils/fabric-aio-ledger.ts` |
 | Solidity compiler | `0.8.20` (`evm_version = "paris"`, `optimizer = true`, `optimizer_runs = 200`, `isolate = false`) | `foundry.toml` |
 | Python & plotting stack | `3.14.6` (`matplotlib==3.11.2`, `numpy==2.5.5`, `pillow==13.0.0`) | `scripts/eval/requirements.txt` |
 | Per-block schedule & CI | `SEED=1`, `--warmups 1` + `--runs 10` + `1` invariant-checked twin run; `--confidence 0.95` target (`[X_(2), X_(9)]` = `97.85%` exact coverage at `n=10`, with obtained intervals & coverage emitted for any `n >= 2`) | `CAMPAIGN` in `src/test/typescript/experiments/utils/experiments.ts`, `MEDIAN_INTERVAL_LEVEL` in `eval-statistics.ts` |
@@ -1149,19 +1144,20 @@ docker run --rm cacti-ares-eval-runner setup --smoke
 docker run --rm --entrypoint forge cacti-ares-eval-runner test
 ```
 
-3. **Quick functional validation (~1 minute)** — runs one 10-entry block across its three granularity levels and renders all CSVs, figures, and tables into `local/reports/smoke-validation`:
+3. **Quick functional validation (~1 minute)** — runs one 10-entry block across its three granularity levels on `evm-evm` and renders all CSVs, figures, and tables into `local/reports/smoke-validation`:
 
 ```bash
 mkdir -p local/reports/smoke-validation
 docker run --rm \
   --user "$(id -u):$(id -g)" \
+  -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$(pwd)/local/reports:/opt/cacti/local/reports" \
   cacti-ares-eval-runner \
   all --report-dir /opt/cacti/local/reports/smoke-validation \
-  --experiment 1 --ledger node --only H10-K0-C1-N4-Q3 --max-load 5
+  --experiment 1 --ledger evm-evm --only H10-K0-C1-N4-Q3 --max-load 5
 ```
 
-4. **Full campaign (Experiments 1–4 across `simulated` and `node`)** — runs in bounded, crash-safe chunks that resume automatically from `<report-dir>/experiment-<n>-state.json` and sweep journals until exit code `0` (settled):
+4. **Full campaign (Experiments 1–4 across `evm-evm`, `evm-fabric`, `fabric-evm`, and `fabric-fabric`)** — runs in bounded, crash-safe chunks that resume automatically from `<report-dir>/experiment-<n>-state.json` and sweep journals until exit code `0` (settled):
 
 ```bash
 mkdir -p local/reports/repro-campaign
@@ -1169,6 +1165,7 @@ while true; do
   set +e
   docker run --rm \
     --user "$(id -u):$(id -g)" \
+    -v /var/run/docker.sock:/var/run/docker.sock \
     -v "$(pwd)/local/reports:/opt/cacti/local/reports" \
     cacti-ares-eval-runner \
     run --report-dir /opt/cacti/local/reports/repro-campaign \

@@ -26,6 +26,7 @@
 import { EvalAsset, EvalDirection } from "../scenarios/eval-scenario";
 import { DEFAULT_TOKEN_HOLDERS } from "../../../../main/typescript/ledgers/token-scenario";
 import { WITHHELD_C_STAR } from "./eval-faults";
+import { EVAL_LEDGER_PAIRS, sourceKindOfPair } from "./eval-block-ledgers";
 import {
   defaultScenarioFactory,
   evalLedgerOf,
@@ -35,8 +36,14 @@ import {
   EvalScenarioFactory,
 } from "./eval-reporter";
 
-/** The ledgers in the order the runner takes them: the simulated pair, which is the faster, first. */
-export const EVAL_LEDGERS: readonly EvalLedger[] = ["simulated", "node"];
+/** All four real-ledger migration pairs, ordered fastest-first (`evm-evm` before Fabric pairs). */
+export const EVAL_LEDGERS: readonly EvalLedger[] = EVAL_LEDGER_PAIRS;
+
+/** Pairs whose source is an EVM ledger (supporting `ASSET=token`). */
+export const EVM_SOURCE_LEDGERS: readonly EvalLedger[] = [
+  "evm-evm",
+  "evm-fabric",
+];
 
 /** How many runs a cell of the campaign gets, and under what seed and committee. */
 export const CAMPAIGN = {
@@ -209,10 +216,12 @@ export function cellsOfGrid(
 ): CampaignCellVariables[] {
   return EVAL_LEDGERS.flatMap((ledger) =>
     grid.flatMap((entry): CampaignCellVariables[] => {
-      if (!(entry.ledgers ?? EVAL_LEDGERS).includes(ledger)) {
+      const asset = entry.asset ?? "token";
+      const defaultLedgers =
+        asset === "token" ? EVM_SOURCE_LEDGERS : EVAL_LEDGERS;
+      if (!(entry.ledgers ?? defaultLedgers).includes(ledger)) {
         return [];
       }
-      const asset = entry.asset ?? "token";
       const committeeSize = entry.committeeSize ?? CAMPAIGN.committeeSize;
       const holders = entry.holdersPerContract ?? DEFAULT_TOKEN_HOLDERS;
       const entries = entriesOf(
@@ -221,9 +230,14 @@ export function cellsOfGrid(
         entry.contracts,
         holders,
       );
+      const direction: EvalDirection =
+        entry.direction ??
+        (sourceKindOfPair(ledger) === "fabric"
+          ? "fabric-to-besu"
+          : "besu-to-fabric");
       return [
         {
-          direction: entry.direction ?? "besu-to-fabric",
+          direction,
           asset,
           keys: entry.keys ?? 0,
           contracts: entry.contracts,
@@ -282,8 +296,8 @@ export const REFERENCE_SHAPE = {
 } as const;
 
 /**
- * The 11 shapes of Experiment 1 (Part B, item 1): 7 shapes up to 1,000
- * entries, plus 2 shapes each at 3,000 and 10,000 entries.
+ * The 9 shapes of Experiment 1: 7 shapes up to 1,000 entries, plus 2 shapes at
+ * 10,000 entries (3,000-entry shapes removed).
  */
 export const SHAPES_OF_THE_STATE: readonly {
   readonly contracts: number;
@@ -296,20 +310,16 @@ export const SHAPES_OF_THE_STATE: readonly {
   { contracts: 1, holdersPerContract: 1_000 },
   { contracts: 10, holdersPerContract: 100 },
   { contracts: 100, holdersPerContract: 10 },
-  { contracts: 1, holdersPerContract: 3_000 },
-  { contracts: 10, holdersPerContract: 300 },
   { contracts: 1, holdersPerContract: 10_000 },
   { contracts: 10, holdersPerContract: 1_000 },
 ];
 
 /**
- * Batch-size, Campaign-1 `packed` (`batchSize = 1`) comparison, multi-caller,
- * and `viewCheck` sweeps (Part B, items 6 & 7). Cells exceeding target limits
- * (`EIP-7825` 16,777,216 gas cap and 30M block gas limit on `node`) are
- * omitted on `node` and recorded as `fits=false` in `cost-k-batching-gas.csv`.
+ * Batch-size, `batchSize = 1` comparison, multi-caller, and `viewCheck` sweeps
+ * across `evm-evm` and `evm-fabric`.
  */
 export const BATCH_AND_CALLER_SWEEPS: readonly GridCell[] = [
-  // Campaign-1 comparison series: `packed` at `batchSize = 1` across 1, 10, 100, 1,000 entries (1 contract).
+  // Single-entry (`batchSize = 1`) comparison series across 1, 10, 100, 1,000 entries (1 contract).
   ...[1, 10, 100, 1_000].map((holdersPerContract) => ({
     contracts: 1,
     holdersPerContract,
@@ -317,20 +327,20 @@ export const BATCH_AND_CALLER_SWEEPS: readonly GridCell[] = [
     batchSize: 1,
     band: `${holdersPerContract.toLocaleString("en-US")} entries, b=1`,
   })),
-  // B6: viewCheck="none" control at N=4 (reference shape).
+  // viewCheck="none" control at N=4 (reference shape).
   {
     contracts: REFERENCE_SHAPE.contracts,
     holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
     viewCheck: "none",
     band: "1,000 entries, view-check control",
   },
-  // B7: batchSize sweep at 1,000 entries (1 contract, N=4, Q=3) on simulated (all 1..1024 fit).
+  // batchSize sweep at 1,000 entries (1 contract, N=4, Q=3) on `evm-fabric` (1..1024).
   ...[4, 64, 256, 1024].map((batchSize) => ({
     contracts: 1,
     holdersPerContract: 1_000,
     level: "packed" as const,
     batchSize,
-    ledgers: ["simulated"] as const,
+    ledgers: ["evm-fabric"] as const,
     band: "1,000 entries, batch sweep",
   })),
   ...[1, 4, 64, 256, 1024].flatMap((batchSize) => [
@@ -339,7 +349,7 @@ export const BATCH_AND_CALLER_SWEEPS: readonly GridCell[] = [
       holdersPerContract: 1_000,
       level: "digest" as const,
       batchSize,
-      ledgers: ["simulated"] as const,
+      ledgers: ["evm-fabric"] as const,
       band: "1,000 entries, batch sweep",
     },
     {
@@ -347,17 +357,17 @@ export const BATCH_AND_CALLER_SWEEPS: readonly GridCell[] = [
       holdersPerContract: 1_000,
       level: "packed-digest" as const,
       batchSize,
-      ledgers: ["simulated"] as const,
+      ledgers: ["evm-fabric"] as const,
       band: "1,000 entries, batch sweep",
     },
   ]),
-  // B7: batchSize sweep on `node` up to each level's EIP-7825 / block-gas limit (64 for packed/digest, 256 for packed-digest).
+  // batchSize sweep on `evm-evm` up to each level's EIP-7825 / block-gas limit (64 for packed/digest, 256 for packed-digest).
   ...[4, 64].map((batchSize) => ({
     contracts: 1,
     holdersPerContract: 1_000,
     level: "packed" as const,
     batchSize,
-    ledgers: ["node"] as const,
+    ledgers: ["evm-evm"] as const,
     band: "1,000 entries, batch sweep",
   })),
   ...[1, 4, 64].map((batchSize) => ({
@@ -365,7 +375,7 @@ export const BATCH_AND_CALLER_SWEEPS: readonly GridCell[] = [
     holdersPerContract: 1_000,
     level: "digest" as const,
     batchSize,
-    ledgers: ["node"] as const,
+    ledgers: ["evm-evm"] as const,
     band: "1,000 entries, batch sweep",
   })),
   ...[1, 4, 64, 256].map((batchSize) => ({
@@ -373,10 +383,10 @@ export const BATCH_AND_CALLER_SWEEPS: readonly GridCell[] = [
     holdersPerContract: 1_000,
     level: "packed-digest" as const,
     batchSize,
-    ledgers: ["node"] as const,
+    ledgers: ["evm-evm"] as const,
     band: "1,000 entries, batch sweep",
   })),
-  // B7: largest fitting batchSize at 10,000 entries (1 contract) alongside default 16.
+  // Largest fitting batchSize at 10,000 entries (1 contract) alongside default 16.
   {
     contracts: 1,
     holdersPerContract: 10_000,
@@ -396,16 +406,17 @@ export const BATCH_AND_CALLER_SWEEPS: readonly GridCell[] = [
     holdersPerContract: 10_000,
     level: "packed-digest",
     batchSize: 256,
+    ledgers: ["evm-evm"],
     band: "10,000 entries, max batch",
   },
-  // B7: parallel staging callers on EVM-EVM (`node`): disjoint W=2, 4 + uncoordinated duplicate W=2.
+  // Parallel staging callers on `evm-evm`: disjoint W=2, 4 + uncoordinated duplicate W=2.
   ...[2, 4].flatMap((stagingCallers) =>
     EXPERIMENT_LEVELS.map((level) => ({
       contracts: 1,
       holdersPerContract: 1_000,
       level,
       stagingCallers,
-      ledgers: ["node"] as const,
+      ledgers: ["evm-evm"] as const,
       band: "1,000 entries, caller sweep",
     })),
   ),
@@ -415,13 +426,16 @@ export const BATCH_AND_CALLER_SWEEPS: readonly GridCell[] = [
     level,
     stagingCallers: 2,
     duplicateStagingCallers: true,
-    ledgers: ["node"] as const,
+    ledgers: ["evm-evm"] as const,
     band: "1,000 entries, duplicate-caller sweep",
   })),
 ];
 
 /**
- * The first experiment, cost by state size, level, batching, and callers.
+ * The first experiment, cost by state size, level, batching, and callers on
+ * `evm-evm` and `evm-fabric` (10,000-entry `packed-digest` runs on `evm-evm`
+ * so 10,000 post-commit claims execute on Anvil rather than 10,000 sequential
+ * Fabric transactions).
  */
 export const EXPERIMENT_1: readonly GridCell[] = [
   ...SHAPES_OF_THE_STATE.flatMap(({ contracts, holdersPerContract }) =>
@@ -429,6 +443,9 @@ export const EXPERIMENT_1: readonly GridCell[] = [
       contracts,
       holdersPerContract,
       level,
+      ...(contracts * holdersPerContract >= 10_000 && level === "packed-digest"
+        ? { ledgers: ["evm-evm"] as const }
+        : {}),
     })),
   ),
   ...BATCH_AND_CALLER_SWEEPS,
@@ -439,7 +456,7 @@ export const COMMITTEES_OF_THE_SWEEP: readonly number[] = [
   1, 3, 4, 7, 10, 13, 16, 19, 31,
 ];
 
-/** Multi-process committee cells on `node` (Part C): dedicated-core N=4,7,10,13 + shared-core N=16,19,31 at 0 ms, plus 10/50/100/200 ms delays at N=4,7. */
+/** Multi-process committee cells on `evm-evm`: dedicated-core N=4,7,10,13 + shared-core N=16,19,31 at 0 ms, plus 10/50/100/200 ms delays at N=4,7. */
 export const MULTIPROCESS_COMMITTEE_SWEEP: readonly GridCell[] = [
   ...[4, 7, 10, 13, 16, 19, 31].map((committeeSize) => ({
     contracts: REFERENCE_SHAPE.contracts,
@@ -447,7 +464,7 @@ export const MULTIPROCESS_COMMITTEE_SWEEP: readonly GridCell[] = [
     committeeSize,
     memberExecutionMode: "multiprocess" as const,
     messageDelayMs: 0,
-    ledgers: ["node"] as const,
+    ledgers: ["evm-evm"] as const,
     band:
       committeeSize <= 13
         ? "1,000 entries, multiprocess"
@@ -460,7 +477,7 @@ export const MULTIPROCESS_COMMITTEE_SWEEP: readonly GridCell[] = [
       committeeSize,
       memberExecutionMode: "multiprocess" as const,
       messageDelayMs,
-      ledgers: ["node"] as const,
+      ledgers: ["evm-evm"] as const,
       band: `1,000 entries, multiprocess ${messageDelayMs} ms`,
     })),
   ),
@@ -530,53 +547,42 @@ export const WAIT_SWEPT_FAULTS: readonly string[] = [
   "silent-view",
 ];
 
-/** The first-regime committees: four with one faulty, seven with one and with two. */
+/**
+ * Lean Experiment 3 grid on `evm-evm` only: measures on-chain gas, bytes, tx
+ * counts, detection latency, exit latency, and fault-detection overhead across
+ * all 26 fault variants on the reference `(N=4, Q=3)` committee, bounded-wait
+ * points `[1, 5, 15]` s on `delayed-transaction` and `silent-view`, the G4c
+ * availability bound `(N=4, F=2)`, and the matched fault-free control.
+ */
 export const COMMITTEES_OF_THE_EXIT: readonly {
   readonly committeeSize: number;
   readonly faultyMembers: number;
-}[] = [
-  { committeeSize: 4, faultyMembers: 1 },
-  { committeeSize: 7, faultyMembers: 1 },
-  { committeeSize: 7, faultyMembers: 2 },
-];
+}[] = [{ committeeSize: 4, faultyMembers: 1 }];
 
-/** The number of faulty members of the committee the waits are swept on: two, the most the largest committee tolerates. */
-const TWO_FAULTY_MEMBERS = 2;
+/** Bounded waits (seconds) swept for wait-governed faults in Experiment 3. */
+export const WAITS_OF_THE_EXIT_SECONDS: readonly number[] = [1, 5, 15];
 
-/** The waits, in seconds, the time to exit is measured against on the committee with two faulty members. */
-export const WAITS_OF_THE_EXIT_SECONDS: readonly number[] = [1, 5, 15, 60];
-
-/** The one wait, in seconds, the cells of the other committees of the exit experiment run with. */
+/** Default wait (seconds) for single-wait fault cells. */
 export const WAIT_OF_ONE_FAULTY_MEMBER_SECONDS = 5;
 
-/**
- * The third experiment, exit under violations: every fault of the
- * catalogue on every committee, at the reference cell and at packed, on
- * both ledgers. The faults the wait takes a hand in are swept over the
- * four waits on the committee with two faulty members and run at one wait
- * on the other two.
- */
 const FIRST_REGIME_EXIT: readonly GridCell[] = COMMITTEES_OF_THE_EXIT.flatMap(
   ({ committeeSize, faultyMembers }) =>
     EXIT_FAULTS.flatMap((id) => {
       const waits: readonly (number | undefined)[] = WAIT_SWEPT_FAULTS.includes(
         id,
       )
-        ? faultyMembers === TWO_FAULTY_MEMBERS
-          ? WAITS_OF_THE_EXIT_SECONDS
-          : [WAIT_OF_ONE_FAULTY_MEMBER_SECONDS]
+        ? WAITS_OF_THE_EXIT_SECONDS
         : [undefined];
       return waits.map((waitSeconds) => ({
         contracts: REFERENCE_SHAPE.contracts,
         holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
         committeeSize,
+        ledgers: ["evm-evm"] as const,
         fault: {
           id,
           faultyMembers,
           ...(waitSeconds === undefined ? {} : { waitSeconds }),
         },
-        // A cell that waits is in a band of its wait: a run of it costs
-        // the wait, which a run of the cell that waits nothing does not.
         ...(waitSeconds === undefined
           ? {}
           : {
@@ -586,28 +592,28 @@ const FIRST_REGIME_EXIT: readonly GridCell[] = COMMITTEES_OF_THE_EXIT.flatMap(
     }),
 );
 
-/** G4c: omit only c* endorsements. No quorum change and no conflicting signatures. */
+/** G4c availability bound: omit only c* endorsements on `(N=4, Q=3, F=2)`. */
 const SECOND_REGIME_EXIT: readonly GridCell[] = [
-  { committeeSize: 4, faultyMembers: 2 },
-  { committeeSize: 7, faultyMembers: 3 },
-  { committeeSize: 7, faultyMembers: 4 },
-].map(({ committeeSize, faultyMembers }) => ({
-  contracts: REFERENCE_SHAPE.contracts,
-  holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
-  committeeSize,
-  fault: { id: WITHHELD_C_STAR, faultyMembers },
-}));
-
-/** Fault-free control cells for Experiment 3's committees `(4, 3)` and `(7, 5)` (B4). */
-export const EXIT_CONTROLS: readonly GridCell[] = [4, 7].map(
-  (committeeSize) => ({
+  {
     contracts: REFERENCE_SHAPE.contracts,
     holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
-    committeeSize,
-  }),
-);
+    committeeSize: 4,
+    ledgers: ["evm-evm"] as const,
+    fault: { id: WITHHELD_C_STAR, faultyMembers: 2 },
+  },
+];
 
-/** First-regime, second-regime, and matched fault-free controls per ledger. */
+/** Matched fault-free control cell for Experiment 3 `(N=4, Q=3)` on `evm-evm`. */
+export const EXIT_CONTROLS: readonly GridCell[] = [
+  {
+    contracts: REFERENCE_SHAPE.contracts,
+    holdersPerContract: REFERENCE_SHAPE.holdersPerContract,
+    committeeSize: 4,
+    ledgers: ["evm-evm"] as const,
+  },
+];
+
+/** Experiment 3: fault detection cost and exit overhead (`evm-evm` only, 32 blocks). */
 export const EXPERIMENT_3: readonly GridCell[] = [
   ...EXIT_CONTROLS,
   ...FIRST_REGIME_EXIT,
@@ -615,11 +621,19 @@ export const EXPERIMENT_3: readonly GridCell[] = [
 ];
 
 /**
- * The oracle track: 1,000 records of the SATP oracle at the three levels,
- * the committee of the campaign, on both ledgers. Six cells.
+ * Experiment 4: cross-pair oracle comparison at the reference 10-contract
+ * shape (1,000 records + 10 nonces = 1,010 entries, 101 per contract,
+ * `N=4, Q=3`) across all four real ledger pairs (`evm-evm`, `evm-fabric`,
+ * `fabric-evm`, `fabric-fabric`) at all three granularity levels (12 blocks).
  */
 export const ORACLE_TRACK: readonly GridCell[] = EXPERIMENT_LEVELS.map(
-  (level) => ({ asset: "oracle", keys: 1_000, contracts: 1, level }),
+  (level) => ({
+    asset: "oracle",
+    keys: REFERENCE_SHAPE.entries,
+    contracts: REFERENCE_SHAPE.contracts,
+    level,
+    ledgers: EVAL_LEDGERS,
+  }),
 );
 
 /** The experiments of the campaign, by number. */

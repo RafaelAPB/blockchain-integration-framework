@@ -1981,7 +1981,7 @@ describe("The escrow of a scenario is deployed for the members of the record", (
   });
 
   test("the scenario hands back the members its escrow is deployed for, and the default factory builds for the record a fault on the configuration leaves", async () => {
-    const { defaultScenarioFactory } = await import("./utils/eval-reporter");
+    const { simulatedScenarioFactory } = await import("./utils/eval-reporter");
     const scenario = await buildEvalScenario(variablesOf(7, 5), {
       agreementMembers: RECORD_FIVE,
     });
@@ -1992,14 +1992,14 @@ describe("The escrow of a scenario is deployed for the members of the record", (
       runs: 1,
       warmups: 0,
       seed: 1,
-      ledger: "simulated",
+      ledger: "evm-fabric",
     } as const;
-    const underTheFault = await defaultScenarioFactory({
+    const underTheFault = await simulatedScenarioFactory({
       ...cell,
       fault: { id: "foreign-digest", faultyMembers: 2 },
     });
     expect(underTheFault.agreementMembers).toEqual(RECORD_FIVE);
-    const honest = await defaultScenarioFactory(cell);
+    const honest = await simulatedScenarioFactory(cell);
     expect(honest.agreementMembers).toEqual(RECORD_SEVEN);
   });
 

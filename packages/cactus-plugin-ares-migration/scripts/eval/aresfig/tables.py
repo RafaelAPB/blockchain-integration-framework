@@ -68,8 +68,20 @@ from fit import fit_line  # noqa: E402
 
 # ---- The names of the campaign ----------------------------------------------
 
-LEDGER_ORDER = ("simulated", "node")
-LEDGER_LABEL = {"simulated": "EVM–Fabric", "node": "EVM–EVM"}
+LEDGER_ORDER = ("evm-evm", "evm-fabric", "fabric-evm", "fabric-fabric")
+LEDGER_LABEL = {
+    "evm-evm": "EVM–EVM",
+    "evm-fabric": "EVM–Fabric",
+    "fabric-evm": "Fabric–EVM",
+    "fabric-fabric": "Fabric–Fabric",
+}
+EVM_TARGET_LEDGERS = ("evm-evm", "fabric-evm")
+LEDGER_TESTBEDS_NOTE = (
+    "Ledger testbeds: EVM = Foundry anvil 1.5.1 in Docker "
+    "(ghcr.io/foundry-rs/foundry:v1.5.1@sha256:3a70bfa9bd2c732a767bb60d12c8770b40e8f9b6cca28efc4b12b1be81c7f28e); "
+    "Fabric = FabricTestLedgerV1 v2.1.0 "
+    "(ghcr.io/hyperledger-cacti/cactus-fabric2-all-in-one:v2.1.0, Hyperledger Fabric 2.5.6, LevelDB)."
+)
 
 LEVEL_ORDER = ("full", "packed", "digest", "packed-digest")
 LEVEL_LABEL = {"packed-digest": "packed digest"}
@@ -569,7 +581,7 @@ FAULT_NOTE = (
 NO_INTERVAL_NOTE = (
     "A median without its interval is that of a single run."
 )
-NO_GAS_NOTE = "A dash in gas: a ledger that meters none, as the simulated pair."
+NO_GAS_NOTE = "A dash in gas: a target ledger that meters none (Fabric)."
 
 CELL_RUNS = (
     "cell",
@@ -1023,6 +1035,7 @@ def exit_table(exits: Csv) -> Table | Skipped:
 
 GAS_RUNS = (
     *CELL_RUNS,
+    "ledger",
     "migrationGranularity",
     "conflicts",
     "abortAt",
@@ -1096,6 +1109,7 @@ def gas_of(run: Row, column: str) -> float | None:
 
 # The columns that say which block a line of the table in gas is of.
 GAS_KEY_COLUMNS = (
+    Column("Ledger"),
     Column("Asset"),
     Column("Shape"),
     Column("Level"),
@@ -1117,14 +1131,14 @@ def gas_columns(unit: str, mark: str) -> tuple[Column, ...]:
 
 
 def gas_table(runs: Csv) -> Table | Skipped:
-    """The gas of the escrow per entry, by entry point and level, on the local node, with its cost in USD: the median over the measured runs of each block of the gas of each entry point over the entries of the block. One line per shape of the scope, level and committee; the claim is the claims of the users after the run at packed digest."""
+    """The gas of the escrow per entry, by entry point and level, on EVM-target pairs, with its cost in USD: the median over the measured runs of each block of the gas of each entry point over the entries of the block. One line per ledger pair, shape of the scope, level and committee; the claim is the claims of the users after the run at packed digest."""
     node = [
         run
         for run in committed_measured(runs.rows)
-        if run["ledger"] == "node" and (number(run["keyCount"]) or 0) > 0
+        if run["ledger"] in EVM_TARGET_LEDGERS and (number(run["keyCount"]) or 0) > 0
     ]
     if not node:
-        return Skipped("no measured run of a block without a fault on the local node")
+        return Skipped("no measured run of a block without a fault on an EVM-target pair")
     try:
         price = usd_per_gas(runs.rows)
     except ValueError as error:
@@ -1137,6 +1151,7 @@ def gas_table(runs: Csv) -> Table | Skipped:
     def place(cell: str) -> tuple:
         first = by_cell[cell][0]
         return (
+            rank(LEDGER_ORDER, first["ledger"]),
             rank(ASSET_ORDER, first["asset"] or DEFAULT_ASSET),
             whole(first["keyCount"]),
             whole(first["contracts"]),
@@ -1165,6 +1180,7 @@ def gas_table(runs: Csv) -> Table | Skipped:
         values.append(per_entry("targetGasTotal"))
         any_claims = any_claims or values[len(ENTRY_POINTS) - 1] is not None
         key = [
+            Text(label(LEDGER_LABEL, first["ledger"])),
             Text(label({}, first["asset"] or DEFAULT_ASSET)),
             Text(shape_of(first)),
             Text(label(LEVEL_LABEL, level_of(first))),
@@ -1199,8 +1215,8 @@ def gas_table(runs: Csv) -> Table | Skipped:
         notes.append(Note(DAGGER, CLAIMS_NOTE))
     return Table(
         "gas",
-        "The gas of the escrow per entry, by entry point and level, on the "
-        "local node, and what it costs in USD.",
+        "The gas of the escrow per entry, by ledger pair, entry point and level, "
+        "on EVM-target pairs, and what it costs in USD.",
         (
             Part("Gas per entry", gas_columns("gas", mark), gas_rows),
             Part("Cost per entry (USD)", gas_columns("USD", mark), usd_rows),
@@ -1569,7 +1585,7 @@ TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         "gas",
-        "The gas per entry by entry point and level on the local node, "
+        "The gas per entry by ledger pair, entry point and level on EVM-target pairs, "
         "with its cost in USD.",
         ((RUNS, GAS_RUNS),),
         gas_table,

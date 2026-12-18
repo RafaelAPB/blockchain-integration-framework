@@ -39,7 +39,12 @@ const EXPERIMENT_NUMBERS = [1, 2, 3, 4] as const;
  * The ledgers as the usage names them; a test holds them to those of the
  * campaign (experiments.ts).
  */
-const LEDGERS: readonly EvalLedger[] = ["simulated", "node"];
+const LEDGERS: readonly EvalLedger[] = [
+  "evm-evm",
+  "evm-fabric",
+  "fabric-evm",
+  "fabric-fabric",
+];
 
 /**
  * Words as a sentence lists them, the last two joined by `or`:
@@ -120,8 +125,9 @@ directory --report-dir names.
                              local/venv/bin/python
   --experiment <n>|all       run, report: the experiment asked for; the four
                              in order with all, and when left out
-  --ledger <simulated|node>  run, report: the ledger of the cells asked for;
-                             both when left out
+  --ledger <pair>            run, report: the ledger pair asked for
+                             (evm-evm, evm-fabric, fabric-evm or fabric-fabric);
+                             all pairs of the grid when left out
   --chunk-minutes <n>        run: what one chunk may take, in minutes; 10
                              when left out
   --max-hours <h>            run: what one invocation may take, in hours,

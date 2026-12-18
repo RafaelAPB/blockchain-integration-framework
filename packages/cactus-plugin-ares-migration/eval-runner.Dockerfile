@@ -22,10 +22,11 @@
 #   mkdir -p local/reports/docker-campaign
 #   docker run --rm --init=false \
 #     --user "$(id -u):$(id -g)" \
+#     -v /var/run/docker.sock:/var/run/docker.sock \
 #     -v "$(pwd)/local/reports:/opt/cacti/local/reports" \
 #     cacti-ares-eval-runner \
 #     run --report-dir /opt/cacti/local/reports/docker-campaign \
-#     --experiment 1 --ledger node --chunk-minutes 30
+#     --experiment 1 --ledger evm-evm --chunk-minutes 30
 #
 # Render CSV tables, extrapolations, PDF/PNG frames, and paper tables:
 #

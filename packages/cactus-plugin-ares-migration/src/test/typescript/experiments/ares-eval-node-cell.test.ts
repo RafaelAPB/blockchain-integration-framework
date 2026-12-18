@@ -117,7 +117,7 @@ function varsAt(
 ): EvalEnvVariables {
   return {
     direction: "besu-to-fabric",
-    ledger: "node",
+    ledger: "evm-evm",
     asset: "token",
     keys: 0,
     contracts: 1,
@@ -133,10 +133,10 @@ function varsAt(
   };
 }
 
-/** The name of the report of the cell at a level: the default level keeps the name it always had, and the node closes it. */
+/** The name of the report of the cell at a level: prefixed by the ledger pair. */
 function reportNameAt(level: MigrationGranularity): string {
   const granularity = level === "packed" ? "" : `-${level}`;
-  return `evm-to-evm-token-H4-K0-C1-N3-Q3${granularity}-node.json`;
+  return `evm-evm-token-H4-K0-C1-N3-Q3${granularity}.json`;
 }
 
 /** A line of an operation log: a JSON value with what every line carries. */
@@ -252,6 +252,7 @@ describeWithNode(
           warmups: 0,
           seed: 1,
           reportDir,
+          scenarioFactory: nodeScenarioFactory,
         });
         const run = cell.runs[0];
         if (run === undefined) {
@@ -458,6 +459,7 @@ describeWithNode(
         warmups: 0,
         seed: 1,
         reportDir,
+        scenarioFactory: nodeScenarioFactory,
       });
       const run = cell.runs[0];
       if (run === undefined) {
@@ -726,6 +728,7 @@ describeWithNode(
           warmups: 0,
           seed: 1,
           reportDir,
+          scenarioFactory: nodeScenarioFactory,
         });
         const run = cell.runs[0];
         if (run === undefined) {

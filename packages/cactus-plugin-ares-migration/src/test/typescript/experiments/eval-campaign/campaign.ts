@@ -78,6 +78,7 @@ import {
 import { EXIT, exitOfSignal } from "./codes";
 import {
   calibrateLogicalProcessors,
+  maxWorkersForSelection,
   mergeWorkerReportDirs,
   partitionCellsAcrossWorkers,
   pinnedLaunch,
@@ -142,7 +143,7 @@ export function smallestCell(): SmallestCell {
   let smallest: SmallestCell | undefined;
   for (const definition of EXPERIMENTS) {
     for (const cell of definition.cells) {
-      if (cell.ledger !== "simulated" || cell.fault !== undefined) {
+      if (cell.ledger !== "evm-evm" || cell.fault !== undefined) {
         continue;
       }
       if (
@@ -155,7 +156,7 @@ export function smallestCell(): SmallestCell {
   }
   if (smallest === undefined) {
     throw new Error(
-      "smallestCell: the campaign holds no cell on the simulated pair without a fault",
+      "smallestCell: the campaign holds no fault-free cell on evm-evm",
     );
   }
   return smallest;
@@ -264,12 +265,11 @@ export function selectionsAskedFor(
 }
 
 /**
- * Whether a cell on the local node is among the selections: its cells then
- * need forge and anvil.
+ * Whether any selected cell uses an EVM ledger (`evm-evm`, `evm-fabric`, or `fabric-evm`).
  */
 export function selectsTheLocalNode(selections: readonly Selection[]): boolean {
   return selections.some((selection) =>
-    selection.cells.some((cell) => cell.ledger === "node"),
+    selection.cells.some((cell) => cell.ledger !== "fabric-fabric"),
   );
 }
 
@@ -662,22 +662,8 @@ export async function runCampaign(
   const chunkMinutes = options.chunkMinutes ?? DEFAULT_CHUNK_MINUTES;
   const reportDir = path.resolve(options.reportDir);
   makeReportDir(reportDir);
-  const workerCount = Math.max(1, options.workers ?? 1);
-  const launch =
-    workerCount === 1 && options.cores !== undefined
-      ? (() => {
-          const calibration = calibrateLogicalProcessors();
-          return pinnedLaunch(
-            baseLaunch,
-            selectCalibratedCores(calibration, options.cores),
-            calibration,
-          );
-        })()
-      : baseLaunch;
-  if (workerCount > 1) {
-    const calibration = calibrateLogicalProcessors();
-    const activeCores = selectCalibratedCores(calibration, options.cores);
-    const coreSlices = splitCoresAcrossWorkers(activeCores, workerCount);
+  const requestedWorkers = Math.max(1, options.workers ?? 1);
+  if (requestedWorkers > 1) {
     const selections = selectionsAskedFor(
       options.experiments,
       options.ledger,
@@ -697,7 +683,15 @@ export async function runCampaign(
       options.maxBlocks === undefined
         ? pendingCells
         : pendingCells.slice(0, options.maxBlocks);
-    if (cappedCells.length > 0) {
+    const ramCap = maxWorkersForSelection(requestedWorkers, cappedCells);
+    if (ramCap.reason !== null) {
+      err(ramCap.reason);
+    }
+    const workerCount = ramCap.workers;
+    if (workerCount > 1 && cappedCells.length > 0) {
+      const calibration = calibrateLogicalProcessors();
+      const activeCores = selectCalibratedCores(calibration, options.cores);
+      const coreSlices = splitCoresAcrossWorkers(activeCores, workerCount);
       const buckets = partitionCellsAcrossWorkers(cappedCells, workerCount);
       const workerDirs = buckets.map((_, idx) =>
         path.join(reportDir, "workers", `worker-${idx}`),
@@ -773,6 +767,17 @@ export async function runCampaign(
       }
     }
   }
+  const launch =
+    options.cores !== undefined
+      ? (() => {
+          const calibration = calibrateLogicalProcessors();
+          return pinnedLaunch(
+            baseLaunch,
+            selectCalibratedCores(calibration, options.cores),
+            calibration,
+          );
+        })()
+      : baseLaunch;
   const logFile = path.join(reportDir, CAMPAIGN_LOG_FILE);
   const stateFile = path.join(reportDir, CAMPAIGN_STATE_FILE);
 

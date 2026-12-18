@@ -124,12 +124,13 @@ def _left_out(without: Sequence[float]) -> str:
 
 
 def _staged_gas(
-    gas: Mapping[str, io.Stat], ledger: str, level: str
+    gas: Mapping[tuple[str, str], io.Stat], ledger: str, level: str
 ) -> tuple[object, object, object]:
-    """The gas of a staging transaction of a level, as three fields of a table of data: its median and its interval, and empty where the ledger meters none."""
-    if ledger != "node" or level not in gas:
+    """The gas of a staging transaction of a ledger pair and level, as three fields of a table of data: its median and its interval, and empty where the target ledger meters none."""
+    if ledger not in style.EVM_TARGET_LEDGERS or (ledger, level) not in gas:
         return (None, None, None)
-    return (gas[level].median, gas[level].low, gas[level].high)
+    stat = gas[(ledger, level)]
+    return (stat.median, stat.low, stat.high)
 
 
 def _sweeps_left_out(others: Sequence[Sweep]) -> str:
@@ -1603,7 +1604,7 @@ def _throughput(
     tables hold no sweep, it is the numbers this panel draws.
     """
     slug = "throughput"
-    shows = "the entries per second against the number of entries, on both ledgers"
+    shows = "the entries per second against the number of entries, by ledger pair and level"
     if runs is None:
         return Skipped(letter, slug, shows, "no table of the measured runs")
     missing = _first_missing(runs, ("keysPerSecond", "ledger", "keys", "contracts"))
@@ -1716,10 +1717,25 @@ def _gas(
     missing = _first_missing_gas(runs)
     if missing is not None:
         return Skipped(letter, slug, shows, f"runs.csv has no column {missing}")
-    node = io.select(runs, ledger="node", committee=committee)
+    gas_ledger = "evm-evm"
+    node = io.select(runs, ledger="evm-evm", committee=committee)
+    other_evm = io.select(runs, ledger="fabric-evm", committee=committee)
+    if not len(node) and len(other_evm):
+        gas_ledger = "fabric-evm"
+        node = other_evm
+    elif len(node) and len(other_evm):
+        notes.append(
+            f"panel ({letter}) draws gas per entry on {style.LEDGER_LABEL['evm-evm']} alone "
+            f"({_many(io.cell_count(other_evm), 'block')} on {style.LEDGER_LABEL['fabric-evm']} "
+            "are not pooled with it)"
+        )
+    shows = (
+        f"the gas per entry on {style.LEDGER_LABEL.get(gas_ledger, gas_ledger)} "
+        "by entry point and by level, with its cost in ETH on the axis at the right"
+    )
     if not len(node):
         return Skipped(
-            letter, slug, shows, "no committed run without a fault on the local node"
+            letter, slug, shows, "no committed run without a fault on an EVM-target pair"
         )
     entries = io.entries(node)
     counted = np.isfinite(entries) & (entries > 0)
@@ -1739,7 +1755,7 @@ def _gas(
             continue
         groups[(str(level), float(size))] = (heights, target, io.cell_count(table))
     if not groups:
-        return Skipped(letter, slug, shows, "the local node meters no gas in these tables")
+        return Skipped(letter, slug, shows, "the EVM-target pair meters no gas in these tables")
     drawn = _ordered(style.LEVEL_ORDER, [level for level, _ in groups])
     # The places of the levels and the numbers of entries are those of the
     # panels above, that a group stands at the same place across the frame;
@@ -2159,7 +2175,7 @@ def _committee_cost(
 
 
 def cost(tables: io.Tables, palette: style.Palette) -> Frame:
-    """The frame of the cost, in six panels: (a) the latency of each phase stacked against the entries on the simulated pair; (b) the same on the local node, with the baseline; (c) the entries per second on both ledgers; (d) the gas per entry on the local node; (e) the latency against the committee; (f) the fixed cost and the cost per member of each phase."""
+    """The frame of the cost, in six panels: (a) the latency of each phase stacked against the entries on EVM–Fabric; (b) the same on EVM–EVM, with the baseline; (c) the entries per second by ledger pair; (d) the gas per entry on EVM–EVM; (e) the latency against the committee; (f) the fixed cost and the cost per member of each phase."""
     notes: list[str] = []
     runs = None if tables.runs is None else io.measured(tables.runs)
     asset = _asset_runs(runs, notes)
@@ -2180,8 +2196,8 @@ def cost(tables: io.Tables, palette: style.Palette) -> Frame:
                  "Verification sums members’ pre-approval checks, not the offline judge. "
                  "The overlapping approval round is not stacked. Gas bands exclude deployment.")
     panels = (
-        _latency(phase_runs, palette, "a", "simulated", committee, sizes, levels),
-        _latency(phase_runs, palette, "b", "node", committee, sizes, levels),
+        _latency(phase_runs, palette, "a", "evm-fabric", committee, sizes, levels),
+        _latency(phase_runs, palette, "b", "evm-evm", committee, sizes, levels),
         _throughput(asset, palette, "c", committee, sizes),
         _gas(asset, palette, "d", committee, levels, sizes, notes),
         _committee(sweeps, phase_runs, palette, "e"),
@@ -3201,8 +3217,8 @@ def _staging_call(
     """The panel of the cost of one staging call by level and by ledger: the median duration of the staging calls of a run, and over the runs of a level, the median with its interval; on the local node, the gas of a staging transaction on the axis at the right."""
     slug = "staging-call"
     shows = (
-        "the duration of one staging call by level and by ledger, and on the "
-        "local node the gas of a staging transaction"
+        "the duration of one staging call by level and by ledger pair, and on "
+        "EVM-target pairs the gas of a staging transaction"
     )
     if runs is None:
         return Skipped(letter, slug, shows, "no table of the measured runs")
@@ -3221,18 +3237,21 @@ def _staging_call(
             durations[place] = stat
     if not durations:
         return Skipped(letter, slug, shows, "no measured run holds a staging call")
-    gas: dict[str, io.Stat] = {}
+    gas: dict[tuple[str, str], io.Stat] = {}
     if tables.receipts is not None:
         receipts = io.select(tables.receipts, entryPoint=STAGING_METHODS)
         for (ledger, level), values in _per_run(receipts, runs, "gasUsed").items():
             stat = io.stats(values)
-            if ledger == "node" and stat is not None and stat.median > 0:
-                gas[level] = stat
-    ledgers = _ordered(style.LEDGER_ORDER, [ledger for ledger, _ in durations])
-    # Every level with a duration or a staging transaction has a place of
-    # its own: a level the local node meters and never timed still has its
-    # column, and its transaction is read in it.
-    levels = _ordered(style.LEVEL_ORDER, [level for _, level in durations] + list(gas))
+            if ledger in style.EVM_TARGET_LEDGERS and stat is not None and stat.median > 0:
+                gas[(ledger, level)] = stat
+    ledgers = _ordered(
+        style.LEDGER_ORDER,
+        [ledger for ledger, _ in durations] + [ledger for ledger, _ in gas],
+    )
+    levels = _ordered(
+        style.LEVEL_ORDER,
+        [level for _, level in durations] + [level for _, level in gas],
+    )
     header = (
         "ledger",
         "level",
@@ -3258,11 +3277,27 @@ def _staging_call(
         )
         for (ledger, level), stat in sorted(durations.items())
     ]
-    # A transaction of a level that was never timed: a row of its gas alone.
     data += [
-        ("node", level, stat.count, None, None, None, None, stat.median, stat.low, stat.high)
-        for level, stat in sorted(gas.items(), key=lambda item: levels.index(item[0]))
-        if ("node", level) not in durations
+        (
+            ledger,
+            level,
+            stat.count,
+            None,
+            None,
+            None,
+            None,
+            stat.median,
+            stat.low,
+            stat.high,
+        )
+        for (ledger, level), stat in sorted(
+            gas.items(),
+            key=lambda item: (
+                _rank(style.LEDGER_ORDER, item[0][0]),
+                levels.index(item[0][1]),
+            ),
+        )
+        if (ledger, level) not in durations
     ]
 
     def draw(axes: plt.Axes) -> list[Artist]:
@@ -3289,7 +3324,7 @@ def _staging_call(
                 )
         axes.set_xticks(range(len(ledgers)), [style.LEDGER_LABEL.get(l, l) for l in ledgers])
         axes.set_xlim(-0.6, len(ledgers) - 0.4)
-        axes.set_xlabel("Ledger")
+        axes.set_xlabel("Ledger pair")
         values = _ends([[(0.0, stat) for stat in durations.values()]])
         if max(values) / max(min(values), 1e-12) >= LOG_SPAN:
             _log_axis(axes, values, "Duration of a staging call (ms)")
@@ -3303,35 +3338,29 @@ def _staging_call(
             high = twin.get_ylim()[1]
             twin.set_yticks(ticks[(ticks >= 0) & (ticks <= high)])
             twin.yaxis.set_major_formatter(FuncFormatter(tick_text))
-            node = ledgers.index("node")
-            for place, level in enumerate(levels):
-                stat = gas.get(level)
-                if stat is None:
+            for at, ledger in enumerate(ledgers):
+                if ledger not in style.EVM_TARGET_LEDGERS:
                     continue
-                # The diamond takes the level of the transaction it draws:
-                # the column of the level, its colour on the edge and on the
-                # interval, and a face of white, as it is read on the axis
-                # at the right and not on the one of the durations. It stands
-                # a little to the right of the marker of the duration, that
-                # the interval of the one is not read as that of the other.
-                colour = _level_colour(palette, level)
-                twin.errorbar(
-                    [node + _offset(len(levels), place) + GAS_OFFSET],
-                    [stat.median],
-                    yerr=_spread([stat]),
-                    color=colour,
-                    marker="D",
-                    markerfacecolor="white",
-                    markeredgecolor=colour,
-                    markeredgewidth=0.6,
-                    capsize=1.6,
-                    elinewidth=0.6,
-                    capthick=0.6,
-                    linestyle="none",
-                    zorder=4,
-                )
-            # The legend names the diamonds by a neutral edge: they take the
-            # colour of their level one by one.
+                for place, level in enumerate(levels):
+                    stat = gas.get((ledger, level))
+                    if stat is None:
+                        continue
+                    colour = _level_colour(palette, level)
+                    twin.errorbar(
+                        [at + _offset(len(levels), place) + GAS_OFFSET],
+                        [stat.median],
+                        yerr=_spread([stat]),
+                        color=colour,
+                        marker="D",
+                        markerfacecolor="white",
+                        markeredgecolor=colour,
+                        markeredgewidth=0.6,
+                        capsize=1.6,
+                        elinewidth=0.6,
+                        capthick=0.6,
+                        linestyle="none",
+                        zorder=4,
+                    )
             handles.append(
                 _mark("gas of a staging transaction (offset)", "D", style.EDGE, face="white")
             )
@@ -3346,7 +3375,7 @@ def _staging_call(
         header,
         data,
         CORNERS,
-        None if "node" in ledgers else "no run on the local node",
+        None if any(l in ledgers for l in style.EVM_TARGET_LEDGERS) else "no run on an EVM-target pair",
         draw,
     )
 

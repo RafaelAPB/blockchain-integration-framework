@@ -60,6 +60,14 @@ import {
   evalReportFileName,
   EvalRunResult,
 } from "./eval-reporter";
+import {
+  ManifestLedgerInstance,
+  RunLedgerInstanceRefs,
+  pairDisplayLabel,
+  pairUsesEvm,
+  sourceKindOfPair,
+  targetKindOfPair,
+} from "./eval-block-ledgers";
 import { EvalSlot, medianOf } from "./eval-statistics";
 import { streamLines } from "./json-lines";
 
@@ -132,11 +140,16 @@ export interface EvalRunTiming {
   readonly status: "committed" | "aborted" | "failed";
   /** The load of the machine around the run: when its slot began and when the run was over. */
   readonly load: RunLoad;
+  /** Which real-ledger container instance(s) and namespace prefix this run used. */
+  readonly ledgerInstances?: RunLedgerInstanceRefs;
+  /** Container metadata of the block ledger session that served this run. */
+  readonly sessionLedgers?: readonly ManifestLedgerInstance[];
 }
 
 /** A result that carries what the reporter observed of its runs as it ran them. */
 export interface EvalCellResultWithTimings extends EvalCellResult {
   readonly runTimings?: readonly EvalRunTiming[];
+  readonly ledgers?: readonly ManifestLedgerInstance[];
 }
 
 /**
@@ -177,6 +190,8 @@ export interface ManifestRun {
    * machine, and in a manifest written before the load was recorded.
    */
   readonly load?: RunLoad;
+  /** Which real-ledger container instance(s) and namespace prefix this run used. */
+  readonly ledgerInstances?: RunLedgerInstanceRefs;
 }
 
 /** The manifest of a cell, as it is written beside its report. */
@@ -184,14 +199,16 @@ export interface EvalManifest {
   readonly schemaVersion: typeof MANIFEST_SCHEMA_VERSION;
   /** The variables of the cell as it ran: those of its report, with the runs and the warm-ups it was given. */
   readonly variables: EvalEnvVariables;
-  /** The ledger the cell ran on: the pair of simulated facades, or the local node; the simulated pair when the variables name none. */
+  /** The real-ledger migration pair (`evm-evm`, `evm-fabric`, `fabric-evm`, `fabric-fabric`). */
   readonly ledger: EvalLedger;
-  /** Human-readable pair label (`"EVM-Fabric"` or `"EVM-EVM"`). */
+  /** Human-readable pair label (`"EVM–EVM"`, `"EVM–Fabric"`, `"Fabric–EVM"`, `"Fabric–Fabric"`). */
   readonly directionPair?: string;
-  /** Source and target ledger runtime kinds (F6). */
+  /** Source and target ledger runtime kinds. */
   readonly sourceLedgerKind?: string;
   readonly targetLedgerKind?: string;
-  /** Node chain, mining, gas, and compiler parameters when `ledger === "node"` (F6). */
+  /** Real-ledger container instances (image, digest, CPU/RAM/tmpfs limits, ordererBatch, startMs, deployMs). */
+  readonly ledgers?: readonly ManifestLedgerInstance[];
+  /** Node chain, mining, gas, and compiler parameters when an EVM side is present. */
   readonly nodeParameters?: {
     readonly chainId: number;
     readonly blockGasLimit: number;
@@ -308,6 +325,9 @@ export function timedRunsOf(
       durationMs: timing.durationMs,
       status: timing.status,
       load: timing.load,
+      ...(timing.ledgerInstances === undefined
+        ? {}
+        : { ledgerInstances: timing.ledgerInstances }),
     }));
 }
 
@@ -391,24 +411,27 @@ export async function writeManifest(
     );
   }
   const ledger = evalLedgerOf(cell.variables);
-  const directionPair =
-    ledger === "node"
-      ? "EVM-EVM"
-      : cell.variables.direction === "besu-to-fabric"
-        ? "EVM-Fabric"
-        : "Fabric-EVM";
+  const directionPair = pairDisplayLabel(ledger);
   const sourceLedgerKind =
-    ledger === "node"
-      ? "evm-node"
-      : cell.variables.direction === "besu-to-fabric"
-        ? "simulated-besu"
-        : "simulated-fabric";
+    sourceKindOfPair(ledger) === "evm"
+      ? "foundry-anvil-docker"
+      : "fabric-test-ledger-v1";
   const targetLedgerKind =
-    ledger === "node"
-      ? "evm-node"
-      : cell.variables.direction === "besu-to-fabric"
-        ? "simulated-fabric"
-        : "simulated-besu";
+    targetKindOfPair(ledger) === "evm"
+      ? "foundry-anvil-docker"
+      : "fabric-test-ledger-v1";
+
+  const ledgerById = new Map<string, ManifestLedgerInstance>();
+  for (const timing of timings ?? []) {
+    for (const inst of timing.sessionLedgers ?? []) {
+      ledgerById.set(`${inst.role}:${inst.instanceId}`, inst);
+    }
+  }
+  for (const inst of cell.ledgers ?? []) {
+    ledgerById.set(`${inst.role}:${inst.instanceId}`, inst);
+  }
+  const ledgers = [...ledgerById.values()];
+
   const manifest: EvalManifest = {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     variables: variablesAsRun(cell),
@@ -416,7 +439,8 @@ export async function writeManifest(
     directionPair,
     sourceLedgerKind,
     targetLedgerKind,
-    ...(ledger === "node"
+    ...(ledgers.length > 0 ? { ledgers } : {}),
+    ...(pairUsesEvm(ledger)
       ? {
           nodeParameters: {
             chainId: 31_337,

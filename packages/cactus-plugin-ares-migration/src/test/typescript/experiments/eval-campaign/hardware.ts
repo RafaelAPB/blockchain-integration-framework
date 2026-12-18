@@ -289,6 +289,58 @@ export function splitCoresAcrossWorkers(
   );
 }
 
+export interface WorkerRamCap {
+  readonly workers: number;
+  readonly reason: string | null;
+}
+
+/**
+ * Caps parallel workers based on measured container footprints and host RAM:
+ * - `memberExecutionMode === "multiprocess"` runs sequentially (`workers = 1`).
+ * - `fabric-fabric` blocks start 2 `FabricTestLedgerV1` containers per worker
+ *   (~1.0 GiB container RSS + ~0.5 GiB transient compiler + Node heap -> 5 GiB/worker).
+ * - `evm-fabric` / `fabric-evm` blocks start 1 `FabricTestLedgerV1` + 1 Anvil
+ *   container per worker (4.5 GiB/worker -> max 3 workers on 15.8 GB WSL 2,
+ *   4 workers on 20 GB WSL 2).
+ * - `evm-evm` blocks start 1 lightweight Anvil container (~14 MiB RSS -> 2 GiB/worker).
+ */
+export function maxWorkersForSelection(
+  requestedWorkers: number,
+  cells: readonly CampaignCellVariables[],
+  totalRamBytes = os.totalmem(),
+): WorkerRamCap {
+  const requested = Math.max(1, requestedWorkers);
+  if (requested === 1 || cells.length === 0) {
+    return { workers: 1, reason: null };
+  }
+  if (cells.some((c) => c.memberExecutionMode === "multiprocess")) {
+    return {
+      workers: 1,
+      reason:
+        "multiprocess committee blocks spawn per-member OS processes and must run with --workers 1",
+    };
+  }
+  const hasFabricFabric = cells.some((c) => c.ledger === "fabric-fabric");
+  const hasSingleFabric = cells.some(
+    (c) => c.ledger === "evm-fabric" || c.ledger === "fabric-evm",
+  );
+  const gib = 1024 ** 3;
+  const totalGiB = totalRamBytes / gib;
+  const perWorkerGiB = hasFabricFabric ? 5.0 : hasSingleFabric ? 4.5 : 2.0;
+  const hardMax = hasFabricFabric || hasSingleFabric ? MAX_CAMPAIGN_WORKERS : 8;
+  const ramMax = Math.max(
+    1,
+    Math.min(hardMax, Math.floor(totalGiB / perWorkerGiB)),
+  );
+  if (requested <= ramMax) {
+    return { workers: requested, reason: null };
+  }
+  return {
+    workers: ramMax,
+    reason: `capped --workers from ${requested} to ${ramMax} for ${totalGiB.toFixed(1)} GiB host RAM (${perWorkerGiB.toFixed(1)} GiB/worker budget)`,
+  };
+}
+
 /** Balanced disjoint partition of cells across `workerCount` workers (`>= 1`). */
 export function partitionCellsAcrossWorkers(
   cells: readonly CampaignCellVariables[],

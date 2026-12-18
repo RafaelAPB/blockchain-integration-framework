@@ -39,119 +39,138 @@ import {
 /**
  * @title AresKV
  *
- * The ares-kv chaincode: one TypeScript chaincode deployed per namespace,
- * implementing both roles of the migration (besu<->fabric evaluation):
+ * Multi-tenant TypeScript Fabric chaincode implementing both roles of Ares
+ * state migration so a single chaincode deployment per block serves every KV
+ * namespace and every escrow instance across runs without key collisions:
  *
- *  KV store role  - a string-key/string-value namespace whose contract-
- *                   maintained Merkle root is refreshed on every write
- *                   (Put/Get/GetAll/GetRoot), plus a burn-on-source
- *                   Freeze() that marks the namespace MIGRATED and refuses
- *                   further writes.
- *  Escrow role    - the migration escrow: the contract in which the writers
- *                   stage the endorsed plan and through which the plan is
- *                   delivered by one commit (InitEscrow, Prepare, StoreBatch,
- *                   Approve, Commit, Claim). Staged state is never readable as
- *                   final state before the commit; the delivered state is
- *                   read through the escrow's own views, never from the
- *                   plain keys.
- *
- * The escrow applies the rules of escrow-rules.ts, the verbatim copy of the
- * protocol core's rules that the Solidity escrow implements as well:
- *
- *   InitEscrow  fixes the committee (the member identities), the quorum and
- *               the migration granularity, once, at deployment.
- *   Prepare     records that the calling member prepares the tuple (c*, d*,
- *               leafCount, depth); the first tuple that the quorum of
- *               distinct members prepares the escrow.
- *   Stage       verifies one plan transaction against the tree with root
- *               d* and stores it at its leaf index; a resubmission changes
- *               nothing. The form of the level packed.
- *   StageBatch  verifies one block of the plan, several transactions with
- *               one proof, against d*: at digest it stores the key and the
- *               leaf digest of each transaction, at packed digest one bit
- *               per leaf. The form of the levels digest and packed digest.
- *   Approve     records one approval of (c*, d*) per member identity.
- *   Commit      once the quorum is reached and every leaf of the plan is
- *               staged, makes the staged entries the final state (FinalGet,
- *               FinalGetAll); no work is done per entry.
- *   Claim       at packed digest, after the commit: verifies one transaction
- *               against d* and writes it as final; the call of its user.
- *
- * The delivered entries are enumerated in the order of the leaf indices,
- * whatever the order of the claims.
- *
- * Discipline violations are thrown as errors whose message starts with the
- * violation name of the rules (e.g. "staging-before-prepared: ..."), the name
- * the Solidity escrow reverts with, so callers map rejections precisely.
- *
- * Key layout inside one deployment's namespace:
- *   plain keys          - business KV entries of the KV-store role; these,
- *                         and only these, enter the KV Merkle tree.
- *   composite keys      - escrow staging and metadata; never part of the KV
- *                         tree.
- *   reserved plain keys - "ares.status", "ares.activations",
- *                         "ares.commitRecord", "ares.escrow": escrow
- *                         lifecycle state, filtered out of the KV tree.
+ *  KV store role  - string-key/string-value namespaces (`ares.kv` composite
+ *                   keys prefixed by `namespace`) with contract-maintained
+ *                   Keccak-256 Merkle roots (`Put`, `PutBatch`, `Get`,
+ *                   `GetAll`, `GetRoot`), source cut-off `Snapshot` /
+ *                   `Unfreeze` (`FROZEN`), and burn-on-source `Freeze`
+ *                   (`MIGRATED`).
+ *  Escrow role    - namespaced migration escrows (`InitEscrow`, `Prepare`,
+ *                   `StoreBatch`, `Approve`, `Commit`, `Claim` + views),
+ *                   delegating all state transitions to the verbatim copy of
+ *                   `escrow-rules.ts`.
  */
 
-const STATUS_NAME = "ares.status";
-const ACTIVATIONS_NAME = "ares.activations";
-const COMMIT_RECORD_NAME = "ares.commitRecord";
-const ESCROW_STATE_NAME = "ares.escrow";
+const KV_OBJECT_TYPE = "ares.kv";
 const META_OBJECT_TYPE = "ares.meta";
-const ROOT_META_ATTRIBUTE = "root";
+const ESCROW_OBJECT_TYPE = "ares.escrow";
 const STAGED_OBJECT_TYPE = "ares.staged";
 const CLAIMED_OBJECT_TYPE = "ares.claimed";
 const KEY_LEAF_OBJECT_TYPE = "ares.keyLeaf";
+
+const ROOT_META_ATTR = "root";
+const STATUS_META_ATTR = "status";
+const SNAPSHOT_META_ATTR = "snapshot";
+
+const ESCROW_STATE_ATTR = "state";
+const COMMIT_RECORD_ATTR = "commitRecord";
+const ACTIVATIONS_ATTR = "activations";
+
 const STATUS_OPEN = "OPEN";
+const STATUS_FROZEN = "FROZEN";
 const STATUS_MIGRATED = "MIGRATED";
 
 @Info({
   title: "AresKV",
-  description:
-    "Ares migration KV namespace and escrow chaincode (besu<->fabric evaluation)",
+  description: "Multi-tenant Ares migration KV namespace and escrow chaincode",
 })
 export class AresKV extends Contract {
   constructor() {
     super();
   }
 
+  /** Returns the caller's exact Fabric clientIdentity ID string. */
+  @Transaction(false)
+  @Returns("string")
+  public async WhoAmI(ctx: Context): Promise<string> {
+    return ctx.clientIdentity.getID();
+  }
+
   // ---- KV store role -------------------------------------------------------
 
-  /** Writes one key and rebuilds the namespace Merkle root. */
+  /** Writes one key in `namespace` and refreshes the namespace Merkle root. */
   @Transaction()
   @Returns("boolean")
-  public async Put(ctx: Context, key: string, value: string): Promise<boolean> {
-    await this.assertNotMigrated(ctx);
-    if (key.length === 0) {
-      throw new Error("invalid-entry: empty keys are not storable");
-    }
-    await ctx.stub.putState(key, Buffer.from(value, "utf8"));
-    await this.refreshRoot(ctx);
+  public async Put(
+    ctx: Context,
+    namespace: string,
+    key: string,
+    value: string,
+  ): Promise<boolean> {
+    const ns = this.checkNamespace(namespace);
+    await this.assertWritable(ctx, ns);
+    this.checkPlainKey(key);
+    const leaves = await this.plainLeavesMap(ctx, ns);
+    leaves.set(key, value);
+    await ctx.stub.putState(
+      ctx.stub.createCompositeKey(KV_OBJECT_TYPE, [ns, key]),
+      Buffer.from(value, "utf8"),
+    );
+    await this.writeRootFromMap(ctx, ns, leaves);
     return true;
   }
 
-  /** Reads one key (empty string when absent). */
+  /**
+   * Writes a batch of keys (`{"k":"v",...}`) in `namespace` in one transaction
+   * and rebuilds the namespace Merkle root once over the merged entries.
+   */
+  @Transaction()
+  @Returns("boolean")
+  public async PutBatch(
+    ctx: Context,
+    namespace: string,
+    entriesJson: string,
+  ): Promise<boolean> {
+    const ns = this.checkNamespace(namespace);
+    await this.assertWritable(ctx, ns);
+    const batch = this.parseStringRecord(entriesJson, "entriesJson");
+    const pairs = Object.entries(batch);
+    const leaves = await this.plainLeavesMap(ctx, ns);
+    for (const [key, value] of pairs) {
+      this.checkPlainKey(key);
+      leaves.set(key, value);
+      await ctx.stub.putState(
+        ctx.stub.createCompositeKey(KV_OBJECT_TYPE, [ns, key]),
+        Buffer.from(value, "utf8"),
+      );
+    }
+    await this.writeRootFromMap(ctx, ns, leaves);
+    return true;
+  }
+
+  /** Reads one key in `namespace` (empty string when absent). */
   @Transaction(false)
   @Returns("string")
-  public async Get(ctx: Context, key: string): Promise<string> {
-    const bytes = await ctx.stub.getState(key);
+  public async Get(
+    ctx: Context,
+    namespace: string,
+    key: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    if (key.length === 0 || this.hasForbiddenRune(key)) {
+      return "";
+    }
+    const bytes = await ctx.stub.getState(
+      ctx.stub.createCompositeKey(KV_OBJECT_TYPE, [ns, key]),
+    );
     return bytes === undefined || bytes.length === 0
       ? ""
       : Buffer.from(bytes).toString("utf8");
   }
 
   /**
-   * Returns every plain key/value entry plus the contract-maintained root:
-   * `{"entries":{...},"root":"..."}`. Readers rebuild the tree locally and
-   * must verify equality with `root` before signing a view.
+   * Returns every key/value entry in `namespace` plus the contract-maintained
+   * Merkle root: `{"entries":{...},"root":"..."}`.
    */
   @Transaction(false)
   @Returns("string")
-  public async GetAll(ctx: Context): Promise<string> {
-    const leaves = await this.plainLeaves(ctx);
-    // Without a prototype: a key named like a member of Object.prototype
-    // is an entry like any other.
+  public async GetAll(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const leaves = await this.plainLeaves(ctx, ns);
     const entries: Record<string, string> = Object.create(null);
     for (const leaf of leaves) {
       entries[leaf.key] = leaf.value;
@@ -159,60 +178,125 @@ export class AresKV extends Contract {
     return JSON.stringify({ entries, root: merkleRootOf(leaves) });
   }
 
-  /** The stored contract-maintained namespace Merkle root. */
+  /** The stored contract-maintained Merkle root of `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async GetRoot(ctx: Context): Promise<string> {
+  public async GetRoot(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
     const stored = await ctx.stub.getState(
-      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ROOT_META_ATTRIBUTE]),
+      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ns, ROOT_META_ATTR]),
     );
     return stored === undefined || stored.length === 0
-      ? merkleRootOf(await this.plainLeaves(ctx))
+      ? merkleRootOf(await this.plainLeaves(ctx, ns))
       : Buffer.from(stored).toString("utf8");
   }
 
   /**
-   * Burn-on-source: marks the namespace MIGRATED and refuses further writes.
+   * Source cut-off freeze + root commitment: freezes `namespace` (`FROZEN`),
+   * computes and pins its Merkle root, and returns `{"root","entryCount","txId"}`.
    */
   @Transaction()
-  @Returns("boolean")
-  public async Freeze(ctx: Context): Promise<boolean> {
-    if (await this.statusIs(ctx, STATUS_MIGRATED)) {
+  @Returns("string")
+  public async Snapshot(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const currentStatus = await this.readStatus(ctx, ns);
+    if (currentStatus === STATUS_MIGRATED) {
       throw new Error("already-migrated: namespace is already MIGRATED");
     }
-    await ctx.stub.putState(STATUS_NAME, Buffer.from(STATUS_MIGRATED, "utf8"));
+    const leaves = await this.plainLeaves(ctx, ns);
+    const root = merkleRootOf(leaves);
+    const snapshot = {
+      root,
+      entryCount: leaves.length,
+      txId: ctx.stub.getTxID(),
+    };
+    await ctx.stub.putState(
+      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ns, ROOT_META_ATTR]),
+      Buffer.from(root, "utf8"),
+    );
+    await ctx.stub.putState(
+      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ns, STATUS_META_ATTR]),
+      Buffer.from(STATUS_FROZEN, "utf8"),
+    );
+    await ctx.stub.putState(
+      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ns, SNAPSHOT_META_ATTR]),
+      Buffer.from(JSON.stringify(snapshot), "utf8"),
+    );
+    return JSON.stringify(snapshot);
+  }
+
+  /** Returns the recorded `Snapshot` metadata JSON for `namespace`, or `""` if none. */
+  @Transaction(false)
+  @Returns("string")
+  public async GetSnapshot(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const bytes = await ctx.stub.getState(
+      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ns, SNAPSHOT_META_ATTR]),
+    );
+    return bytes === undefined || bytes.length === 0
+      ? ""
+      : Buffer.from(bytes).toString("utf8");
+  }
+
+  /** Lifts a temporary `FROZEN` snapshot lock on abort; refuses if permanently `MIGRATED`. */
+  @Transaction()
+  @Returns("boolean")
+  public async Unfreeze(ctx: Context, namespace: string): Promise<boolean> {
+    const ns = this.checkNamespace(namespace);
+    if ((await this.readStatus(ctx, ns)) === STATUS_MIGRATED) {
+      throw new Error("already-migrated: namespace is permanently MIGRATED");
+    }
+    await ctx.stub.putState(
+      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ns, STATUS_META_ATTR]),
+      Buffer.from(STATUS_OPEN, "utf8"),
+    );
     return true;
   }
 
-  /** Namespace lifecycle: OPEN or MIGRATED (post-freeze). */
+  /**
+   * Burn-on-source decommission: permanently marks `namespace` `MIGRATED` and
+   * refuses all further writes.
+   */
+  @Transaction()
+  @Returns("boolean")
+  public async Freeze(ctx: Context, namespace: string): Promise<boolean> {
+    const ns = this.checkNamespace(namespace);
+    if ((await this.readStatus(ctx, ns)) === STATUS_MIGRATED) {
+      throw new Error("already-migrated: namespace is already MIGRATED");
+    }
+    await ctx.stub.putState(
+      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ns, STATUS_META_ATTR]),
+      Buffer.from(STATUS_MIGRATED, "utf8"),
+    );
+    return true;
+  }
+
+  /** Namespace lifecycle: `OPEN`, `FROZEN`, or `MIGRATED`. */
   @Transaction(false)
   @Returns("string")
-  public async Status(ctx: Context): Promise<string> {
-    return (await this.statusIs(ctx, STATUS_MIGRATED))
-      ? STATUS_MIGRATED
-      : STATUS_OPEN;
+  public async Status(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return this.readStatus(ctx, ns);
   }
 
   // ---- Migration escrow role ----------------------------------------------
 
   /**
-   * Fixes the approvers of the escrow: the client identities of the members
-   * of the agreement record of the run, the only ones that may prepare and
-   * approve (the escrow refuses any other as not a member), the quorum of
-   * prepares that prepares the escrow and of approvals a commit needs, and
-   * the migration granularity: what the escrow stores for each entry of the
-   * plan, as "packed", "digest" or "packed-digest". Once, at deployment.
+   * Configures the escrow instance under `namespace` once: fixes the member
+   * client identities, quorum, granularity, and optional `globalTimeoutHeight`.
    */
   @Transaction()
   @Returns("boolean")
   public async InitEscrow(
     ctx: Context,
+    namespace: string,
     membersJson: string,
     quorum: string,
     granularity: string,
-    globalTimeoutHeight = "",
+    globalTimeoutHeight: string,
   ): Promise<boolean> {
-    if (await this.escrowIsConfigured(ctx)) {
+    const ns = this.checkNamespace(namespace);
+    if (await this.escrowIsConfigured(ctx, ns)) {
       throw new Error(
         "escrow-already-configured: the committee, the quorum and the granularity are fixed once, at deployment",
       );
@@ -238,43 +322,46 @@ export class AresKV extends Contract {
     if (typeof state === "string") {
       throw new Error(`${state}: the escrow configuration was refused`);
     }
-    await this.saveEscrow(ctx, state);
+    await this.saveEscrow(ctx, ns, state);
     return true;
   }
 
-  /** The level the escrow stores, as InitEscrow named it. */
+  /** The level the escrow under `namespace` stores, as InitEscrow named it. */
   @Transaction(false)
   @Returns("string")
-  public async Granularity(ctx: Context): Promise<string> {
-    return (await this.loadEscrow(ctx)).migrationGranularity;
+  public async Granularity(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return (await this.loadEscrow(ctx, ns)).migrationGranularity;
   }
 
-  /** The global timeout height delta_G configured at deployment. */
+  /** The global timeout height delta_G configured for `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async GlobalTimeout(ctx: Context): Promise<string> {
-    return String((await this.loadEscrow(ctx)).globalTimeoutHeight);
+  public async GlobalTimeout(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return String((await this.loadEscrow(ctx, ns)).globalTimeoutHeight);
   }
 
   /**
-   * Records that the calling member prepares the tuple (c*, d*, leafCount,
-   * depth), once per member and tuple. The first tuple that the quorum of
-   * distinct members prepares the escrow; an prepare of another tuple counts
-   * for nothing.
+   * Records that the calling member prepares `(c*, d*, leafCount, depth)` on
+   * escrow `namespace`.
    */
   @Transaction()
   @Returns("boolean")
   public async Prepare(
     ctx: Context,
+    namespace: string,
     cStar: string,
     dStar: string,
     leafCount: string,
     depth: string,
   ): Promise<boolean> {
+    const ns = this.checkNamespace(namespace);
     const member = ctx.clientIdentity.getID();
-    const state = await this.loadEscrow(ctx);
+    const state = await this.loadEscrow(ctx, ns);
     await this.apply(
       ctx,
+      ns,
       prepareEscrow(
         keccak256Hashing,
         state,
@@ -289,15 +376,14 @@ export class AresKV extends Contract {
   }
 
   /**
-   * Stores one aligned batch of the plan (from 1 entry upwards) with one
-   * Merkle proof against P_root (`dStar`) at every granularity. Each staged
-   * entry is persisted under its own composite key rather than rewriting one
-   * blob.
+   * Stores one aligned batch of the plan with one Merkle proof against `dStar`
+   * on escrow `namespace`.
    */
   @Transaction()
   @Returns("boolean")
   public async StoreBatch(
     ctx: Context,
+    namespace: string,
     cStar: string,
     dStar: string,
     firstIndex: string,
@@ -306,6 +392,7 @@ export class AresKV extends Contract {
     entriesJson: string,
     proofJson: string,
   ): Promise<boolean> {
+    const ns = this.checkNamespace(namespace);
     const first = this.parseCount(firstIndex, "firstIndex");
     const size = this.parseCount(blockSize, "blockSize");
     const entries = this.parseStringArray(entriesJson, "entries");
@@ -320,28 +407,27 @@ export class AresKV extends Contract {
         keys.push(parsed.key);
       }
     }
-    const state = await this.loadEscrowSlice(ctx, indices, keys);
-    await this.apply(
-      ctx,
-      storeBatchEscrow(keccak256Hashing, state, cStar, dStar, {
-        firstIndex: first,
-        blockSize: size,
-        blockRoot,
-        entries,
-        proof: this.parseStringArray(proofJson, "proof"),
-      }),
-    );
-    return true;
+    const state = await this.loadEscrowSlice(ctx, ns, indices, keys);
+    const result = storeBatchEscrow(keccak256Hashing, state, cStar, dStar, {
+      firstIndex: first,
+      blockSize: size,
+      blockRoot,
+      entries,
+      proof: this.parseStringArray(proofJson, "proof"),
+    });
+    await this.apply(ctx, ns, result);
+    return result.ok ? result.changed : false;
   }
 
   /**
    * At packed digest, after the commit: verifies one transaction of the plan
-   * against the tree with root d* and writes it under its own composite key.
+   * against `dStar` and writes it under its own composite key in `namespace`.
    */
   @Transaction()
   @Returns("boolean")
   public async Claim(
     ctx: Context,
+    namespace: string,
     cStar: string,
     dStar: string,
     leafIndex: string,
@@ -350,10 +436,12 @@ export class AresKV extends Contract {
     value: string,
     proofJson: string,
   ): Promise<boolean> {
+    const ns = this.checkNamespace(namespace);
     const index = this.parseCount(leafIndex, "leafIndex");
-    const state = await this.loadEscrowSlice(ctx, [index], [key], true);
+    const state = await this.loadEscrowSlice(ctx, ns, [index], [key], true);
     await this.apply(
       ctx,
+      ns,
       claimEscrow(
         keccak256Hashing,
         state,
@@ -367,78 +455,116 @@ export class AresKV extends Contract {
     return true;
   }
 
-  /** Records the approval of the prepared pair by the calling member, once. */
+  /** Records the approval of `(c*, d*)` by the calling member on `namespace`. */
   @Transaction()
   @Returns("boolean")
   public async Approve(
     ctx: Context,
+    namespace: string,
     cStar: string,
     dStar: string,
   ): Promise<boolean> {
+    const ns = this.checkNamespace(namespace);
     const member = ctx.clientIdentity.getID();
-    const state = await this.loadEscrow(ctx);
-    await this.apply(ctx, approveEscrow(state, cStar, dStar, member));
+    const state = await this.loadEscrow(ctx, ns);
+    await this.apply(ctx, ns, approveEscrow(state, cStar, dStar, member));
     return true;
   }
 
   /**
-   * The single O(1) activation of the staged plan: once the quorum is reached
-   * and every leaf of the plan is staged, the staged entries become the final
-   * state and the commit is recorded. No work is done per entry.
+   * O(1) activation of the staged plan on `namespace`.
    */
   @Transaction()
   @Returns("boolean")
-  public async Commit(ctx: Context, currentHeight = ""): Promise<boolean> {
-    const state = await this.loadEscrow(ctx);
+  public async Commit(ctx: Context, namespace: string): Promise<boolean> {
+    return this.commitAt(ctx, namespace, undefined);
+  }
+
+  /**
+   * O(1) activation of the staged plan on `namespace` checked against `currentHeight`.
+   */
+  @Transaction()
+  @Returns("boolean")
+  public async CommitAtHeight(
+    ctx: Context,
+    namespace: string,
+    currentHeight: string,
+  ): Promise<boolean> {
     const height =
       currentHeight.length === 0
         ? undefined
         : this.parseCount(currentHeight, "currentHeight");
+    return this.commitAt(ctx, namespace, height);
+  }
+
+  private async commitAt(
+    ctx: Context,
+    namespace: string,
+    height: number | undefined,
+  ): Promise<boolean> {
+    const ns = this.checkNamespace(namespace);
+    const state = await this.loadEscrow(ctx, ns);
     const committed = commitEscrow(state, height);
     if (!committed.ok) {
       throw new Error(`${committed.violation}: the commit was refused`);
     }
     await ctx.stub.putState(
-      COMMIT_RECORD_NAME,
+      ctx.stub.createCompositeKey(ESCROW_OBJECT_TYPE, [ns, COMMIT_RECORD_ATTR]),
       Buffer.from(JSON.stringify(committed.state.commit), "utf8"),
     );
-    await ctx.stub.putState(ACTIVATIONS_NAME, Buffer.from("1", "utf8"));
-    await this.apply(ctx, committed);
+    await ctx.stub.putState(
+      ctx.stub.createCompositeKey(ESCROW_OBJECT_TYPE, [ns, ACTIVATIONS_ATTR]),
+      Buffer.from("1", "utf8"),
+    );
+    await this.apply(ctx, ns, committed);
     return true;
   }
 
-  /** Number of commit activations recorded (0 before commit, exactly 1 after). */
+  /** Number of commit activations recorded on `namespace` (0 or 1). */
   @Transaction(false)
   @Returns("string")
-  public async ActivationCount(ctx: Context): Promise<string> {
-    const bytes = await ctx.stub.getState(ACTIVATIONS_NAME);
+  public async ActivationCount(
+    ctx: Context,
+    namespace: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const bytes = await ctx.stub.getState(
+      ctx.stub.createCompositeKey(ESCROW_OBJECT_TYPE, [ns, ACTIVATIONS_ATTR]),
+    );
     return bytes === undefined || bytes.length === 0
       ? "0"
       : Buffer.from(bytes).toString("utf8");
   }
 
-  /** Final (activated) state as `{"k":"v"}`, or "" before the commit. */
+  /** Final (activated) state of `namespace` as `{"k":"v"}`, or `""` before commit. */
   @Transaction(false)
   @Returns("string")
-  public async FinalGetAll(ctx: Context): Promise<string> {
-    const meta = await this.loadEscrow(ctx);
+  public async FinalGetAll(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const meta = await this.loadEscrow(ctx, ns);
     if (meta.phase !== "COMMITTED") {
       return "";
     }
-    const state = await this.loadFullEscrow(ctx, meta);
+    const state = await this.loadFullEscrow(ctx, ns, meta);
     return JSON.stringify(deliveredState(state));
   }
 
-  /** The final value of a key, or "" (until the commit, and when absent). O(1) composite-key lookup. */
+  /** The final value of `key` in `namespace`, or `""`. O(1) composite-key lookup. */
   @Transaction(false)
   @Returns("string")
-  public async FinalGet(ctx: Context, key: string): Promise<string> {
-    const meta = await this.loadEscrow(ctx);
+  public async FinalGet(
+    ctx: Context,
+    namespace: string,
+    key: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const meta = await this.loadEscrow(ctx, ns);
     if (meta.phase !== "COMMITTED" || key.length === 0) {
       return "";
     }
     const state = await this.loadEscrowSlice(
       ctx,
+      ns,
       [],
       [key],
       meta.migrationGranularity === "packed-digest",
@@ -447,16 +573,22 @@ export class AresKV extends Contract {
     return stagedGet(keccak256Hashing, state, key) ?? "";
   }
 
-  /** IMigratedState.finalHas: "true" once committed when `key` holds a final entry. */
+  /** IMigratedState.finalHas on `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async FinalHas(ctx: Context, key: string): Promise<string> {
-    const meta = await this.loadEscrow(ctx);
+  public async FinalHas(
+    ctx: Context,
+    namespace: string,
+    key: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const meta = await this.loadEscrow(ctx, ns);
     if (meta.phase !== "COMMITTED" || key.length === 0) {
       return "false";
     }
     const state = await this.loadEscrowSlice(
       ctx,
+      ns,
       [],
       [key],
       meta.migrationGranularity === "packed-digest",
@@ -465,22 +597,25 @@ export class AresKV extends Contract {
     return String(finalHas(keccak256Hashing, state, key));
   }
 
-  /** IMigratedState.finalVerify: O(1) verification of `(key, layer, value)` against committed state. */
+  /** IMigratedState.finalVerify on `namespace`. */
   @Transaction(false)
   @Returns("string")
   public async FinalVerify(
     ctx: Context,
+    namespace: string,
     key: string,
     layer: string,
     value: string,
   ): Promise<string> {
-    const meta = await this.loadEscrow(ctx);
+    const ns = this.checkNamespace(namespace);
+    const meta = await this.loadEscrow(ctx, ns);
     const layerNum = this.parseCount(layer, "layer");
     if (meta.phase !== "COMMITTED" || key.length === 0) {
       return "false";
     }
     const state = await this.loadEscrowSlice(
       ctx,
+      ns,
       [],
       [key],
       meta.migrationGranularity === "packed-digest",
@@ -489,14 +624,12 @@ export class AresKV extends Contract {
     return String(finalVerify(keccak256Hashing, state, key, layerNum, value));
   }
 
-  /**
-   * The number of final entries: 0 until the commit; then the number of the
-   * plan's transactions, or at packed digest the number the users claimed.
-   */
+  /** Number of final entries in `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async FinalCount(ctx: Context): Promise<string> {
-    const state = await this.loadEscrow(ctx);
+  public async FinalCount(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const state = await this.loadEscrow(ctx, ns);
     if (state.phase !== "COMMITTED") {
       return "0";
     }
@@ -507,20 +640,21 @@ export class AresKV extends Contract {
     );
   }
 
-  /**
-   * The key of the final entry at a position: the leaf of that index at
-   * packed and digest; at packed digest the claimed leaf of that rank among
-   * the claimed leaves, in the order of their indices.
-   */
+  /** Key of the final entry at `position` in `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async FinalKeyAt(ctx: Context, position: string): Promise<string> {
-    const meta = await this.loadEscrow(ctx);
+  public async FinalKeyAt(
+    ctx: Context,
+    namespace: string,
+    position: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const meta = await this.loadEscrow(ctx, ns);
     const at = this.parseCount(position, "position");
     if (meta.phase !== "COMMITTED") {
       throw new Error(`invalid-entry: no final entry at position ${position}`);
     }
-    const state = await this.loadFullEscrow(ctx, meta);
+    const state = await this.loadFullEscrow(ctx, ns, meta);
     const entries = stagedInDeliveryOrder(state);
     if (at >= entries.length) {
       throw new Error(`invalid-entry: no final entry at position ${position}`);
@@ -528,16 +662,22 @@ export class AresKV extends Contract {
     return entries[at]?.key ?? "";
   }
 
-  /** The value staged for a key, or "" (publicly checkable, never final before the commit). O(1) composite-key lookup. */
+  /** Staged value for `key` in `namespace`, or `""`. */
   @Transaction(false)
   @Returns("string")
-  public async StagedGet(ctx: Context, key: string): Promise<string> {
+  public async StagedGet(
+    ctx: Context,
+    namespace: string,
+    key: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
     if (key.length === 0) {
       return "";
     }
-    const meta = await this.loadEscrow(ctx);
+    const meta = await this.loadEscrow(ctx, ns);
     const state = await this.loadEscrowSlice(
       ctx,
+      ns,
       [],
       [key],
       meta.migrationGranularity === "packed-digest",
@@ -546,17 +686,20 @@ export class AresKV extends Contract {
     return stagedGet(keccak256Hashing, state, key) ?? "";
   }
 
-  /**
-   * The entry a leaf holds as `{"layer","key","value"}`, or "": at digest the
-   * value is the leaf digest; at packed digest nothing until the user claims.
-   */
+  /** Entry at `leafIndex` in `namespace` as `{"layer","key","value"}`, or `""`. */
   @Transaction(false)
   @Returns("string")
-  public async StagedEntry(ctx: Context, leafIndex: string): Promise<string> {
-    const meta = await this.loadEscrow(ctx);
+  public async StagedEntry(
+    ctx: Context,
+    namespace: string,
+    leafIndex: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const meta = await this.loadEscrow(ctx, ns);
     const at = this.parseCount(leafIndex, "leafIndex");
     const state = await this.loadEscrowSlice(
       ctx,
+      ns,
       [at],
       [],
       meta.migrationGranularity === "packed-digest",
@@ -566,44 +709,75 @@ export class AresKV extends Contract {
     return entry === undefined ? "" : JSON.stringify(entry);
   }
 
-  /** The number of entries the users claimed; 0 under another granularity. */
+  /** Number of claimed entries in `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async ClaimedCount(ctx: Context): Promise<string> {
-    return String(claimedCountOf(await this.loadEscrow(ctx)));
+  public async ClaimedCount(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return String(claimedCountOf(await this.loadEscrow(ctx, ns)));
   }
 
-  /** Whether the entry of a leaf was claimed. */
+  /** Whether `leafIndex` was claimed in `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async IsClaimed(ctx: Context, leafIndex: string): Promise<string> {
-    const meta = await this.loadEscrow(ctx);
+  public async IsClaimed(
+    ctx: Context,
+    namespace: string,
+    leafIndex: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const meta = await this.loadEscrow(ctx, ns);
     const at = this.parseCount(leafIndex, "leafIndex");
-    const state = await this.loadEscrowSlice(ctx, [at], [], true, meta);
+    const state = await this.loadEscrowSlice(ctx, ns, [at], [], true, meta);
     return String(isClaimed(state, at));
   }
 
-  /** Whether the leaf at an index is staged. */
+  /** Whether `leafIndex` is staged in `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async IsStaged(ctx: Context, leafIndex: string): Promise<string> {
-    const meta = await this.loadEscrow(ctx);
+  public async IsStaged(
+    ctx: Context,
+    namespace: string,
+    leafIndex: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const meta = await this.loadEscrow(ctx, ns);
     const at = this.parseCount(leafIndex, "leafIndex");
-    const state = await this.loadEscrowSlice(ctx, [at], [], false, meta);
+    const state = await this.loadEscrowSlice(ctx, ns, [at], [], false, meta);
     return String(isStaged(state, at));
   }
 
-  /** The members that prepared the tuple, as a JSON array; none when no member did. */
+  /** Batch staged check (`JSON` boolean array) for `[firstIndex, firstIndex + count)` in `namespace`. */
+  @Transaction(false)
+  @Returns("string")
+  public async IsStagedBatch(
+    ctx: Context,
+    namespace: string,
+    firstIndex: string,
+    count: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const meta = await this.loadEscrow(ctx, ns);
+    const first = this.parseCount(firstIndex, "firstIndex");
+    const size = this.parseCount(count, "count");
+    const indices = Array.from({ length: size }, (_, offset) => first + offset);
+    const state = await this.loadEscrowSlice(ctx, ns, indices, [], false, meta);
+    return JSON.stringify(indices.map((idx) => isStaged(state, idx)));
+  }
+
+  /** Members that prepared `(c*, d*, leafCount, depth)` in `namespace`. */
   @Transaction(false)
   @Returns("string")
   public async Preparers(
     ctx: Context,
+    namespace: string,
     cStar: string,
     dStar: string,
     leafCount: string,
     depth: string,
   ): Promise<string> {
-    const state = await this.loadEscrow(ctx);
+    const ns = this.checkNamespace(namespace);
+    const state = await this.loadEscrow(ctx, ns);
     return JSON.stringify(
       preparersOf(keccak256Hashing, state, {
         cStar,
@@ -616,59 +790,93 @@ export class AresKV extends Contract {
 
   @Transaction(false)
   @Returns("string")
-  public async IsPrepared(ctx: Context): Promise<string> {
-    return String((await this.loadEscrow(ctx)).phase === "PREPARED");
+  public async IsPrepared(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return String((await this.loadEscrow(ctx, ns)).phase === "PREPARED");
   }
 
   @Transaction(false)
   @Returns("string")
-  public async IsCommitted(ctx: Context): Promise<string> {
-    return String((await this.loadEscrow(ctx)).phase === "COMMITTED");
+  public async IsCommitted(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return String((await this.loadEscrow(ctx, ns)).phase === "COMMITTED");
   }
 
-  /** Number of staged leaves: with an entry, or with a bit at packed digest. */
+  /** Number of staged leaves in `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async StagedCount(ctx: Context): Promise<string> {
-    return String(stagedCountOf(await this.loadEscrow(ctx)));
+  public async StagedCount(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return String(stagedCountOf(await this.loadEscrow(ctx, ns)));
   }
 
-  /** Whether every leaf of the plan is staged, i.e., the staged set is the plan. */
+  /** Whether every leaf of the plan is staged in `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async FullyStaged(ctx: Context): Promise<string> {
-    return String(escrowFullyStaged(await this.loadEscrow(ctx)));
+  public async FullyStaged(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return String(escrowFullyStaged(await this.loadEscrow(ctx, ns)));
   }
 
-  /** Number of distinct member approvals recorded. */
+  /** Number of distinct member approvals recorded in `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async ApprovalCount(ctx: Context): Promise<string> {
-    return String((await this.loadEscrow(ctx)).approvals.length);
+  public async ApprovalCount(ctx: Context, namespace: string): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return String((await this.loadEscrow(ctx, ns)).approvals.length);
   }
 
-  /** The recorded commit, or "" when the escrow never committed. */
+  /** Recorded commit JSON in `namespace`, or `""` before commit. */
   @Transaction(false)
   @Returns("string")
-  public async GetCommitRecord(ctx: Context): Promise<string> {
-    const bytes = await ctx.stub.getState(COMMIT_RECORD_NAME);
+  public async GetCommitRecord(
+    ctx: Context,
+    namespace: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    const bytes = await ctx.stub.getState(
+      ctx.stub.createCompositeKey(ESCROW_OBJECT_TYPE, [ns, COMMIT_RECORD_ATTR]),
+    );
     return bytes === undefined || bytes.length === 0
       ? ""
       : Buffer.from(bytes).toString("utf8");
   }
 
-  /** The escrow state as JSON (committee, prepares, staged entries, approvals). */
+  /** Full escrow state as JSON for `namespace`. */
   @Transaction(false)
   @Returns("string")
-  public async EscrowStateJson(ctx: Context): Promise<string> {
-    return JSON.stringify(await this.loadFullEscrow(ctx));
+  public async EscrowStateJson(
+    ctx: Context,
+    namespace: string,
+  ): Promise<string> {
+    const ns = this.checkNamespace(namespace);
+    return JSON.stringify(await this.loadFullEscrow(ctx, ns));
   }
 
   // ---- Internals -----------------------------------------------------------
 
-  /** Loads O(1) escrow header metadata (without per-leaf composite entries). */
-  private async loadEscrow(ctx: Context): Promise<EscrowState> {
-    const bytes = await ctx.stub.getState(ESCROW_STATE_NAME);
+  private hasForbiddenRune(text: string): boolean {
+    return text.includes("\u0000") || text.includes("\u{10FFFF}");
+  }
+
+  private checkNamespace(namespace: string): string {
+    if (namespace.length === 0 || this.hasForbiddenRune(namespace)) {
+      throw new Error("invalid-namespace: namespace must be non-empty UTF-8");
+    }
+    return namespace;
+  }
+
+  private checkPlainKey(key: string): void {
+    if (key.length === 0 || this.hasForbiddenRune(key)) {
+      throw new Error("invalid-entry: empty or control-rune keys are refused");
+    }
+  }
+
+  /** Loads O(1) escrow header metadata for `namespace`. */
+  private async loadEscrow(ctx: Context, ns: string): Promise<EscrowState> {
+    const bytes = await ctx.stub.getState(
+      ctx.stub.createCompositeKey(ESCROW_OBJECT_TYPE, [ns, ESCROW_STATE_ATTR]),
+    );
     if (bytes === undefined || bytes.length === 0) {
       throw new Error(
         "staging-before-prepared: the escrow is not configured; InitEscrow fixes the committee at deployment",
@@ -678,17 +886,18 @@ export class AresKV extends Contract {
   }
 
   /**
-   * Hydrates only the composite keys needed for a single Stage, StageBatch,
-   * Claim, FinalGet, StagedGet, IsStaged, IsClaimed, or StagedEntry call.
+   * Hydrates only the composite keys needed for a single StoreBatch, Claim,
+   * FinalGet, StagedGet, IsStaged, IsClaimed, or StagedEntry call on `ns`.
    */
   private async loadEscrowSlice(
     ctx: Context,
+    ns: string,
     indices: readonly number[],
     keys: readonly string[],
     withClaimed = false,
     preloaded?: EscrowState,
   ): Promise<EscrowState> {
-    const meta = preloaded ?? (await this.loadEscrow(ctx));
+    const meta = preloaded ?? (await this.loadEscrow(ctx, ns));
     const staged: Record<number, EscrowEntry> = {};
     const stagedLeaves: Record<number, boolean> = {};
     const claimed: Record<number, EscrowEntry> = {};
@@ -700,7 +909,7 @@ export class AresKV extends Contract {
       }
       const keyId = keyIdOf(keccak256Hashing, rawKey);
       const ownerBytes = await ctx.stub.getState(
-        ctx.stub.createCompositeKey(KEY_LEAF_OBJECT_TYPE, [keyId]),
+        ctx.stub.createCompositeKey(KEY_LEAF_OBJECT_TYPE, [ns, keyId]),
       );
       if (ownerBytes !== undefined && ownerBytes.length > 0) {
         const ownerIdx = Number(Buffer.from(ownerBytes).toString("utf8"));
@@ -713,7 +922,7 @@ export class AresKV extends Contract {
         continue;
       }
       const stagedBytes = await ctx.stub.getState(
-        ctx.stub.createCompositeKey(STAGED_OBJECT_TYPE, [String(idx)]),
+        ctx.stub.createCompositeKey(STAGED_OBJECT_TYPE, [ns, String(idx)]),
       );
       if (stagedBytes !== undefined && stagedBytes.length > 0) {
         const raw = Buffer.from(stagedBytes).toString("utf8");
@@ -725,7 +934,7 @@ export class AresKV extends Contract {
       }
       if (withClaimed) {
         const claimedBytes = await ctx.stub.getState(
-          ctx.stub.createCompositeKey(CLAIMED_OBJECT_TYPE, [String(idx)]),
+          ctx.stub.createCompositeKey(CLAIMED_OBJECT_TYPE, [ns, String(idx)]),
         );
         if (claimedBytes !== undefined && claimedBytes.length > 0) {
           claimed[idx] = JSON.parse(
@@ -743,14 +952,15 @@ export class AresKV extends Contract {
     };
   }
 
-  /** Reconstructs the complete EscrowState across all leaf indices for bulk views. */
+  /** Reconstructs the complete EscrowState across all leaf indices for `ns`. */
   private async loadFullEscrow(
     ctx: Context,
+    ns: string,
     preloaded?: EscrowState,
   ): Promise<EscrowState> {
-    const meta = preloaded ?? (await this.loadEscrow(ctx));
+    const meta = preloaded ?? (await this.loadEscrow(ctx, ns));
     const indices = Array.from({ length: meta.leafCount }, (_, idx) => idx);
-    const slice = await this.loadEscrowSlice(ctx, indices, [], true, meta);
+    const slice = await this.loadEscrowSlice(ctx, ns, indices, [], true, meta);
     const keyLeaf: Record<string, number> = {};
     for (const [idx, entry] of Object.entries(slice.staged)) {
       keyLeaf[keyIdOf(keccak256Hashing, entry.key)] = Number(idx);
@@ -761,35 +971,41 @@ export class AresKV extends Contract {
     return { ...slice, keyLeaf };
   }
 
-  private async escrowIsConfigured(ctx: Context): Promise<boolean> {
-    const bytes = await ctx.stub.getState(ESCROW_STATE_NAME);
+  private async escrowIsConfigured(ctx: Context, ns: string): Promise<boolean> {
+    const bytes = await ctx.stub.getState(
+      ctx.stub.createCompositeKey(ESCROW_OBJECT_TYPE, [ns, ESCROW_STATE_ATTR]),
+    );
     return bytes !== undefined && bytes.length > 0;
   }
 
-  private async saveEscrow(ctx: Context, state: EscrowState): Promise<void> {
+  private async saveEscrow(
+    ctx: Context,
+    ns: string,
+    state: EscrowState,
+  ): Promise<void> {
     for (const [idx, entry] of Object.entries(state.staged)) {
       await ctx.stub.putState(
-        ctx.stub.createCompositeKey(STAGED_OBJECT_TYPE, [idx]),
+        ctx.stub.createCompositeKey(STAGED_OBJECT_TYPE, [ns, idx]),
         Buffer.from(JSON.stringify(entry), "utf8"),
       );
     }
     for (const [idx, flag] of Object.entries(state.stagedLeaves)) {
       if (flag) {
         await ctx.stub.putState(
-          ctx.stub.createCompositeKey(STAGED_OBJECT_TYPE, [idx]),
+          ctx.stub.createCompositeKey(STAGED_OBJECT_TYPE, [ns, idx]),
           Buffer.from("1", "utf8"),
         );
       }
     }
     for (const [idx, entry] of Object.entries(state.claimed)) {
       await ctx.stub.putState(
-        ctx.stub.createCompositeKey(CLAIMED_OBJECT_TYPE, [idx]),
+        ctx.stub.createCompositeKey(CLAIMED_OBJECT_TYPE, [ns, idx]),
         Buffer.from(JSON.stringify(entry), "utf8"),
       );
     }
     for (const [keyId, idx] of Object.entries(state.keyLeaf)) {
       await ctx.stub.putState(
-        ctx.stub.createCompositeKey(KEY_LEAF_OBJECT_TYPE, [keyId]),
+        ctx.stub.createCompositeKey(KEY_LEAF_OBJECT_TYPE, [ns, keyId]),
         Buffer.from(String(idx), "utf8"),
       );
     }
@@ -801,19 +1017,47 @@ export class AresKV extends Contract {
       keyLeaf: {},
     };
     await ctx.stub.putState(
-      ESCROW_STATE_NAME,
+      ctx.stub.createCompositeKey(ESCROW_OBJECT_TYPE, [ns, ESCROW_STATE_ATTR]),
       Buffer.from(JSON.stringify(header), "utf8"),
     );
   }
 
   /** Stores the state of an accepted call; throws the name of a refused one. */
-  private async apply(ctx: Context, result: EscrowResult): Promise<void> {
+  private async apply(
+    ctx: Context,
+    ns: string,
+    result: EscrowResult,
+  ): Promise<void> {
     if (!result.ok) {
       throw new Error(`${result.violation}: the call was refused`);
     }
     if (result.changed) {
-      await this.saveEscrow(ctx, result.state);
+      await this.saveEscrow(ctx, ns, result.state);
     }
+  }
+
+  /** A JSON object mapping string keys to string values. */
+  private parseStringRecord(
+    json: string,
+    field: string,
+  ): Record<string, string> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(json);
+    } catch (error) {
+      throw new Error(`invalid-entry: ${field} is not JSON (${String(error)})`);
+    }
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      Object.values(parsed as Record<string, unknown>).some(
+        (v) => typeof v !== "string",
+      )
+    ) {
+      throw new Error(`invalid-entry: ${field} is not a JSON string map`);
+    }
+    return parsed as Record<string, string>;
   }
 
   /** A JSON array of strings, or an error that names the violation. */
@@ -841,71 +1085,80 @@ export class AresKV extends Contract {
     return Number(text);
   }
 
-  /**
-   * Whether a state key is composite-key encoded (escrow staging / metadata).
-   * Fabric encodes composite keys with the minimum unicode rune as prefix
-   * and separator; business keys of the plain-KV model never contain it.
-   */
-  private isCompositeKey(key: string): boolean {
-    return key.codePointAt(0) === 0;
-  }
-
-  /**
-   * Plain (non-composite, non-reserved) leaves of the namespace: exactly the
-   * entries the KV Merkle tree commits (and, in an escrow deployment, the
-   * post-commit live state).
-   */
+  /** Reads all committed plain KV entries of `ns` via partial composite key scan. */
   private async plainLeaves(
     ctx: Context,
+    ns: string,
   ): Promise<Array<{ key: string; value: string }>> {
-    const reserved = new Set([
-      STATUS_NAME,
-      ACTIVATIONS_NAME,
-      COMMIT_RECORD_NAME,
-      ESCROW_STATE_NAME,
-    ]);
     const leaves: Array<{ key: string; value: string }> = [];
-    const iterator = await ctx.stub.getStateByRange("", "");
-    let result = await iterator.next();
-    while (!result.done) {
-      const key = result.value.key;
-      if (!this.isCompositeKey(key) && !reserved.has(key)) {
-        leaves.push({
-          key,
-          value: Buffer.from(result.value.value).toString("utf8"),
-        });
+    const iterator = await ctx.stub.getStateByPartialCompositeKey(
+      KV_OBJECT_TYPE,
+      [ns],
+    );
+    try {
+      let result = await iterator.next();
+      while (!result.done) {
+        const { attributes } = ctx.stub.splitCompositeKey(result.value.key);
+        const plainKey = attributes[1];
+        if (plainKey !== undefined) {
+          leaves.push({
+            key: plainKey,
+            value: Buffer.from(result.value.value).toString("utf8"),
+          });
+        }
+        result = await iterator.next();
       }
-      result = await iterator.next();
+    } finally {
+      await iterator.close();
     }
     return leaves;
   }
 
-  private async statusIs(ctx: Context, status: string): Promise<boolean> {
-    const bytes = await ctx.stub.getState(STATUS_NAME);
-    return (
-      bytes !== undefined && Buffer.from(bytes).toString("utf8") === status
+  private async plainLeavesMap(
+    ctx: Context,
+    ns: string,
+  ): Promise<Map<string, string>> {
+    const map = new Map<string, string>();
+    for (const leaf of await this.plainLeaves(ctx, ns)) {
+      map.set(leaf.key, leaf.value);
+    }
+    return map;
+  }
+
+  private async writeRootFromMap(
+    ctx: Context,
+    ns: string,
+    leavesMap: ReadonlyMap<string, string>,
+  ): Promise<void> {
+    const leaves = Array.from(leavesMap, ([key, value]) => ({ key, value }));
+    const root = merkleRootOf(leaves);
+    await ctx.stub.putState(
+      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ns, ROOT_META_ATTR]),
+      Buffer.from(root, "utf8"),
     );
   }
 
-  private async assertNotMigrated(ctx: Context): Promise<void> {
-    if (await this.statusIs(ctx, STATUS_MIGRATED)) {
+  private async readStatus(ctx: Context, ns: string): Promise<string> {
+    const bytes = await ctx.stub.getState(
+      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ns, STATUS_META_ATTR]),
+    );
+    if (bytes === undefined || bytes.length === 0) {
+      return STATUS_OPEN;
+    }
+    return Buffer.from(bytes).toString("utf8");
+  }
+
+  private async assertWritable(ctx: Context, ns: string): Promise<void> {
+    const status = await this.readStatus(ctx, ns);
+    if (status === STATUS_MIGRATED) {
       throw new Error(
         "namespace-migrated: this namespace is MIGRATED and refuses further writes (burn-on-source)",
       );
     }
-  }
-
-  /**
-   * Recomputes and stores the namespace root under a metadata composite key
-   * (composite keys never enter the tree, so the commitment stays a fixed
-   * point). Rebuilding is O(n) per write: an accepted MVP cost for the
-   * evaluation's namespace sizes. TODO-MVP: incremental updates if needed.
-   */
-  private async refreshRoot(ctx: Context): Promise<void> {
-    const root = merkleRootOf(await this.plainLeaves(ctx));
-    await ctx.stub.putState(
-      ctx.stub.createCompositeKey(META_OBJECT_TYPE, [ROOT_META_ATTRIBUTE]),
-      Buffer.from(root, "utf8"),
-    );
+    if (status === STATUS_FROZEN) {
+      throw new Error(
+        "namespace-frozen: this namespace is FROZEN at a migration snapshot and refuses writes",
+      );
+    }
   }
 }

@@ -55,9 +55,13 @@ export class FabricStateAnchor implements ISourceLedgerAnchor {
   }
 
   public async canonicalStateRootAt(height: number): Promise<string | null> {
-    return this.facade instanceof SimulatedFabricLedger
-      ? this.facade.simulatedCore.namespaceRootAt(height)
-      : null;
+    if (this.facade instanceof SimulatedFabricLedger) {
+      return this.facade.simulatedCore.namespaceRootAt(height);
+    }
+    if (this.facade.canonicalRootAtHeight !== undefined) {
+      return this.facade.canonicalRootAtHeight(height);
+    }
+    return null;
   }
 
   /**

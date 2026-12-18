@@ -84,7 +84,6 @@ import {
   ExperimentDefinition,
   campaignScenarioFactory,
   experimentOf,
-  ledgerOf,
   scopeEntriesOf,
   withRuns,
 } from "./experiments";
@@ -102,11 +101,15 @@ import {
   writeManifest,
 } from "./eval-manifest";
 import { appendRegistry } from "./eval-registry";
+import { agreementMembersUnder } from "./eval-faults";
+import { buildEvalRealScenario } from "../scenarios/eval-real-scenario";
+import { BlockLedgerSession, startBlockLedgers } from "./eval-block-ledgers";
 import {
   EvalCellOptions,
   EvalCellResult,
   EvalEnvVariables,
   EvalLedger,
+  evalLedgerOf,
   evalOperationLogFileName,
   EvalScenarioFactory,
   defaultMaxLoad,
@@ -941,7 +944,7 @@ export function optionsDigestOf(
     runs: options.runs,
     warmups: options.warmups ?? 0,
     seed: options.seed ?? first?.seed ?? 0,
-    ledger: first?.ledger ?? "simulated",
+    ledger: first?.ledger ?? "evm-fabric",
     guardrail: options.guardrail === false ? "off" : "on",
     delayMs: options.delayMs ?? null,
   };
@@ -1187,6 +1190,8 @@ interface ChunkContext {
    * for the moment, and gives where it went; null when there was no file.
    */
   readonly keepAside: (file: string, directory?: string) => string | null;
+  /** Optional pre-opened block ledger sessions keyed by cell stem (`cellName`). */
+  readonly blockSessions?: ReadonlyMap<string, BlockLedgerSession>;
 }
 
 /** What became of a cell the runner took. */
@@ -1250,6 +1255,9 @@ async function probeCell(
       guardrail: false,
       writeReport: false,
       scenarioFactory: context.factory,
+      ...(context.blockSessions !== undefined
+        ? { blockSessions: context.blockSessions }
+        : {}),
     });
     const probeMs = context.now() - probeStartedMs;
     if (probeMs > MAX_RUN_MS) {
@@ -1459,6 +1467,9 @@ async function sweepCells(
       seed: first.seed,
       reportDir: context.reportDir,
       scenarioFactory: factory,
+      ...(context.blockSessions !== undefined
+        ? { blockSessions: context.blockSessions }
+        : {}),
       journal: {
         slots: ended,
         mayTake: () => context.mayTakeSlot(),
@@ -1504,10 +1515,8 @@ async function sweepCells(
     recordFailed(first, messageOf(error));
     return { kind: "record" };
   }
-  if (cells.some((cell) => ledgerOf(cell) !== "simulated") && built === 0) {
-    // No scenario came through the factory: a node cell ran on the
-    // simulated pair, under the name of the node. Nothing is recorded as
-    // measured; the cell waits for a reporter with the seam.
+  if (context.blockSessions === undefined && built === 0) {
+    // Custom scenario factory was ignored by the cell runner: record blocked.
     finish("failed");
     return {
       kind: "blocked",
@@ -1882,14 +1891,33 @@ export async function runChunk(options: RunChunkOptions): Promise<ChunkReport> {
   const byName = new Map(
     definition.cells.map((cell) => [cellName(cell), cell] as const),
   );
+  const managedRealLedgers =
+    options.cellRunner === undefined && options.scenarioFactory === undefined;
+  const activeBlockSessions = new Map<string, BlockLedgerSession>();
+  const managedFactory: EvalScenarioFactory = (variables) => {
+    const session = activeBlockSessions.get(cellName(variables));
+    const agreementMembers = agreementMembersUnder(
+      variables.committeeSize,
+      variables.fault,
+    );
+    return buildEvalRealScenario(variables, {
+      pair: evalLedgerOf(variables),
+      ...(session === undefined ? {} : { session }),
+      ...(agreementMembers === undefined ? {} : { agreementMembers }),
+    });
+  };
+
   const context: ChunkContext = {
     experiment: definition.number,
     reportDir,
-    factory: options.scenarioFactory ?? campaignScenarioFactory,
+    factory: managedRealLedgers
+      ? managedFactory
+      : options.scenarioFactory ?? campaignScenarioFactory,
     cellRunner: options.cellRunner ?? reporterCellRunner,
     now: options.now ?? Date.now,
     log: options.log ?? (() => undefined),
     maxLoad: options.maxLoad ?? defaultMaxLoad(),
+    ...(managedRealLedgers ? { blockSessions: activeBlockSessions } : {}),
     record: (record) => {
       save(withRecord(state, record));
       // A cell the runner is finished with is one the invocation ran; its
@@ -2102,91 +2130,120 @@ export async function runChunk(options: RunChunkOptions): Promise<ChunkReport> {
         ? undefined
         : Math.max(1, options.maxBlocks - settledHere());
     const head = pending[0] as CampaignCellVariables;
-    const fullBand = pending.filter(
-      (cell) => cell.band === head.band && cell.ledger === head.ledger,
-    );
+    const fullBand = managedRealLedgers
+      ? [head]
+      : pending.filter(
+          (cell) => cell.band === head.band && cell.ledger === head.ledger,
+        );
     const band =
       remainingBlockBudget === undefined
         ? fullBand
         : fullBand.slice(0, remainingBlockBudget);
-    // The probes of the band: every cell of it the runner holds no probe
-    // of, in the order of the line, while they fit the budget.
-    let probesDeferred: ProbePlan | null = null;
-    for (const cell of band) {
-      const name = cellName(cell);
-      const status = recordOf(state, cell)?.status;
-      if (
-        status === "probed" ||
-        status === "too-long" ||
-        probedHere.has(name)
-      ) {
-        continue;
+
+    let openedForBlock: BlockLedgerSession | undefined;
+    try {
+      let probesDeferred: ProbePlan | null = null;
+      for (const cell of band) {
+        const name = cellName(cell);
+        const status = recordOf(state, cell)?.status;
+        if (
+          status === "probed" ||
+          status === "too-long" ||
+          probedHere.has(name)
+        ) {
+          continue;
+        }
+        const plan = planProbe(cell, state, budget());
+        if (plan.action === "defer") {
+          probesDeferred = plan;
+          break;
+        }
+        if (managedRealLedgers && openedForBlock === undefined) {
+          try {
+            openedForBlock = await startBlockLedgers({
+              pair: cell.ledger,
+              blockName: name,
+              committeeSize: cell.committeeSize,
+              estimatedEntries: scopeEntriesOf(cell),
+            });
+            activeBlockSessions.set(name, openedForBlock);
+          } catch (error) {
+            if (awaitsWiring(error)) {
+              blocked = { ledger: cell.ledger, reason: messageOf(error) };
+              stopped = `the ${cell.ledger} ledger cannot run in this build, and its cells wait`;
+              halt = "blocked";
+              break;
+            }
+            throw error;
+          }
+        }
+        firstProbes += plan.estimatedMs === null ? 1 : 0;
+        probedHere.add(name);
+        const outcome = await probeCell(cell, context);
+        if (outcome.kind === "blocked") {
+          blocked = { ledger: outcome.ledger, reason: outcome.reason };
+          stopped = `the ${outcome.ledger} ledger cannot run in this build, and its cells wait`;
+          halt = "blocked";
+        } else if (recordOf(state, cell)?.status === "failed") {
+          failedHere.add(name);
+        }
       }
-      const plan = planProbe(cell, state, budget());
-      if (plan.action === "defer") {
-        probesDeferred = plan;
+      if (stopped !== null) {
         break;
       }
-      // A probe without an estimate is the first the invocation makes, or
-      // is not made (planProbe).
-      firstProbes += plan.estimatedMs === null ? 1 : 0;
-      probedHere.add(name);
-      const outcome = await probeCell(cell, context);
+      const ready = band.filter((cell) => {
+        const record = recordOf(state, cell);
+        return (
+          record !== undefined &&
+          record.status === "probed" &&
+          !sweptHere.has(cellName(cell))
+        );
+      });
+      const sweep = planSweep(ready, state, budget());
+      if (sweep.cells.length === 0) {
+        const remaining = stillPending().length;
+        if (remaining === 0) {
+          stopped =
+            "every selected cell is done, too long, or was tried in this invocation";
+          halt = "settled";
+          break;
+        }
+        const deferred = probesDeferred ?? sweep;
+        stopped = `${remaining} ${remaining === 1 ? "cell remains" : "cells remain"}; ${deferred.reason}`;
+        halt =
+          sweeps === 0 && probesDeferred?.beyondTheChunk === true
+            ? "chunk-too-small"
+            : "cells-remain";
+        break;
+      }
+      sweeps += 1;
+      for (const cell of sweep.cells) {
+        sweptHere.add(cellName(cell));
+      }
+      if (managedRealLedgers && openedForBlock === undefined) {
+        const firstCell = sweep.cells[0] as CampaignCellVariables;
+        const firstName = cellName(firstCell);
+        openedForBlock = await startBlockLedgers({
+          pair: firstCell.ledger,
+          blockName: firstName,
+          committeeSize: firstCell.committeeSize,
+          estimatedEntries: scopeEntriesOf(firstCell),
+        });
+        activeBlockSessions.set(firstName, openedForBlock);
+      }
+      const outcome = await sweepCells(sweep.cells, context);
       if (outcome.kind === "blocked") {
         blocked = { ledger: outcome.ledger, reason: outcome.reason };
         stopped = `the ${outcome.ledger} ledger cannot run in this build, and its cells wait`;
         halt = "blocked";
-      } else if (recordOf(state, cell)?.status === "failed") {
-        failedHere.add(name);
+      } else if (outcome.kind === "suspended") {
+        stopForSuspended(outcome);
       }
-    }
-    if (stopped !== null) {
-      break;
-    }
-    // The sweep: the cells of the band whose probe ran, as many as fit.
-    const ready = band.filter((cell) => {
-      const record = recordOf(state, cell);
-      return (
-        record !== undefined &&
-        record.status === "probed" &&
-        !sweptHere.has(cellName(cell))
-      );
-    });
-    const sweep = planSweep(ready, state, budget());
-    if (sweep.cells.length === 0) {
-      // The probes of this round may have finished with cells: one whose
-      // probe failed is tried again by the invocation that follows, and one
-      // whose probe ran too long is done.
-      const remaining = stillPending().length;
-      if (remaining === 0) {
-        stopped =
-          "every selected cell is done, too long, or was tried in this invocation";
-        halt = "settled";
-        break;
+    } finally {
+      activeBlockSessions.clear();
+      if (openedForBlock !== undefined) {
+        await openedForBlock.close().catch(() => undefined);
       }
-      const deferred = probesDeferred ?? sweep;
-      stopped = `${remaining} ${remaining === 1 ? "cell remains" : "cells remain"}; ${deferred.reason}`;
-      // The first cell of a line, put off because not even a whole chunk
-      // holds its probe, is put off by every invocation of this chunk. A
-      // sweep is never put off for good for the length of its block: it is
-      // suspended and resumed instead.
-      halt =
-        sweeps === 0 && probesDeferred?.beyondTheChunk === true
-          ? "chunk-too-small"
-          : "cells-remain";
-      break;
-    }
-    sweeps += 1;
-    for (const cell of sweep.cells) {
-      sweptHere.add(cellName(cell));
-    }
-    const outcome = await sweepCells(sweep.cells, context);
-    if (outcome.kind === "blocked") {
-      blocked = { ledger: outcome.ledger, reason: outcome.reason };
-      stopped = `the ${outcome.ledger} ledger cannot run in this build, and its cells wait`;
-      halt = "blocked";
-    } else if (outcome.kind === "suspended") {
-      stopForSuspended(outcome);
     }
   }
 
@@ -2378,7 +2435,7 @@ export function parseRunnerArguments(
   const ledger = values.get("--ledger");
   if (ledger !== undefined && !EVAL_LEDGERS.includes(ledger as EvalLedger)) {
     throw new Error(
-      `${RUNNER_USAGE}\n\n--ledger is ${EVAL_LEDGERS.join(" or ")}, got ${ledger}`,
+      `${RUNNER_USAGE}\n\n--ledger is ${EVAL_LEDGERS.slice(0, -1).join(", ")} or ${String(EVAL_LEDGERS.at(-1))}, got ${ledger}`,
     );
   }
   const load = values.get("--max-load");

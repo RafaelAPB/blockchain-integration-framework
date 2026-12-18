@@ -10,7 +10,7 @@
 #   ARES_WARMUPS      warm-up runs per block, e.g. `1` (default) or `0`
 #   ARES_RUNS         measured repetitions per block, e.g. `10` (default) or `20`
 #   ARES_CONFIDENCE   target confidence level in (0, 1), e.g. `0.95` (default)
-#   ARES_LEDGER       optional default ledger (`simulated` or `node`)
+#   ARES_LEDGER       optional default ledger pair (`evm-evm`, `evm-fabric`, `fabric-evm`, or `fabric-fabric`)
 #   ARES_REPORT_DIR   optional default `--report-dir`
 #   ARES_WORKERS      optional parallel worker count (`--workers <n>`)
 #   ARES_CORES        optional CPU core count (`--cores <n>`)

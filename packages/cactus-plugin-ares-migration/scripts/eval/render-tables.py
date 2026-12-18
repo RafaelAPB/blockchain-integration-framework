@@ -229,6 +229,8 @@ def index(
     lines = [
         "# The tables of the campaign",
         "",
+        tables.LEDGER_TESTBEDS_NOTE,
+        "",
         read_line(read, directory),
         "",
         "| Table | Written | Holds | Blocks | Runs | Skipped for want of data |",

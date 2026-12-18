@@ -77,11 +77,32 @@ import {
   evalConfigurationOf,
   evalReportFileName,
   readEvalEnvVars,
-  runEvalCell,
-  runEvalCells,
+  runEvalCell as runEvalCellReal,
+  runEvalCells as runEvalCellsReal,
+  simulatedScenarioFactory,
   stallNotesOf,
 } from "./utils/eval-reporter";
+import * as evalRealScenario from "./scenarios/eval-real-scenario";
+import * as evalBlockLedgers from "./utils/eval-block-ledgers";
 import { EvalRunTiming } from "./utils/eval-manifest";
+
+const runEvalCell: typeof runEvalCellReal = (vars, opts) =>
+  runEvalCellReal(vars, { scenarioFactory: simulatedScenarioFactory, ...opts });
+const runEvalCells: typeof runEvalCellsReal = (cells, opts) =>
+  runEvalCellsReal(cells, {
+    scenarioFactory: simulatedScenarioFactory,
+    ...opts,
+  });
+
+jest.mock("./scenarios/eval-real-scenario", () => ({
+  ...jest.requireActual("./scenarios/eval-real-scenario"),
+  buildEvalRealScenario: jest.fn(),
+}));
+
+jest.mock("./utils/eval-block-ledgers", () => ({
+  ...jest.requireActual("./utils/eval-block-ledgers"),
+  startBlockLedgers: jest.fn(),
+}));
 
 // The unit tier starts no node. The factory of the node is replaced by a
 // mock, so that the default factory can be checked handing it a cell; the
@@ -1186,7 +1207,7 @@ describe("Eval reporter: the report", () => {
         throw new Error("expected a written report");
       }
       expect(path.dirname(file)).toBe(reportDir);
-      expect(path.basename(file)).toBe("besu-to-fabric-K4-C1-N1-Q1.json");
+      expect(path.basename(file)).toBe("evm-fabric-K4-C1-N1-Q1.json");
       const report = JSON.parse(readFileSync(file, "utf8")) as {
         meta: Record<string, unknown>;
         runs: EvalRunResult[];
@@ -1206,14 +1227,11 @@ describe("Eval reporter: the report", () => {
       expect(report.measuredRuns).toBe(2);
       expect(report.statistics.totalMs?.n).toBe(2);
       expect(report.notes.join("\n")).toContain("after 1 warm-up runs");
-      // The ledger is named in the report even where it is the default
-      // one, and its note is that of the simulation. The simulated ledgers
-      // take no baseline: every run says so, and no note speaks of one.
-      expect(report.meta.ledger).toBe("simulated");
+      expect(report.meta.ledger).toBe("evm-fabric");
       expect(
         report.notes.filter((note) => note.startsWith("ledgers:")),
       ).toEqual([
-        "ledgers: in-process simulated facades over the documented connector wire shapes (real-ledger runs are the CI follow-up)",
+        "ledgers: EVM–Fabric (evm-fabric) on real containerized test ledgers (EVM = Foundry anvil 1.5.1 in Docker; Fabric = FabricTestLedgerV1 2.5.6 LevelDB with multi-tenant ares-kv chaincode via PluginLedgerConnectorFabric)",
       ]);
       expect(report.runs.map((run) => run.baseline)).toEqual([null, null]);
       expect(report.notes.some((note) => note.startsWith("baseline:"))).toBe(
@@ -1244,10 +1262,10 @@ describe("Eval reporter: the report", () => {
         options,
       );
       expect(path.basename(digest.reportPath ?? "")).toBe(
-        "besu-to-fabric-K4-C1-N1-Q1-digest.json",
+        "evm-fabric-K4-C1-N1-Q1-digest.json",
       );
       expect(path.basename(digest.operationLog ?? "")).toBe(
-        "besu-to-fabric-K4-C1-N1-Q1-digest.operations.jsonl",
+        "evm-fabric-K4-C1-N1-Q1-digest.operations.jsonl",
       );
       expect(
         digest.notes.filter((note) => note.startsWith("granularity: digest")),
@@ -1285,7 +1303,7 @@ describe("Eval reporter: the report", () => {
         options,
       );
       expect(path.basename(packedDigest.reportPath ?? "")).toBe(
-        "fabric-to-besu-K4-C1-N1-Q1-packed-digest.json",
+        "fabric-evm-K4-C1-N1-Q1-packed-digest.json",
       );
       expect(
         packedDigest.notes.filter((note) =>
@@ -1428,21 +1446,21 @@ describe("Eval reporter: the asset of the cell", () => {
     }
   });
 
-  test("LEDGER is read from the environment: the simulated facades when it names none, a local node when it names node, and nothing else", () => {
+  test("LEDGER is read from the environment: omitted when unset, one of the four real pairs when set, and nothing else", () => {
     const before = process.env.LEDGER;
     try {
       delete process.env.LEDGER;
-      // The cell runs on the simulated facades, and its variables do not
-      // name them.
       expect(readEvalEnvVars("besu-to-fabric")).not.toHaveProperty("ledger");
+      process.env.LEDGER = "evm-fabric";
+      expect(readEvalEnvVars("besu-to-fabric").ledger).toBe("evm-fabric");
+      process.env.LEDGER = "evm-evm";
+      expect(readEvalEnvVars("fabric-to-besu").ledger).toBe("evm-evm");
+      process.env.LEDGER = "fabric-fabric";
+      expect(readEvalEnvVars("fabric-to-besu").ledger).toBe("fabric-fabric");
+      // Simulated and unknown ledgers are refused before a cell is built.
       process.env.LEDGER = "simulated";
-      expect(readEvalEnvVars("besu-to-fabric").ledger).toBe("simulated");
-      process.env.LEDGER = "node";
-      expect(readEvalEnvVars("fabric-to-besu").ledger).toBe("node");
-      // Any other ledger is refused before a cell is built.
-      process.env.LEDGER = "testnet";
       expect(() => readEvalEnvVars("besu-to-fabric")).toThrow(
-        /LEDGER must be simulated or node, got testnet/,
+        /LEDGER must be evm-evm, evm-fabric, fabric-evm, fabric-fabric, got simulated/,
       );
     } finally {
       if (before === undefined) {
@@ -1509,13 +1527,12 @@ describe("Eval reporter: the asset of the cell", () => {
 
   test("the report of a token cell is named apart from that of an oracle cell, and apart from that of another holder count or level", () => {
     const oracle = evalReportFileName(smallCell());
-    // The oracle at packed keeps the name it always had.
-    expect(oracle).toBe("besu-to-fabric-K4-C1-N1-Q1.json");
+    expect(oracle).toBe("evm-fabric-K4-C1-N1-Q1.json");
     expect(
       evalReportFileName(
         smallCell({ asset: "token", keys: 0, holdersPerContract: 3 }),
       ),
-    ).toBe("besu-to-fabric-token-H3-K0-C1-N1-Q1.json");
+    ).toBe("evm-fabric-token-H3-K0-C1-N1-Q1.json");
     expect(
       evalReportFileName(
         smallCell({ asset: "token", keys: 0, holdersPerContract: 10 }),
@@ -1525,18 +1542,15 @@ describe("Eval reporter: the asset of the cell", () => {
         smallCell({ asset: "token", keys: 0, holdersPerContract: 3 }),
       ),
     );
-    // HOLDERS omitted names the default of ten.
     expect(evalReportFileName(smallCell({ asset: "token", keys: 0 }))).toBe(
-      "besu-to-fabric-token-H10-K0-C1-N1-Q1.json",
+      "evm-fabric-token-H10-K0-C1-N1-Q1.json",
     );
     expect(
       evalReportFileName(smallCell({ migrationGranularity: "digest" })),
-    ).toBe("besu-to-fabric-K4-C1-N1-Q1-digest.json");
+    ).toBe("evm-fabric-K4-C1-N1-Q1-digest.json");
     expect(
       evalReportFileName(smallCell({ migrationGranularity: "packed-digest" })),
-    ).toBe("besu-to-fabric-K4-C1-N1-Q1-packed-digest.json");
-    // The level follows the variables of the committee and comes before the
-    // stretch knobs.
+    ).toBe("evm-fabric-K4-C1-N1-Q1-packed-digest.json");
     expect(
       evalReportFileName(
         smallCell({
@@ -1547,26 +1561,23 @@ describe("Eval reporter: the asset of the cell", () => {
           conflicts: 2,
         }),
       ),
-    ).toBe("besu-to-fabric-token-H3-K0-C1-N1-Q1-digest-D2.json");
-    // A cell on a local node closes its name with its ledger, after
-    // everything else: it never covers the report of the same shape on the
-    // simulated facades.
-    expect(evalReportFileName(smallCell({ ledger: "node" }))).toBe(
-      "evm-to-evm-K4-C1-N1-Q1-node.json",
+    ).toBe("evm-fabric-token-H3-K0-C1-N1-Q1-digest-D2.json");
+    expect(evalReportFileName(smallCell({ ledger: "evm-evm" }))).toBe(
+      "evm-evm-K4-C1-N1-Q1.json",
     );
     expect(
       evalReportFileName(
-        smallCell({ ledger: "node", migrationGranularity: "digest" }),
+        smallCell({ ledger: "evm-evm", migrationGranularity: "digest" }),
       ),
-    ).toBe("evm-to-evm-K4-C1-N1-Q1-digest-node.json");
+    ).toBe("evm-evm-K4-C1-N1-Q1-digest.json");
     expect(
       evalReportFileName(
-        smallCell({ ledger: "node", conflicts: 2, abortAt: "agree" }),
+        smallCell({ ledger: "evm-evm", conflicts: 2, abortAt: "agree" }),
       ),
-    ).toBe("evm-to-evm-K4-C1-N1-Q1-D2-abort-agree-node.json");
-    // The simulated facades, named or not, are the same cell.
-    expect(evalReportFileName(smallCell({ ledger: "simulated" }))).toBe(oracle);
-    // Packed is the default level, named or not.
+    ).toBe("evm-evm-K4-C1-N1-Q1-D2-abort-agree.json");
+    expect(evalReportFileName(smallCell({ ledger: "evm-fabric" }))).toBe(
+      oracle,
+    );
     expect(
       evalReportFileName(smallCell({ migrationGranularity: "packed" })),
     ).toBe(oracle);
@@ -1576,10 +1587,12 @@ describe("Eval reporter: the asset of the cell", () => {
 describe("Eval reporter: the ledger of a cell and its scenario factory", () => {
   afterEach(() => {
     jest.mocked(nodeScenarioFactory).mockReset();
+    jest.mocked(evalRealScenario.buildEvalRealScenario).mockReset();
+    jest.mocked(evalBlockLedgers.startBlockLedgers).mockReset();
   });
 
   test("a scenarioFactory builds the scenario of every run of a cell and of its twin, whatever ledger the cell names", async () => {
-    const vars = smallCell({ ledger: "node", keys: 3 });
+    const vars = smallCell({ ledger: "evm-evm", keys: 3 });
     const built: EvalEnvVariables[] = [];
     const scenarioFactory: EvalScenarioFactory = (variables) => {
       built.push(variables);
@@ -1628,29 +1641,62 @@ describe("Eval reporter: the ledger of a cell and its scenario factory", () => {
     expect(cell.variables.keys).toBe(3);
   });
 
-  test("by default a cell on a local node takes its scenario from the factory of the node, which gets the variables of the cell", async () => {
-    const vars = smallCell({ ledger: "node", keys: 3 });
+  test("by default a cell opens a per-block real-ledger session once, builds each run's scenario on it, and closes the session when the block ends", async () => {
+    const vars = smallCell({ ledger: "evm-evm", keys: 3 });
     const built: EvalScenarioVariables[] = [];
     let released = 0;
-    jest.mocked(nodeScenarioFactory).mockImplementation(async (variables) => {
-      built.push(variables);
-      // The scenario of the simulation stands in for the one on the node.
-      const scenario = await buildEvalScenario(variables);
-      return {
-        ...scenario,
-        dispose: async () => {
-          released += 1;
-        },
-      };
-    });
-    const cell = await runEvalCell(vars, {
+    let closedSession = 0;
+    let runCounter = 0;
+    const fakeSession: evalBlockLedgers.BlockLedgerSession = {
+      pair: "evm-evm",
+      blockName: "evm-evm-K3-C1-N1-Q1",
+      sessionTag: "s1",
+      manifestLedgers: [],
+      openRunAnvil: async () => {
+        throw new Error(
+          "unexpected openRunAnvil in mocked buildEvalRealScenario",
+        );
+      },
+      nextRunBinding: () => {
+        runCounter += 1;
+        return {
+          sourceInstanceId: "anvil-1",
+          targetInstanceId: "anvil-1",
+          runNamespacePrefix: `s1_r${runCounter}`,
+        };
+      },
+      close: async () => {
+        closedSession += 1;
+      },
+    };
+    jest
+      .mocked(evalBlockLedgers.startBlockLedgers)
+      .mockResolvedValue(fakeSession);
+    jest
+      .mocked(evalRealScenario.buildEvalRealScenario)
+      .mockImplementation(async (variables) => {
+        built.push(variables);
+        const scenario = await buildEvalScenario(variables);
+        return {
+          ...scenario,
+          pair: "evm-evm",
+          ledgerInstanceRefs: {
+            sourceInstanceId: "anvil-1",
+            targetInstanceId: "anvil-1",
+            runNamespacePrefix: "s1_r1",
+          },
+          dispose: async () => {
+            released += 1;
+          },
+        };
+      });
+    const cell = await runEvalCellReal(vars, {
       runs: 2,
       warmups: 1,
       writeReport: false,
     });
-    // One scenario per slot of the sweep, the warm-up run included, and
-    // one for the twin, each built by the factory of the node from the
-    // variables of the cell, and each released once its run was over.
+    expect(evalBlockLedgers.startBlockLedgers).toHaveBeenCalledTimes(1);
+    expect(closedSession).toBe(1);
     expect(built).toEqual([vars, vars, vars, vars]);
     expect(released).toBe(4);
     expect(cell.runs.map((run) => run.status)).toEqual([
@@ -1663,22 +1709,17 @@ describe("Eval reporter: the ledger of a cell and its scenario factory", () => {
     });
   });
 
-  test("the default factory refuses a ledger it knows nothing of, naming it: such a cell would else run on the simulation without a word", async () => {
+  test("the default factory refuses a ledger it knows nothing of, naming it: such a cell would else run on the wrong pair without a word", () => {
     expect(() =>
       defaultScenarioFactory({ ...smallCell(), ledger: "testnet" as never }),
     ).toThrow(
-      'the ledger "testnet" is not wired into the reporter yet: give the cell a scenarioFactory that builds its scenario on it',
+      'the ledger "testnet" is not a valid ledger pair (evm-evm, evm-fabric, fabric-evm, fabric-fabric)',
     );
-    // The two ledgers it knows, it builds: the simulation, and the node
-    // through the factory of the node.
-    await expect(defaultScenarioFactory(smallCell())).resolves.toMatchObject({
-      sourceDescriptor: { ledgerId: "sim-besu-source" },
-    });
-    await expect(
-      defaultScenarioFactory(smallCell({ ledger: "simulated" })),
-    ).resolves.toMatchObject({
-      sourceDescriptor: { ledgerId: "sim-besu-source" },
-    });
+    expect(() =>
+      defaultScenarioFactory({ ...smallCell(), ledger: "simulated" as never }),
+    ).toThrow(
+      'the ledger "simulated" is not a valid ledger pair (evm-evm, evm-fabric, fabric-evm, fabric-fabric)',
+    );
   });
 });
 
@@ -1873,7 +1914,7 @@ function contractOf(
 
 describe("Eval reporter: what a run costs on the target", () => {
   test("on a node: the transactions the ledger of the escrow reports, the bytes of their calldata as the node holds them, and their gas by entry point", async () => {
-    const vars = smallCell({ direction: "fabric-to-besu", ledger: "node" });
+    const vars = smallCell({ direction: "fabric-to-besu", ledger: "evm-evm" });
     const { scenarioFactory, costsOf } = nodeCellOf();
     // The node of the test holds every transaction with the calldata the
     // test gives it: a hundred bytes, four more for each transaction after
@@ -1919,7 +1960,7 @@ describe("Eval reporter: what a run costs on the target", () => {
   test("on a node the gas of the claims is that of their receipts, apart from the transactions and the gas of the run", async () => {
     const vars = smallCell({
       direction: "fabric-to-besu",
-      ledger: "node",
+      ledger: "evm-evm",
       migrationGranularity: "packed-digest",
     });
     const { scenarioFactory, costsOf } = nodeCellOf();
@@ -2029,7 +2070,7 @@ describe("Eval reporter: a cell on a local node", () => {
 
   test("the report names the ledger of the cell and says what its ledgers are", async () => {
     const reportDir = mkdtempSync(path.join(tmpdir(), "ares-eval-report-"));
-    const vars = smallCell({ direction: "fabric-to-besu", ledger: "node" });
+    const vars = smallCell({ direction: "fabric-to-besu", ledger: "evm-evm" });
     const { scenarioFactory } = nodeCellOf();
     try {
       const cell = await runEvalCell(vars, {
@@ -2038,19 +2079,18 @@ describe("Eval reporter: a cell on a local node", () => {
         reportDir,
       });
       const ledgersNote =
-        "ledgers: a local EVM node (Foundry's anvil), fresh for each run, holding the source contracts and the escrow of the run; the gas of a run is the gas of the receipts of the transactions the node mined for it";
+        "ledgers: EVM–EVM (evm-evm) on real containerized test ledgers (EVM = Foundry anvil 1.5.1 in Docker; Fabric = FabricTestLedgerV1 2.5.6 LevelDB with multi-tenant ares-kv chaincode via PluginLedgerConnectorFabric)";
       expect(cell.notes.filter((note) => note.startsWith("ledgers:"))).toEqual([
         ledgersNote,
       ]);
       const report = JSON.parse(
         readFileSync(cell.reportPath ?? "", "utf8"),
       ) as NodeReport;
-      expect(report.meta.ledger).toBe("node");
-      expect(report.meta.variables.ledger).toBe("node");
+      expect(report.meta.ledger).toBe("evm-evm");
+      expect(report.meta.variables.ledger).toBe("evm-evm");
       expect(report.notes).toContain(ledgersNote);
-      // On the node the report closes with the ledger in its name.
       expect(path.basename(cell.reportPath ?? "")).toBe(
-        "evm-to-evm-reverse-K4-C1-N1-Q1-node.json",
+        "evm-evm-K4-C1-N1-Q1.json",
       );
     } finally {
       rmSync(reportDir, { recursive: true, force: true });
@@ -2060,7 +2100,7 @@ describe("Eval reporter: a cell on a local node", () => {
   test("after every measured run that committed, its claims over, the baseline of the single operator is taken, and it is a figure of the statistics", async () => {
     const vars = smallCell({
       direction: "fabric-to-besu",
-      ledger: "node",
+      ledger: "evm-evm",
       migrationGranularity: "packed-digest",
     });
     const { scenarioFactory } = nodeCellOf();
@@ -2132,7 +2172,7 @@ describe("Eval reporter: a cell on a local node", () => {
       built.push(scenario);
       return scenario;
     };
-    const cell = await runEvalCell(smallCell({ ledger: "node" }), {
+    const cell = await runEvalCell(smallCell({ ledger: "evm-evm" }), {
       runs: 1,
       warmups: 2,
       scenarioFactory,
@@ -2154,7 +2194,7 @@ describe("Eval reporter: a cell on a local node", () => {
 
   test("a run that aborts takes no baseline, and a cell of such runs has no figure of the baseline", async () => {
     const vars = smallCell({
-      ledger: "node",
+      ledger: "evm-evm",
       abortAt: "agree",
     });
     const { scenarioFactory } = nodeCellOf();
@@ -2339,7 +2379,7 @@ describe("The baseline of a cell on a local node: how its store is told to wait"
   test("takes the waiting off the facade of the node and tells it to the store it deploys: the pause and the wait of the escrow of the run, and no other", async () => {
     const receiptWaiting = { receiptPauseMs: 2, receiptWaitMs: 60_000 };
     const { scenario, committed } = await committedOnNodeWaiting(
-      smallCell({ ledger: "node" }),
+      smallCell({ ledger: "evm-evm" }),
       receiptWaiting,
     );
     const { store, written, receipts } = stoodUpStore();
@@ -2390,7 +2430,7 @@ describe("The baseline of a cell on a local node: how its store is told to wait"
 
   test("refuses a node that says not how the scenario waited: its baseline would time the pause of another client", async () => {
     const { scenario, committed } = await committedOnNodeWaiting(
-      smallCell({ ledger: "node" }),
+      smallCell({ ledger: "evm-evm" }),
     );
     const deploy = jest.spyOn(JsonRpcKvStore, "deploy");
     const creationCode = jest.spyOn(localEvmNode, "plainStoreCreationCode");
@@ -2813,7 +2853,7 @@ describe("Eval reporter: the operation log of a cell", () => {
       // Beside the report, which names it.
       expect(path.dirname(file)).toBe(reportDir);
       expect(path.basename(file)).toBe(
-        "besu-to-fabric-K4-C1-N1-Q1.operations.jsonl",
+        "evm-fabric-K4-C1-N1-Q1.operations.jsonl",
       );
       const report = JSON.parse(
         readFileSync(cell.reportPath ?? "", "utf8"),
@@ -2822,13 +2862,13 @@ describe("Eval reporter: the operation log of a cell", () => {
         notes: string[];
       };
       expect(report.meta.operationLog).toBe(
-        "besu-to-fabric-K4-C1-N1-Q1.operations.jsonl",
+        "evm-fabric-K4-C1-N1-Q1.operations.jsonl",
       );
       expect(report.notes.join("\n")).toContain("operation log");
 
       // One name per slot of the sweep: the warm-up run and the two
       // measured runs, each run's lines following one another.
-      const reportName = "besu-to-fabric-K4-C1-N1-Q1.json";
+      const reportName = "evm-fabric-K4-C1-N1-Q1.json";
       const namesOfTheSweep = cell.order.map((slot) =>
         runName(reportName, slot),
       );
@@ -2910,7 +2950,7 @@ describe("Eval reporter: the operation log of a cell", () => {
         throw new Error("expected a written operation log");
       }
       expect(path.basename(file)).toBe(
-        "fabric-to-besu-K4-C1-N1-Q1.operations.jsonl",
+        "fabric-evm-K4-C1-N1-Q1.operations.jsonl",
       );
       const receipts = linesOf(file).filter(
         (line) => line.kind === "escrow-receipt",
@@ -2998,7 +3038,7 @@ describe("Eval reporter: the operation log of a cell", () => {
         }),
         { runs: 1, guardrail: false, reportDir },
       );
-      const reportName = "fabric-to-besu-K4-C1-N1-Q1-packed-digest.json";
+      const reportName = "fabric-evm-K4-C1-N1-Q1-packed-digest.json";
       const runNameOfRun = runName(reportName, { index: 0, warmup: false });
       const own = linesOf(cell.operationLog ?? "").filter(
         (line) => line.run === runNameOfRun,
@@ -3097,7 +3137,7 @@ describe("Eval reporter: the operation log of a cell", () => {
         }),
         { runs: 1, guardrail: false, reportDir },
       );
-      const reportName = "fabric-to-besu-K4-C1-N1-Q1-packed-digest.json";
+      const reportName = "fabric-evm-K4-C1-N1-Q1-packed-digest.json";
       const own = linesOf(cell.operationLog ?? "").filter(
         (line) => line.run === runName(reportName, { index: 0, warmup: false }),
       );
@@ -3173,8 +3213,8 @@ describe("Eval reporter: the operation log of a cell", () => {
       expect(
         cells.map((cell) => path.basename(cell.operationLog ?? "")),
       ).toEqual([
-        "besu-to-fabric-K4-C1-N1-Q1.operations.jsonl",
-        "fabric-to-besu-K2-C1-N1-Q1.operations.jsonl",
+        "evm-fabric-K4-C1-N1-Q1.operations.jsonl",
+        "fabric-evm-K2-C1-N1-Q1.operations.jsonl",
       ]);
       for (const cell of cells) {
         const lines = linesOf(cell.operationLog ?? "");
@@ -3231,7 +3271,7 @@ describe("Eval reporter: the operation log of a cell", () => {
       const again = linesOf(second.operationLog ?? "");
       expect(again).toHaveLength(lines.length);
       expect(new Set(again.map((line) => line.run))).toEqual(
-        new Set(["besu-to-fabric-K220-C1-N1-Q1/run-0"]),
+        new Set(["evm-fabric-K220-C1-N1-Q1/run-0"]),
       );
     } finally {
       rmSync(reportDir, { recursive: true, force: true });

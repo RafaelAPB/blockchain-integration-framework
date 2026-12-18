@@ -333,19 +333,19 @@ function experimentGroup(
  */
 const TABLE: readonly GroupOfCells[] = [
   {
-    group: experimentGroup("simulated", 3, 1),
+    group: experimentGroup("evm-fabric", 3, 1),
     shapes: SHAPES_OF_THE_STATE,
     runs: 5,
   },
   {
-    group: experimentGroup("node", 8, 2.5),
+    group: experimentGroup("evm-evm", 8, 2.5),
     shapes: SHAPES_OF_THE_STATE,
     runs: 3,
   },
   {
     // Four sizes of one cell each: the halves of the sizes leave no
     // residual degree of freedom, and their slopes have no interval.
-    group: { ...experimentGroup("simulated", 1.5, 0.7), level: "digest" },
+    group: { ...experimentGroup("evm-fabric", 1.5, 0.7), level: "digest" },
     shapes: [10, 20, 40, 80].map((holders) => ({
       contracts: 1,
       holdersPerContract: holders,
@@ -356,7 +356,7 @@ const TABLE: readonly GroupOfCells[] = [
     // Five sizes of one cell each, the other way round: the halves leave
     // one residual degree of freedom.
     group: {
-      ...experimentGroup("simulated", 5, 1.2),
+      ...experimentGroup("fabric-evm", 5, 1.2),
       level: "packed-digest",
       direction: "fabric-to-besu",
     },
@@ -370,7 +370,7 @@ const TABLE: readonly GroupOfCells[] = [
     // Three sizes on a committee of seven with a quorum of five: fewer
     // than four sizes, so no cost per entry by half.
     group: {
-      ...experimentGroup("simulated", 2, 0.8),
+      ...experimentGroup("evm-fabric", 2, 0.8),
       committeeSize: 7,
       quorumSize: 5,
     },
@@ -380,7 +380,7 @@ const TABLE: readonly GroupOfCells[] = [
   {
     // The same committee and the same sizes under another quorum.
     group: {
-      ...experimentGroup("simulated", 6, 1.7),
+      ...experimentGroup("evm-fabric", 6, 1.7),
       committeeSize: 7,
       quorumSize: 6,
     },
@@ -391,7 +391,7 @@ const TABLE: readonly GroupOfCells[] = [
     // The oracle: its records and one nonce per contract, four cells over
     // three sizes.
     group: {
-      ...experimentGroup("simulated", 4, 0.9),
+      ...experimentGroup("fabric-fabric", 4, 0.9),
       asset: "oracle",
     },
     shapes: [
@@ -405,7 +405,7 @@ const TABLE: readonly GroupOfCells[] = [
   {
     // Two sizes: no fit.
     group: {
-      ...experimentGroup("simulated", 0, 1),
+      ...experimentGroup("evm-fabric", 0, 1),
       committeeSize: 1,
       quorumSize: 1,
     },
@@ -419,7 +419,7 @@ const TABLE: readonly GroupOfCells[] = [
     // Three cells over two sizes: a size counts once however many cells
     // hold it. No fit.
     group: {
-      ...experimentGroup("simulated", 0, 1),
+      ...experimentGroup("evm-fabric", 0, 1),
       committeeSize: 3,
       quorumSize: 3,
     },
@@ -620,7 +620,7 @@ function writeRun(
     fault: variables.fault?.id ?? "",
     faultyMembers: variables.fault?.faultyMembers ?? "",
     waitSeconds: variables.fault?.waitSeconds ?? "",
-    ledger: variables.ledger ?? "simulated",
+    ledger: variables.ledger ?? "evm-fabric",
     ...Object.fromEntries(
       PHASES.map((phase, at) => [phase, latencies[at] ?? ""]),
     ),

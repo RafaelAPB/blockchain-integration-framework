@@ -14,14 +14,19 @@
  */
 
 import {
+  EscrowDisciplineError,
   EscrowEntryPoint,
   EscrowReceipt,
+  IControllerActions,
+  IControllerCommit,
+  IMigratorInspection,
   ITargetLedger,
   TargetControllers,
   MigratorInspectionRefusal,
   PreparedPair,
   StagedCall,
 } from "../../migration/target-ledger";
+import { fabricChaincodeRuntimeDigest } from "../../protocol/code-digests";
 import {
   EscrowCommitRecord,
   EscrowEntry,
@@ -47,6 +52,7 @@ const ENTRY_POINTS = {
   Claim: "claim",
   Approve: "approve",
   Commit: "commit",
+  CommitAtHeight: "commit",
 } as const satisfies Readonly<Record<string, EscrowEntryPoint>>;
 
 export class FabricEscrowTarget implements ITargetLedger {
@@ -65,38 +71,99 @@ export class FabricEscrowTarget implements ITargetLedger {
     this.ledgerId = options.facade.ledgerId;
   }
 
+  private migratorAddress(): string {
+    return `${this.deployment.channelName ?? "mychannel"}/${this.deployment.contractId}`;
+  }
+
   public async deployMigrator(): Promise<void> {
-    if (this.facade instanceof SimulatedFabricLedger)
+    if (this.facade instanceof SimulatedFabricLedger) {
       this.facade.simulatedCore.deployMigrator();
+      return;
+    }
+    if (this.facade.deployEscrow !== undefined) {
+      await this.facade.deployEscrow();
+    }
   }
 
   private deployedEscrow() {
     if (!(this.facade instanceof SimulatedFabricLedger))
       throw new Error(
-        "Fabric connector does not expose authenticated chaincode package inspection",
+        "Fabric connector does not expose simulatedCore; use chaincode inspection",
       );
     const core = this.facade.simulatedCore;
     if (core.migrationGranularity === null)
       throw new MigratorInspectionRefusal("missing-migrator");
     const escrow = core.deployedEscrow();
-    if (
-      escrow.migratorAddress !==
-      `${this.deployment.channelName ?? "mychannel"}/${this.deployment.contractId}`
-    )
+    if (escrow.migratorAddress !== this.migratorAddress())
       throw new MigratorInspectionRefusal("unexpected-migrator");
     return escrow;
   }
 
-  public async inspectMigrator() {
-    return this.deployedEscrow().inspectMigrator();
+  public async inspectMigrator(): Promise<IMigratorInspection> {
+    if (this.facade instanceof SimulatedFabricLedger) {
+      return this.deployedEscrow().inspectMigrator();
+    }
+    let state: EscrowState;
+    try {
+      state = await this.state();
+    } catch (error) {
+      if (
+        error instanceof EscrowDisciplineError &&
+        error.violation === "staging-before-prepared"
+      ) {
+        throw new MigratorInspectionRefusal("missing-migrator");
+      }
+      throw error;
+    }
+    return {
+      migratorAddress: this.migratorAddress(),
+      approverKeys: [...state.members],
+      threshold: state.quorum,
+      globalTimeoutHeight: state.globalTimeoutHeight,
+      fresh:
+        state.phase === "OPEN" && Object.keys(state.preparers).length === 0,
+      runtimeCodeDigest:
+        this.facade.runtimeCodeDigest?.() ?? fabricChaincodeRuntimeDigest(),
+    };
   }
 
-  public async readControllerActions() {
-    return this.deployedEscrow().readControllerActions();
+  public async readControllerActions(): Promise<IControllerActions> {
+    if (this.facade instanceof SimulatedFabricLedger) {
+      return this.deployedEscrow().readControllerActions();
+    }
+    const [state, commit] = await Promise.all([
+      this.state(),
+      this.readControllerCommit(),
+    ]);
+    return {
+      ...commit,
+      prepares: Object.values(state.preparers).map(({ members, ...tuple }) => ({
+        ...tuple,
+        controllers: [...members],
+      })),
+      approvals:
+        state.phase === "OPEN"
+          ? null
+          : {
+              cStar: state.cStar,
+              dStar: state.dStar,
+              controllers: [...state.approvals],
+            },
+    };
   }
 
-  public async readControllerCommit() {
-    return this.deployedEscrow().readControllerCommit();
+  public async readControllerCommit(): Promise<IControllerCommit> {
+    if (this.facade instanceof SimulatedFabricLedger) {
+      return this.deployedEscrow().readControllerCommit();
+    }
+    const output = await this.call("GetCommitRecord");
+    const raw =
+      output === "" ? null : (JSON.parse(output) as EscrowCommitRecord);
+    return {
+      ledgerId: this.ledgerId,
+      migratorAddress: this.migratorAddress(),
+      commit: raw ? { ...raw, approvers: [...raw.approvers] } : null,
+    };
   }
 
   /** Prepare(c*, d*, leafCount, depth), in the name of the member that prepares. */
@@ -170,16 +237,18 @@ export class FabricEscrowTarget implements ITargetLedger {
   }
 
   /**
-   * Commit(), by anyone. The record is the core's: it stays off the ledger,
-   * the chaincode verifies nothing of it.
+   * Commit(), by anyone. On a connector-backed Fabric facade, passes the
+   * current channel block height via CommitAtHeight so `globalTimeoutHeight`
+   * (`delta_G`) is enforced on-chain.
    */
   public async commit(_record?: unknown, callerId?: string): Promise<void> {
-    await this.send(
-      "Commit",
-      [],
-      undefined,
-      callerId === undefined ? {} : { caller: callerId },
-    );
+    const extra = callerId === undefined ? {} : { caller: callerId };
+    if (this.facade.costMetrics !== undefined) {
+      const height = await this.facade.getLedgerHeight();
+      await this.send("CommitAtHeight", [String(height)], undefined, extra);
+      return;
+    }
+    await this.send("Commit", [], undefined, extra);
   }
 
   /**
@@ -233,13 +302,23 @@ export class FabricEscrowTarget implements ITargetLedger {
     firstIndex: number,
     count: number,
   ): Promise<readonly boolean[]> {
+    if (count <= 0) {
+      return [];
+    }
     if (this.facade instanceof SimulatedFabricLedger) {
       return this.facade.simulatedCore
         .deployedEscrow()
         .isStagedBatch(firstIndex, count);
     }
+    if (this.facade.costMetrics !== undefined) {
+      const raw = await this.call("IsStagedBatch", [
+        String(firstIndex),
+        String(count),
+      ]);
+      return JSON.parse(raw) as boolean[];
+    }
     return Promise.all(
-      Array.from({ length: Math.max(0, count) }, (_, offset) =>
+      Array.from({ length: count }, (_, offset) =>
         this.isStaged(firstIndex + offset),
       ),
     );
@@ -281,6 +360,13 @@ export class FabricEscrowTarget implements ITargetLedger {
 
   /** Final state, enumerated as the chaincode enumerates it; null until the commit. */
   public async finalState(): Promise<ReadonlyMap<string, string> | null> {
+    if (this.facade.costMetrics !== undefined) {
+      const raw = await this.call("FinalGetAll");
+      if (raw === "") {
+        return null;
+      }
+      return new Map(Object.entries(JSON.parse(raw) as Record<string, string>));
+    }
     if (!(await this.isCommitted())) {
       return null;
     }
@@ -355,7 +441,10 @@ export class FabricEscrowTarget implements ITargetLedger {
     signer?: string,
     extra: Partial<EscrowReceipt> = {},
   ): Promise<void> {
-    const calldataBytes = params.join("").length;
+    const calldataBytes = params.reduce(
+      (sum, item) => sum + Buffer.byteLength(item, "utf8"),
+      0,
+    );
     const response = await this.facade.transact({
       channelName: this.deployment.channelName ?? "mychannel",
       contractName: this.deployment.contractId,
@@ -364,7 +453,7 @@ export class FabricEscrowTarget implements ITargetLedger {
       params,
       ...(signer === undefined ? {} : { signer }),
     });
-    if (method === "Commit") {
+    if (method === "Commit" || method === "CommitAtHeight") {
       this.lastCommitTxId = response.transactionId;
     }
     const changed =

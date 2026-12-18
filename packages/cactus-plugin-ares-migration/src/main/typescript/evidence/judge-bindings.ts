@@ -24,6 +24,14 @@ export function controllerAddress(key: Uint8Array): string {
   return addressFromPublicKey(secp256k1.publicKeyConvert(key, false));
 }
 
+/** True when `targetKey` is a non-zero 20-byte EVM address or a Fabric MSP X.509 client identity (`ctx.clientIdentity.getID()`). */
+export function isValidTargetControllerId(targetKey: string): boolean {
+  if (/^0x[0-9a-f]{40}$/.test(targetKey) && !/^0x0+$/.test(targetKey)) {
+    return true;
+  }
+  return /^x509::.+::.+$/.test(targetKey);
+}
+
 function bindingDigest(
   instance: IMigrationInvitation,
   memberId: string,
@@ -255,8 +263,7 @@ export function evaluateB1Bindings(
         !members.delete(memberId) ||
         !Object.hasOwn(sourceKeyring, memberId) ||
         typeof targetKey !== "string" ||
-        !/^0x[0-9a-f]{40}$/.test(targetKey) ||
-        /^0x0+$/.test(targetKey) ||
+        !isValidTargetControllerId(targetKey) ||
         controllers.has(targetKey) ||
         sources.has(targetKey)
       )

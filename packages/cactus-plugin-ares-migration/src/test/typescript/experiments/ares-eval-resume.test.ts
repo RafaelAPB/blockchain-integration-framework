@@ -77,6 +77,7 @@ import {
   evalReportFileName,
   GUARDRAIL_SKIPPED_BY_CALLER,
   runEvalCells,
+  simulatedScenarioFactory,
   SweepSuspendedError,
 } from "./utils/eval-reporter";
 import { medianOf } from "./utils/eval-statistics";
@@ -103,7 +104,7 @@ function scratchDirectory(label: string): string {
 /** A cell of the tests: what a grid states of a cell, on one ledger. */
 function aCell(
   spec: GridCell,
-  ledger: "simulated" | "node" = "simulated",
+  ledger: "evm-evm" | "evm-fabric" = "evm-evm",
 ): CampaignCellVariables {
   const [cell] = cellsOfGrid([{ ...spec, ledgers: [ledger] }]);
   if (cell === undefined) {
@@ -307,7 +308,7 @@ const COMMITTEES: ExperimentDefinition = {
 /** The cell of COMMITTEES of that committee size, on the simulated pair. */
 function committeeCell(size: number): CampaignCellVariables {
   return COMMITTEES.cells.find(
-    (cell) => cell.ledger === "simulated" && cell.committeeSize === size,
+    (cell) => cell.ledger === "evm-evm" && cell.committeeSize === size,
   ) as CampaignCellVariables;
 }
 
@@ -320,7 +321,7 @@ const SEVEN = cellName(committeeCell(7));
 const aRunOf = (cell: CampaignCellVariables): number =>
   500 * (cell.committeeSize + 1);
 
-/** An invocation of the tests over the cells of COMMITTEES on the simulated pair, through the runner and the clock given. */
+/** An invocation of the tests over the cells of COMMITTEES on EVM–EVM, through the runner and the clock given. */
 function invocationOf(
   reportDir: string,
   clock: FakeClock,
@@ -331,8 +332,9 @@ function invocationOf(
   return runChunk({
     experiment: COMMITTEES,
     reportDir,
-    ledger: "simulated",
+    ledger: "evm-evm",
     cellRunner: runner,
+    scenarioFactory: simulatedScenarioFactory,
     now: clock.now,
     log: (line) => lines.push(line),
     // The fingerprint of the tree of the package is not asked of a test:
@@ -406,7 +408,7 @@ describe("The journal of a sweep", () => {
       experiment: 9,
       sweep: 0,
       band: "1,000 entries",
-      ledger: "simulated" as const,
+      ledger: "evm-evm" as const,
       cells: [ONE],
       runs: 3,
       warmups: 1,
@@ -578,7 +580,10 @@ describe("The fingerprint of the code", () => {
     expect(
       optionsDigestOf(1, [cell, other], { ...asked, guardrail: false }),
     ).not.toBe(digest);
-    const onTheNode = aCell({ contracts: 1, holdersPerContract: 10 }, "node");
+    const onTheNode = aCell(
+      { contracts: 1, holdersPerContract: 10 },
+      "evm-fabric",
+    );
     expect(optionsDigestOf(1, [onTheNode, other], asked)).not.toBe(digest);
     // The band is what the runner schedules a cell by, and no option of a
     // run: it is in no digest.
@@ -957,7 +962,7 @@ describe("A sweep the runner suspends and resumes", () => {
       chunkMinutes: 0.2,
     });
     expect(lines).toEqual([
-      `${SEVEN}: probing (simulated, 1,000 entries)`,
+      `${SEVEN}: probing (evm-evm, 1,000 entries)`,
       `${SEVEN}: a run takes 4.0 s; 3 measured runs`,
       `${SEVEN}: a sweep of 1 cell, 5 runs interleaved`,
     ]);
@@ -1419,7 +1424,7 @@ describe("A block asked to be measured again", () => {
     expect(report.superseded).toEqual([
       {
         cell: ONE,
-        ledger: "simulated",
+        ledger: "evm-evm",
         at: "2026-12-06T10:00:00.000Z",
         to: `${SUPERSEDED_DIRECTORY}/${stamp ?? ""}`,
         files,
@@ -1521,6 +1526,7 @@ describe("The load of the machine in what a cell leaves behind", () => {
       warmups: 1,
       reportDir,
       maxLoad: 0,
+      scenarioFactory: buildEvalScenario,
       log: (line) => said.push(line),
     });
     // The warm-up, the two measured runs and the twin all ran.
@@ -1587,6 +1593,7 @@ describe("The load of the machine in what a cell leaves behind", () => {
       warmups: 1,
       reportDir,
       maxLoad: 1_000_000,
+      scenarioFactory: buildEvalScenario,
       log: (line) => said.push(line),
     });
     expect(result[0]?.runs).toHaveLength(2);
@@ -1613,7 +1620,7 @@ describe("The report of where the experiments stand", () => {
     const four = committeeCell(4);
     const suspended: SweepRecord = {
       band: "1,000 entries",
-      ledger: "simulated",
+      ledger: "evm-evm",
       cells: [THREE, FOUR],
       runs: 3,
       warmups: 1,
@@ -1654,17 +1661,17 @@ describe("The report of where the experiments stand", () => {
       [SEVEN, "not-run", null, null, 20_000],
     ]);
     expect(simulated).toMatchObject({
-      ledger: "simulated",
+      ledger: "evm-evm",
       done: 1,
       tooLong: 0,
       failed: 0,
       remaining: 3,
     });
     expect(simulated.estimatedMs).toBe(7_000 + 8_750 + 20_000);
-    // Nothing ran on the node: nothing is known of what its blocks cost.
+    // Nothing ran on EVM–Fabric: nothing is known of what its blocks cost.
     const node = standing[1] as (typeof standing)[number];
     expect(node).toMatchObject({
-      ledger: "node",
+      ledger: "evm-fabric",
       done: 0,
       remaining: 4,
       estimatedMs: null,
@@ -1726,7 +1733,7 @@ describe("The report of where the experiments stand", () => {
         "--experiment",
         "2",
         "--ledger",
-        "simulated",
+        "evm-evm",
         "--only",
         "H100-K0-C10-N1-",
       ],

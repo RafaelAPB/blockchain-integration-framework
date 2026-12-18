@@ -720,7 +720,7 @@ async function smokeRow(
     args: chunkArguments({
       experiment: smallest.experiment,
       chunkMinutes: SMOKE_CHUNK_MINUTES,
-      ledger: "simulated",
+      ledger: smallest.cell.ledger,
       only: name,
       reportDir: directory,
     }),

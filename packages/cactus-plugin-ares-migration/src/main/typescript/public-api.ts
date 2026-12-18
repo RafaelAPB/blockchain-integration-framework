@@ -101,6 +101,13 @@ export * from "./migration/baseline";
 export * from "./ledgers/adapter-registry";
 export * from "./ledgers/kv-view";
 export * from "./ledgers/fabric/fabric-client";
+export { ConnectorFabricLedgerFacade } from "./ledgers/fabric/connector-fabric-facade";
+export type {
+  ConnectorFabricLedgerFacadeOptions,
+  ConnectorKvDeployment,
+  FabricConnectorCredential,
+  IFabricConnectorLike,
+} from "./ledgers/fabric/connector-fabric-facade";
 export * from "./ledgers/fabric/simulated-fabric-ledger";
 export * from "./ledgers/fabric/FabricLedgerReader";
 export * from "./ledgers/fabric/FabricStateAnchor";

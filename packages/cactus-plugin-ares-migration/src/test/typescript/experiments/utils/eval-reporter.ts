@@ -124,6 +124,7 @@ import {
   buildEvalScenario,
   evalMemberIdsOf,
 } from "../scenarios/eval-scenario";
+export { buildEvalScenario };
 import {
   finalStateAfterTheRun,
   nodeGasOf,
@@ -148,7 +149,20 @@ import {
   statisticsOf,
 } from "./eval-statistics";
 import { EvalBaselineResult, measureNodeBaseline } from "./eval-baseline";
-import { nodeScenarioFactory } from "./eval-node-factory";
+import {
+  BlockLedgerSession,
+  EVAL_LEDGER_PAIRS,
+  EvalLedgerPair,
+  RunLedgerInstanceRefs,
+  isEvalLedgerPair,
+  pairDisplayLabel,
+  pairMetersTargetGas,
+  startBlockLedgers,
+} from "./eval-block-ledgers";
+import {
+  BuiltRealEvalScenario,
+  buildEvalRealScenario,
+} from "../scenarios/eval-real-scenario";
 import {
   EvalCellResultWithTimings,
   EvalRunTiming,
@@ -496,15 +510,25 @@ export function instrumentAnchor(anchor: ISourceLedgerAnchor): {
 
 // ---- Environment variables ---------------------------------------------------
 
-/** The ledgers a cell of the evaluation runs on: the simulated facades, or a local EVM node. */
-export type EvalLedger = "simulated" | "node";
+/** The real-ledger migration pairs of the evaluation campaign. */
+export type EvalLedger = EvalLedgerPair;
+export { EVAL_LEDGER_PAIRS };
 
 /**
- * The ledger a cell runs on, as its report names it: the one its variables
- * name, and the simulated pair when they name none.
+ * The ledger pair a cell runs on, as its report names it: the pair its
+ * variables name, or inferred from `direction` (`evm-fabric` / `fabric-evm`)
+ * when omitted by single-cell callers.
  */
 export function evalLedgerOf(vars: EvalEnvVariables): EvalLedger {
-  return vars.ledger === "node" ? "node" : "simulated";
+  if (vars.ledger !== undefined) {
+    if (!isEvalLedgerPair(vars.ledger)) {
+      throw new Error(
+        `the ledger "${String(vars.ledger)}" is not a valid ledger pair (${EVAL_LEDGER_PAIRS.join(", ")})`,
+      );
+    }
+    return vars.ledger;
+  }
+  return vars.direction === "fabric-to-besu" ? "fabric-evm" : "evm-fabric";
 }
 
 /**
@@ -621,19 +645,20 @@ function granularityEnv(): EscrowGranularity | undefined {
 }
 
 /**
- * The ledgers of a cell as the environment names them (LEDGER): nothing,
- * and so the simulated facades, when it names none; `node`, a local EVM
- * node; anything else is refused.
+ * The ledger pair of a cell as the environment names it (`LEDGER`):
+ * `evm-evm`, `evm-fabric`, `fabric-evm` or `fabric-fabric`.
  */
 function ledgerEnv(): EvalLedger | undefined {
   const raw = process.env.LEDGER;
   if (raw === undefined || raw.trim() === "") {
     return undefined;
   }
-  if (raw === "simulated" || raw === "node") {
+  if (isEvalLedgerPair(raw)) {
     return raw;
   }
-  throw new Error(`eval env: LEDGER must be simulated or node, got ${raw}`);
+  throw new Error(
+    `eval env: LEDGER must be ${EVAL_LEDGER_PAIRS.join(", ")}, got ${raw}`,
+  );
 }
 
 /**
@@ -1320,19 +1345,28 @@ export const defaultScenarioFactory: EvalScenarioFactory = (variables) => {
     variables.committeeSize,
     variables.fault,
   );
-  const options = agreementMembers === undefined ? {} : { agreementMembers };
-  switch (variables.ledger) {
-    case undefined:
-    case "simulated":
-      return buildEvalScenario(variables, options);
-    case "node":
-      return nodeScenarioFactory(variables, { scenario: options });
-    default:
-      throw new Error(
-        `the ledger "${String(variables.ledger)}" is not wired into the reporter yet: give the cell a scenarioFactory that builds its scenario on it`,
-      );
-  }
+  return buildEvalRealScenario(variables, {
+    pair: evalLedgerOf(variables),
+    ...(agreementMembers === undefined ? {} : { agreementMembers }),
+  });
 };
+
+/** Fast in-memory scenario factory for unit-style reporter/fault tests. */
+export const simulatedScenarioFactory: EvalScenarioFactory = (variables) => {
+  const agreementMembers = agreementMembersUnder(
+    variables.committeeSize,
+    variables.fault,
+  );
+  return buildEvalScenario(
+    variables,
+    agreementMembers === undefined ? undefined : { agreementMembers },
+  );
+};
+
+/** Optional pre-opened block ledger sessions keyed by cell report stem, for probe->sweep reuse. */
+export interface EvalCellOptionsLedgerSessions {
+  readonly blockSessions?: ReadonlyMap<string, BlockLedgerSession>;
+}
 
 export interface EvalCellOptions {
   /** Repeat the cell this many times (env RUNS); the report keeps the statistics over the measured runs. */
@@ -1396,6 +1430,8 @@ export interface EvalCellOptions {
   readonly maxLoad?: number;
   /** Receives a line as the sweep goes: a measured run that began under the threshold of the load. */
   readonly log?: (line: string) => void;
+  /** Pre-opened block ledger sessions keyed by cell stem (`evalCellName`). */
+  readonly blockSessions?: ReadonlyMap<string, BlockLedgerSession>;
 }
 
 /**
@@ -2119,6 +2155,13 @@ async function measureOneRun(
     targetTxBefore = facade.fabric.simulatedCore.txCount;
     targetBytesBefore = facade.fabric.simulatedCore.writtenBytes;
   } else if (
+    facade.kind === "fabric" &&
+    facade.fabric.costMetrics !== undefined
+  ) {
+    const metrics = facade.fabric.costMetrics();
+    targetTxBefore = metrics.escrowTxCount;
+    targetBytesBefore = metrics.escrowWrittenBytes;
+  } else if (
     facade.kind === "besu" &&
     facade.besu instanceof SimulatedBesuLedger
   ) {
@@ -2219,6 +2262,13 @@ async function measureOneRun(
     const core = facade.fabric.simulatedCore;
     targetTxCount = core.txCount - targetTxBefore;
     targetWrittenBytes = core.writtenBytes - targetBytesBefore;
+  } else if (
+    facade.kind === "fabric" &&
+    facade.fabric.costMetrics !== undefined
+  ) {
+    const metrics = facade.fabric.costMetrics();
+    targetTxCount = metrics.escrowTxCount - targetTxBefore;
+    targetWrittenBytes = metrics.escrowWrittenBytes - targetBytesBefore;
   } else if (
     facade.kind === "besu" &&
     facade.besu instanceof SimulatedBesuLedger
@@ -2886,16 +2936,13 @@ function faultTagOf(fault: EvalCellFault): string {
 }
 
 /**
- * Builds the report file name for one matrix cell:
- * `<direction>[-token-H<holders>]-K<keys>-C<contracts>-N<n>-Q<quorum>[-<granularity>][-D<conflicts>][-abort-<phase>][-<fault>-F<members at fault>[-wait-<seconds>s]][-node]`.
+ * Builds the distinct report file name for one cell:
+ * `<pair>[-token-H<holders>]-K<keys>-C<contracts>-N<n>-Q<quorum>[-<granularity>][-B<batch>][-W<callers>][-vc-none][-multiprocess...][-D<conflicts>][-abort-<phase>][-<fault>-F<members>[-wait-<seconds>s]].json`.
  */
 export function evalReportFileName(vars: EvalEnvVariables): string {
   const stretch = vars.conflicts > 0 ? `-D${vars.conflicts}` : "";
   const abort = vars.abortAt === undefined ? "" : `-abort-${vars.abortAt}`;
-  // The fault comes before the ledger, which closes the name.
   const fault = vars.fault === undefined ? "" : faultTagOf(vars.fault);
-  // The token asset and the levels other than the default are part of the
-  // name; the oracle at packed keeps the name it always had.
   const asset =
     vars.asset === "token"
       ? `-token-H${vars.holdersPerContract ?? DEFAULT_TOKEN_HOLDERS}`
@@ -2919,16 +2966,8 @@ export function evalReportFileName(vars: EvalEnvVariables): string {
     vars.memberExecutionMode === "multiprocess"
       ? `-multiprocess${vars.messageDelayMs !== undefined && vars.messageDelayMs > 0 ? `-d${vars.messageDelayMs}ms` : ""}`
       : "";
-  // A cell on a local node closes the name with its ledger, so that its
-  // report never covers that of the same cell on the simulated facades.
-  const ledger = vars.ledger === "node" ? "-node" : "";
-  const direction =
-    vars.ledger !== "node"
-      ? vars.direction
-      : vars.direction === "besu-to-fabric"
-        ? "evm-to-evm"
-        : "evm-to-evm-reverse";
-  return `${direction}${asset}-K${vars.keys}-C${vars.contracts}-N${vars.committeeSize}-Q${vars.quorumSize}${granularity}${batchSize}${callers}${viewCheckTag}${multiprocessTag}${stretch}${abort}${fault}${ledger}.json`;
+  const pair = evalLedgerOf(vars);
+  return `${pair}${asset}-K${vars.keys}-C${vars.contracts}-N${vars.committeeSize}-Q${vars.quorumSize}${granularity}${batchSize}${callers}${viewCheckTag}${multiprocessTag}${stretch}${abort}${fault}.json`;
 }
 
 /** The name of the operation log of a cell: the name of its report, ending in `.operations.jsonl`. */
@@ -3442,107 +3481,172 @@ export async function runEvalCells(
     }
   };
 
-  try {
-    for (const [at, slot] of order.entries()) {
-      if (ended.has(at)) {
-        continue;
-      }
-      takeSlot(at);
-      const vars = cells[slot.cell] as EvalEnvVariables;
-      const operationLog = operationLogs[slot.cell];
-      const runName = operationLogRunName(names[slot.cell] ?? "", slot);
-      // The load of the machine as the slot begins, before its scenario is
-      // built: outside everything the run measures, as is the reading at
-      // its end, once the run, its post-conditions, its claims and its
-      // baseline are over.
-      const atStart = machineLoad();
-      const freeBytes = os.freemem();
-      const startedAt = Date.now();
-      // The fault is built on the scenario of the slot, before the run is
-      // timed: a second view or a forged one is extracted here, not by the run.
-      const outcome = await withScenario(
-        scenarioFactory,
-        vars,
-        async (scenario) => {
-          const fault = await buildTheFault(vars, scenario, options);
-          const run = await measureOneRun(
-            scenario,
-            slot,
-            operationLog?.logOf(runName),
-            fault,
-          );
-          return { run, atEnd: machineLoad() };
-        },
+  // When running with `defaultScenarioFactory` (no custom test factory), open
+  // one dedicated `BlockLedgerSession` per cell in this sweep (or reuse one
+  // pre-opened by `runChunk` during the probe) and close owned sessions on exit.
+  const useManagedBlockSessions =
+    options.scenarioFactory === undefined ||
+    options.scenarioFactory === defaultScenarioFactory;
+  const ownedSessions: BlockLedgerSession[] = [];
+  const sessionsByCell = new Map<number, BlockLedgerSession>();
+
+  const getOrOpenBlockSession = async (
+    cellIndex: number,
+  ): Promise<BlockLedgerSession> => {
+    const existing = sessionsByCell.get(cellIndex);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const vars = cells[cellIndex] as EvalEnvVariables;
+    const stem = (names[cellIndex] ?? "").replace(/\.json$/, "");
+    const preOpened = options.blockSessions?.get(stem);
+    if (preOpened !== undefined) {
+      sessionsByCell.set(cellIndex, preOpened);
+      return preOpened;
+    }
+    const estimatedEntries =
+      (vars.asset ?? "oracle") === "token"
+        ? (vars.holdersPerContract ?? DEFAULT_TOKEN_HOLDERS) * vars.contracts
+        : vars.keys + vars.contracts;
+    const opened = await startBlockLedgers({
+      pair: evalLedgerOf(vars),
+      blockName: stem,
+      committeeSize: vars.committeeSize,
+      estimatedEntries,
+    });
+    ownedSessions.push(opened);
+    sessionsByCell.set(cellIndex, opened);
+    return opened;
+  };
+
+  const scenarioFactoryForCell = (
+    cellIndex: number,
+    slotHint: string,
+  ): EvalScenarioFactory => {
+    if (!useManagedBlockSessions) {
+      return scenarioFactory;
+    }
+    return async (vars) => {
+      const session = await getOrOpenBlockSession(cellIndex);
+      const agreementMembers = agreementMembersUnder(
+        vars.committeeSize,
+        vars.fault,
       );
-      const timing: EvalRunTiming = {
-        name: runName,
-        warmup: slot.warmup,
-        startedAt: new Date(startedAt).toISOString(),
-        durationMs: Date.now() - startedAt,
-        status: outcome.run.status,
-        load: { atStart, atEnd: outcome.atEnd, freeBytes },
-      };
-      // The lines of the run reach its file before the journal vouches for
-      // where they end.
-      let logBytes = 0;
-      if (journal !== undefined && operationLog !== null) {
-        operationLog.flush();
-        logBytes = operationLog.size();
-      }
-      (timings[slot.cell] as EvalRunTiming[]).push(timing);
-      const run: EvalRunResult = { ...outcome.run, load: timing.load };
-      if (!slot.warmup) {
-        (measuredByCell[slot.cell] as EvalRunResult[]).push(run);
-        // Said as the run ends, for the one who watches: the run stands,
-        // and the notes of the cell and of its manifest say it too.
-        if (timing.load.atStart[0] >= maxLoad) {
-          say(
-            `${names[slot.cell]?.replace(/\.json$/, "") ?? ""}: run-${String(slot.index)} began under a 1-minute load of ${timing.load.atStart[0].toFixed(2)}, at or above the threshold of ${maxLoad}; it is neither skipped nor measured again for it, and the notes of the cell say it`,
-          );
-        }
-      }
-      journal?.persist({
-        kind: "run",
-        slot: at,
-        cell: slot.cell,
-        timing,
-        logBytes,
-        run,
+      return buildEvalRealScenario(vars, {
+        pair: evalLedgerOf(vars),
+        session,
+        slotHint,
+        ...(agreementMembers === undefined ? {} : { agreementMembers }),
       });
+    };
+  };
+
+  try {
+    try {
+      for (const [at, slot] of order.entries()) {
+        if (ended.has(at)) {
+          continue;
+        }
+        takeSlot(at);
+        const vars = cells[slot.cell] as EvalEnvVariables;
+        const operationLog = operationLogs[slot.cell];
+        const runName = operationLogRunName(names[slot.cell] ?? "", slot);
+        const slotHint = `${slot.warmup ? "warmup" : "run"}-${slot.index}`;
+        const atStart = machineLoad();
+        const freeBytes = os.freemem();
+        const startedAt = Date.now();
+        let ledgerInstances: RunLedgerInstanceRefs | undefined;
+        const outcome = await withScenario(
+          scenarioFactoryForCell(slot.cell, slotHint),
+          vars,
+          async (scenario) => {
+            if ("ledgerInstanceRefs" in scenario) {
+              ledgerInstances = (scenario as BuiltRealEvalScenario)
+                .ledgerInstanceRefs;
+            }
+            const fault = await buildTheFault(vars, scenario, options);
+            const run = await measureOneRun(
+              scenario,
+              slot,
+              operationLog?.logOf(runName),
+              fault,
+            );
+            return { run, atEnd: machineLoad() };
+          },
+        );
+        const cellSession = sessionsByCell.get(slot.cell);
+        const timing: EvalRunTiming = {
+          name: runName,
+          warmup: slot.warmup,
+          startedAt: new Date(startedAt).toISOString(),
+          durationMs: Date.now() - startedAt,
+          status: outcome.run.status,
+          load: { atStart, atEnd: outcome.atEnd, freeBytes },
+          ...(ledgerInstances === undefined ? {} : { ledgerInstances }),
+          ...(cellSession === undefined
+            ? {}
+            : { sessionLedgers: cellSession.manifestLedgers }),
+        };
+        let logBytes = 0;
+        if (journal !== undefined && operationLog !== null) {
+          operationLog.flush();
+          logBytes = operationLog.size();
+        }
+        (timings[slot.cell] as EvalRunTiming[]).push(timing);
+        const run: EvalRunResult = { ...outcome.run, load: timing.load };
+        if (!slot.warmup) {
+          (measuredByCell[slot.cell] as EvalRunResult[]).push(run);
+          if (timing.load.atStart[0] >= maxLoad) {
+            say(
+              `${names[slot.cell]?.replace(/\.json$/, "") ?? ""}: run-${String(slot.index)} began under a 1-minute load of ${timing.load.atStart[0].toFixed(2)}, at or above the threshold of ${maxLoad}; it is neither skipped nor measured again for it, and the notes of the cell say it`,
+            );
+          }
+        }
+        journal?.persist({
+          kind: "run",
+          slot: at,
+          cell: slot.cell,
+          timing,
+          logBytes,
+          run,
+        });
+      }
+    } finally {
+      for (const operationLog of operationLogs) {
+        operationLog?.flush();
+      }
+    }
+
+    // The twin of every cell, after every run: a slot of its own in the sweep.
+    if (guardrailOption !== false) {
+      for (const [index, vars] of cells.entries()) {
+        const at = order.length + index;
+        if (ended.has(at)) {
+          continue;
+        }
+        takeSlot(at);
+        const startedAt = Date.now();
+        const result = await runGuardedTwin(
+          vars,
+          guardrailOption === true ? checkInvariants : guardrailOption,
+          scenarioFactoryForCell(index, "twin"),
+          options,
+        );
+        journal?.persist({
+          kind: "twin",
+          slot: at,
+          cell: index,
+          startedAt: new Date(startedAt).toISOString(),
+          durationMs: Date.now() - startedAt,
+          result,
+        });
+        twinsOf.set(index, result);
+      }
     }
   } finally {
-    // What the runs that ran logged reaches its file, whatever ends the sweep.
-    for (const operationLog of operationLogs) {
-      operationLog?.flush();
-    }
-  }
-
-  // The twin of every cell, after every run: a slot of its own in the
-  // sweep, kept in the journal like a run.
-  if (guardrailOption !== false) {
-    for (const [index, vars] of cells.entries()) {
-      const at = order.length + index;
-      if (ended.has(at)) {
-        continue;
-      }
-      takeSlot(at);
-      const startedAt = Date.now();
-      const result = await runGuardedTwin(
-        vars,
-        guardrailOption === true ? checkInvariants : guardrailOption,
-        scenarioFactory,
-        options,
-      );
-      journal?.persist({
-        kind: "twin",
-        slot: at,
-        cell: index,
-        startedAt: new Date(startedAt).toISOString(),
-        durationMs: Date.now() - startedAt,
-        result,
-      });
-      twinsOf.set(index, result);
-    }
+    await Promise.all(
+      ownedSessions.map((session) => session.close().catch(() => undefined)),
+    );
   }
 
   // The runs of a cell are reported by their index; the order in which they
@@ -3603,22 +3707,18 @@ export async function runEvalCells(
     const loadNotes = loadNotesOf(runs, maxLoad);
 
     const notes: string[] = [
-      ledger === "node"
-        ? "ledgers: a local EVM node (Foundry's anvil), fresh for each run, holding the source contracts and the escrow of the run; the gas of a run is the gas of the receipts of the transactions the node mined for it"
-        : "ledgers: in-process simulated facades over the documented connector wire shapes (real-ledger runs are the CI follow-up)",
-      "committee: in-process assembly of endorsements (documented deviation from the multi-process consortium)",
+      `ledgers: ${pairDisplayLabel(ledger)} (${ledger}) on real containerized test ledgers (EVM = Foundry anvil 1.5.1 in Docker; Fabric = FabricTestLedgerV1 2.5.6 LevelDB with multi-tenant ares-kv chaincode via PluginLedgerConnectorFabric)`,
+      "committee: in-process assembly of endorsements unless memberExecutionMode=multiprocess",
       "audit: verificationMs includes one replay over the independently collected context; blameMs is only the extraction of the blamed member set from that report, not a second replay",
       vars.asset === "token"
         ? "use case: migration tokens - ERC-20 contracts that implement IMigrationCapable; each takes a snapshot the members read against, and is closed by its decommission, proven by a refused transfer"
-        : "use case: SATP oracle migration - content-addressed records + nonce migrate; ORACLE_ROLE re-grant at redeploy is simulated (TODO-MVP)",
-      // The guardrail is the caller's to turn off; the timing note never
-      // claims a twin that did not run.
+        : "use case: SATP oracle migration - content-addressed records + nonce migrate",
       twinRan
         ? "timing: process.hrtime.bigint(); phases come from the run's typed events; the invariant guardrail runs in one twin run per cell, outside the timed runs"
         : "timing: process.hrtime.bigint(); phases come from the run's typed events; the invariant guardrail was skipped by the caller (guardrail: false): no twin run checked the invariants of this cell",
       `statistics: ${measuredRuns.length} measured runs after ${warmups} warm-up runs; the median of every figure, its order-statistic confidence interval (target ${targetPct}%, obtained ${achievedPct}) and its coefficient of variation; staging per call with its median and its 95th percentile`,
       `order: the warm-up runs of the sweep ran first and the measured runs after them, each group shuffled under seed ${seed}, so that the runs of a cell did not follow one another`,
-      ...(ledger === "node" ? [BASELINE_NOTE] : []),
+      ...(pairMetersTargetGas(ledger) ? [BASELINE_NOTE] : []),
       ...granularityNotesOf(vars),
       `operation log: every event of each run and every call it made to a ledger port, one JSON line per operation, in ${operationLogNames[index]}; a transaction of the escrow is one line when its receipt is read; the warm-up runs are in it under their own names; the run of the guardrail is not`,
     ];
@@ -3683,6 +3783,9 @@ export async function runEvalCells(
         ),
       );
     }
+    const stem = (names[index] ?? "").replace(/\.json$/, "");
+    const cellSession =
+      sessionsByCell.get(index) ?? options.blockSessions?.get(stem);
     const result: EvalCellResultWithTimings = {
       variables: vars,
       warmups,
@@ -3696,6 +3799,9 @@ export async function runEvalCells(
       operationLog: operationLogPath,
       notes,
       runTimings: timings[index],
+      ...(cellSession === undefined
+        ? {}
+        : { ledgers: cellSession.manifestLedgers }),
     };
     // The manifest follows the report, and the registry grows by the line of
     // a cell once its report is written: a cell that wrote none has neither.

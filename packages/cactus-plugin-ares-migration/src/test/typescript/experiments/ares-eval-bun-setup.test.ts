@@ -1228,7 +1228,7 @@ describe("The setup", () => {
         "--chunk-minutes",
         "10",
         "--ledger",
-        "simulated",
+        "evm-evm",
         "--only",
         SMALLEST,
         "--report-dir",

@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { keccak256Hex } from "../cryptography/canonical";
 import { keccak256Hashing } from "../cryptography/hashing";
 
@@ -46,4 +47,59 @@ const simulatedDigest = `0x${manifest([
 
 export function simulatedRuntimeCodeDigest(): string {
   return simulatedDigest;
+}
+
+let cachedFabricChaincodeDigest: string | null = null;
+
+/** Deterministic Keccak-256 manifest of the deployed `ares-kv` Fabric chaincode sources. */
+export function fabricChaincodeRuntimeDigest(): string {
+  if (cachedFabricChaincodeDigest !== null) {
+    return cachedFabricChaincodeDigest;
+  }
+  const chaincodeSrc = path.resolve(
+    __dirname,
+    "..",
+    "chaincode",
+    "ares-kv",
+    "chaincode-typescript",
+    "src",
+  );
+  // In compiled dist/lib/main/typescript/protocol, step back to src/main/typescript/chaincode when needed:
+  const resolvedSrc = (() => {
+    try {
+      readFileSync(path.join(chaincodeSrc, "ares-kv.ts"));
+      return chaincodeSrc;
+    } catch {
+      return path.resolve(
+        __dirname,
+        "..",
+        "..",
+        "..",
+        "..",
+        "..",
+        "src",
+        "main",
+        "typescript",
+        "chaincode",
+        "ares-kv",
+        "chaincode-typescript",
+        "src",
+      );
+    }
+  })();
+  const files = [
+    "ares-kv.ts",
+    "escrow-rules.ts",
+    "plan-digest.ts",
+    "merkle.ts",
+    "hashing.ts",
+    "index.ts",
+  ];
+  cachedFabricChaincodeDigest = `0x${keccak256Hex(
+    files.map((file) => [
+      file,
+      runtimeCodeDigest(readFileSync(path.join(resolvedSrc, file))),
+    ]),
+  )}`;
+  return cachedFabricChaincodeDigest;
 }
