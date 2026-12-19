@@ -1,0 +1,3245 @@
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/crash_recovery.proto b/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/crash_recovery.proto
+index 93797e30a..3e4f2dbf2 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/crash_recovery.proto
++++ b/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/crash_recovery.proto
+@@ -1,74 +1,155 @@
+ syntax = "proto3";
+ package cacti.satp.v13.service;
+ 
++import "cacti/satp/v13/common/crash_recovery_log.proto";
++
+ // Crash Recovery — preserved as non-standard extension per CON-003.
+ // v13 states: "Session recovery and resumption is not supported in the
+ // current version of the SATP protocol" (Section 10.8).
+ //
+-// @deprecated Phase 1 — use CrashRecoverySubProtocolService and
+-// RollbackSubProtocolService instead.  These RPCs will be removed in Phase 3
+-// once all callers have migrated to the V2 sub-protocol services.
+-// See crash_recovery_subprotocol.proto and rollback_subprotocol.proto.
+-
++// Message flow (draft-belchior-satp-gateway-recovery-04 §5.3.1–5.3.5):
++//   1. RECOVER            crashed gateway → non-crashed gateway   (§5.3.1)
++//   2. RECOVER-UPDATE     non-crashed → crashed, carries LogDiff  (§5.3.2)
++//   3. RECOVER-UPDATE-ACK crashed → non-crashed, diff applied     (§5.3.3)
++//   4. RECOVER-SUCCESS    non-crashed → crashed, final confirmation (§5.3.3)
++//   5. ROLLBACK           non-crashed → crashed, rollback done    (§5.3.4)
++//   6. ROLLBACK-ACK       peer confirms the rollback notification (§5.3.5)
+ service CrashRecoveryService {
+-  // @deprecated Use CrashRecoverySubProtocolService.Recover instead.
++  // Step 1 — crashed gateway → non-crashed (draft §5.3.1)
+   rpc Recover(RecoverRequest) returns (RecoverResponse);
+-  // @deprecated Use CrashRecoverySubProtocolService.RecoverSuccess instead.
++  // Step 2 — non-crashed gateway → crashed; carries log diff (draft §5.3.2)
++  rpc RecoverUpdate(RecoverUpdateRequest) returns (RecoverUpdateResponse);
++  // Step 3 — crashed gateway → non-crashed; applies diff (draft §5.3.3)
++  rpc RecoverUpdateAck(RecoverUpdateAckRequest) returns (RecoverUpdateAckResponse);
++  // Step 4 — non-crashed gateway → crashed; final confirmation (draft §5.3.3)
+   rpc RecoverSuccess(RecoverSuccessRequest) returns (RecoverSuccessResponse);
+-  // @deprecated Use RollbackSubProtocolService.Rollback instead.
++  // Step 5 — non-crashed gateway announces rollback completion (draft §5.3.4)
+   rpc Rollback(RollbackRequest) returns (RollbackResponse);
++  // Step 6 — peer acknowledges the rollback notification (draft §5.3.5)
++  rpc RollbackAck(RollbackAckRequest) returns (RollbackAckResponse);
+ }
+ 
++// RECOVER (draft §5.3.1) — sent by the crashed gateway.
+ message RecoverRequest {
+-  string session_id = 1;
+-  string message_type = 2;
+-  string satp_phase = 3;
+-  int32 sequence_number = 4;
+-  bool is_backup = 5;
+-  string new_identity_public_key = 6;
+-  int64 last_entry_timestamp = 7;
+-  string client_signature = 8;
++  string session_id               = 1;  // REQUIRED — SATP session identifier
++  string message_type             = 2;  // MSG_TYPE URN
++  string satp_phase               = 3;  // last phase reached before crash
++  int32  sequence_number          = 4;  // last known sequence number
++  bool   is_backup                = 5;  // true if primary-backup model §6.1
++  string new_identity_public_key  = 6;  // non-empty when is_backup = true
++  int64  last_entry_timestamp     = 7;  // Unix epoch ms of last known log entry
++  string client_signature         = 8;  // signature of this message
++  string context_id               = 9;  // REQUIRED — transfer context (§5.3.1)
+ }
+ 
+ message RecoverResponse {
+-  string session_id = 1;
+-  string message_type = 2;
+-  string hash_recover_message = 3;
++  string session_id             = 1;
++  string message_type           = 2;
++  string hash_recover_message   = 3;
+   repeated PersistLogEntry recovered_logs = 4;
+-  string server_signature = 5;
++  string server_signature       = 5;
++  bool   received               = 6;
++}
++
++// RECOVER-UPDATE (draft §5.3.2) — sent by the non-crashed gateway with log diff.
++message RecoverUpdateRequest {
++  string  session_id            = 1;
++  string  context_id            = 2;
++  string  message_type          = 3;
++  string  hash_recover_message  = 4; // SHA-256 of the RECOVER message
++  cacti.satp.v13.common.LogDiff recovered_logs = 5; // entries since last known seq
++  string  sender_signature      = 6;
++}
++
++message RecoverUpdateResponse {
++  string session_id       = 1;
++  bool   received         = 2;
++  string server_signature = 3;
++}
++
++// RECOVER-UPDATE-ACK (draft §5.3.3) — sent by crashed gateway after applying diff.
++message RecoverUpdateAckRequest {
++  string session_id                  = 1;
++  string context_id                  = 2;
++  string message_type                = 3;
++  string hash_recover_update_message = 4;
++  bool   success                     = 5;
++  string sender_signature            = 6;
++}
++
++message RecoverUpdateAckResponse {
++  string session_id       = 1;
++  bool   received         = 2;
++  string server_signature = 3;
+ }
+ 
++// RECOVER-SUCCESS (draft §5.3.3) — sent by non-crashed gateway as final step.
+ message RecoverSuccessRequest {
+-  string session_id = 1;
+-  string message_type = 2;
+-  string hash_recover_update_message = 3;
+-  bool success = 4;
+-  repeated string entries_changed = 5;
+-  string client_signature = 6;
++  string          session_id                  = 1;
++  string          message_type                = 2;
++  string          hash_recover_update_message = 3;
++  bool            success                     = 4;
++  repeated string entries_changed             = 5; // hashes of changed log entries
++  string          client_signature            = 6;
++  string          context_id                  = 7; // transfer context (§5.3.1)
+ }
+ 
+ message RecoverSuccessResponse {
+-  string session_id = 1;
+-  bool received = 2;
++  string session_id       = 1;
++  bool   received         = 2;
+   string server_signature = 3;
+ }
+ 
++// ROLLBACK (draft §5.3.4) — non-crashed gateway announces it has rolled back.
+ message RollbackRequest {
+-  string session_id = 1;
+-  string message_type = 2;
+-  bool success = 3;
+-  repeated string actions_performed = 4;
+-  repeated string proofs = 5;
+-  string client_signature = 6;
++  string          session_id        = 1;
++  string          message_type      = 2;
++  bool            success           = 3;
++  repeated string actions_performed = 4; // human-readable summary
++  repeated string proofs            = 5; // proof hashes of on-chain evidence
++  string          client_signature  = 6;
++  string          context_id        = 7; // transfer context (§5.3.1)
+ }
+ 
+ message RollbackResponse {
+-  string session_id = 1;
+-  string message_type = 2;
+-  bool success = 3;
++  string          session_id       = 1;
++  string          message_type     = 2;
++  bool            success          = 3;
+   repeated string actions_performed = 4;
+-  repeated string proofs = 5;
+-  string server_signature = 6;
++  repeated string proofs           = 5;
++  string          server_signature = 6;
++  bool            received         = 7;
++  // Outcome of the counterparty's local rollback: true only when every
++  // rollback log entry succeeded (RollbackState.status === COMPLETED).
++  // Without this field a failed burn/unlock on the counterparty would be
++  // indistinguishable from a bare receipt acknowledgement.
++  repeated string failed_actions   = 8; // populated when success is false
++}
++
++// Typed proof of a single rollback action — carried by ROLLBACK-ACK.
++message RollbackProof {
++  string action     = 1; // e.g. "unlock-asset", "burn-asset", "mint-revert"
++  string stage      = 2; // SATPStage at which the action occurred
++  string proof_hash = 3; // hash of on-chain evidence, if available
++  string tx_id      = 4; // optional DLT transaction identifier
++  int64  timestamp  = 5; // Unix epoch ms
++}
++
++// ROLLBACK-ACK (draft §5.3.5) — peer confirms receipt of the rollback.
++message RollbackAckRequest {
++  string                 session_id        = 1;
++  string                 context_id        = 2;
++  string                 message_type      = 3;
++  bool                   success           = 4;
++  repeated string        actions_performed = 5;
++  repeated RollbackProof proofs            = 6;
++  string                 sender_signature  = 7;
++}
++
++message RollbackAckResponse {
++  string session_id       = 1;
++  bool   received         = 2;
++  string server_signature = 3;
+ }
+ 
+ message PersistLogEntry {
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/crash_recovery_subprotocol.proto b/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/crash_recovery_subprotocol.proto
+deleted file mode 100644
+index 2abeec23f..000000000
+--- a/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/crash_recovery_subprotocol.proto
++++ /dev/null
+@@ -1,91 +0,0 @@
+-syntax = "proto3";
+-package cacti.satp.v13.service;
+-
+-import "cacti/satp/v13/common/crash_recovery_log.proto";
+-
+-// Crash Recovery Sub-Protocol — draft-belchior-satp-gateway-recovery-04 §5.3.1–5.3.3.
+-//
+-// Both gateways expose this service; each acts as client or server depending
+-// on role at runtime.  The V2 suffix distinguishes these messages from the
+-// legacy CrashRecoveryService messages until Phase 3 removal.
+-service CrashRecoverySubProtocolService {
+-  // Step 1 — crashed gateway → non-crashed (draft §5.3.1)
+-  rpc RecoverV2(RecoverV2Request) returns (RecoverV2Response);
+-
+-  // Step 2 — non-crashed gateway → crashed; carries log diff (draft §5.3.2)
+-  rpc RecoverUpdate(RecoverUpdateRequest) returns (RecoverUpdateResponse);
+-
+-  // Step 3 — crashed gateway → non-crashed; applies diff (draft §5.3.3)
+-  rpc RecoverUpdateAck(RecoverUpdateAckRequest) returns (RecoverUpdateAckResponse);
+-
+-  // Step 4 — non-crashed gateway → crashed; final confirmation (draft §5.3.3)
+-  rpc RecoverSuccessV2(RecoverSuccessV2Request) returns (RecoverSuccessV2Response);
+-}
+-
+-// RECOVER (draft §5.3.1) — sent by the crashed gateway.
+-message RecoverV2Request {
+-  string session_id              = 1; // REQUIRED — SATP session identifier
+-  string context_id              = 2; // REQUIRED — transfer context (absent in legacy RecoverRequest)
+-  string message_type            = 3; // MSG_TYPE URN
+-  string satp_phase              = 4; // last phase reached before crash
+-  int64  sequence_number         = 5; // last known sequence number (int64, not int32)
+-  bool   is_backup               = 6; // true if primary-backup model §6.1
+-  string new_identity_public_key = 7; // non-empty when is_backup = true
+-  int64  last_entry_timestamp    = 8; // Unix epoch ms of last known log entry
+-  string sender_signature        = 9; // JWS of this message
+-}
+-
+-message RecoverV2Response {
+-  string session_id       = 1;
+-  bool   received         = 2;
+-  string server_signature = 3;
+-}
+-
+-// RECOVER-UPDATE (draft §5.3.2) — sent by the non-crashed gateway with log diff.
+-message RecoverUpdateRequest {
+-  string  session_id           = 1;
+-  string  context_id           = 2;
+-  string  message_type         = 3;
+-  string  hash_recover_message = 4; // SHA-256 of the RECOVER message
+-  cacti.satp.v13.common.LogDiff recovered_logs = 5; // entries since last known seq
+-  string  sender_signature     = 6;
+-}
+-
+-message RecoverUpdateResponse {
+-  string session_id       = 1;
+-  bool   received         = 2;
+-  string server_signature = 3;
+-}
+-
+-// RECOVER-UPDATE-ACK (draft §5.3.3) — sent by crashed gateway after applying diff.
+-message RecoverUpdateAckRequest {
+-  string session_id                  = 1;
+-  string context_id                  = 2;
+-  string message_type                = 3;
+-  string hash_recover_update_message = 4;
+-  bool   success                     = 5;
+-  string sender_signature            = 6;
+-}
+-
+-message RecoverUpdateAckResponse {
+-  string session_id       = 1;
+-  bool   received         = 2;
+-  string server_signature = 3;
+-}
+-
+-// RECOVER-SUCCESS (draft §5.3.3) — sent by non-crashed gateway as final step.
+-message RecoverSuccessV2Request {
+-  string          session_id                  = 1;
+-  string          context_id                  = 2;
+-  string          message_type                = 3;
+-  string          hash_recover_update_message = 4;
+-  bool            success                     = 5;
+-  repeated string entries_changed             = 6; // hashes of changed log entries
+-  string          sender_signature            = 7;
+-}
+-
+-message RecoverSuccessV2Response {
+-  string session_id       = 1;
+-  bool   received         = 2;
+-  string server_signature = 3;
+-}
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/rollback_subprotocol.proto b/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/rollback_subprotocol.proto
+deleted file mode 100644
+index f1399bf86..000000000
+--- a/packages/cactus-plugin-satp-hermes/src/main/proto/cacti/satp/v13/service/rollback_subprotocol.proto
++++ /dev/null
+@@ -1,65 +0,0 @@
+-syntax = "proto3";
+-package cacti.satp.v13.service;
+-
+-// Rollback Sub-Protocol — draft-belchior-satp-gateway-recovery-04 §5.3.4–5.3.5.
+-//
+-// Separate from CrashRecoverySubProtocolService to allow independent Temporal
+-// routing and to model the two-step rollback exchange as a distinct service.
+-service RollbackSubProtocolService {
+-  // Step 1 — non-crashed gateway announces rollback completion (draft §5.3.4)
+-  rpc RollbackV2(RollbackV2Request) returns (RollbackV2Response);
+-
+-  // Step 2 — peer acknowledges the rollback notification (draft §5.3.5)
+-  rpc RollbackAck(RollbackAckRequest) returns (RollbackAckResponse);
+-}
+-
+-// Typed proof of a single rollback action — replaces repeated string proofs
+-// in the legacy RollbackRequest.
+-message RollbackProof {
+-  string action     = 1; // e.g. "unlock-asset", "burn-asset", "mint-revert"
+-  string stage      = 2; // SATPStage at which the action occurred
+-  string proof_hash = 3; // hash of on-chain evidence, if available
+-  string tx_id      = 4; // optional DLT transaction identifier
+-  int64  timestamp  = 5; // Unix epoch ms
+-}
+-
+-// ROLLBACK (draft §5.3.4) — non-crashed gateway announces it has rolled back.
+-message RollbackV2Request {
+-  string                session_id        = 1;
+-  string                context_id        = 2; // ADDED — absent in legacy RollbackRequest
+-  string                message_type      = 3;
+-  bool                  success           = 4;
+-  repeated string       actions_performed = 5; // human-readable summary
+-  repeated RollbackProof proofs           = 6; // typed — replaces repeated string
+-  string                sender_signature  = 7;
+-}
+-
+-message RollbackV2Response {
+-  string session_id       = 1;
+-  bool   received         = 2;
+-  string server_signature = 3;
+-  // Outcome of the counterparty's local rollback: true only when every
+-  // rollback log entry succeeded (RollbackState.status === COMPLETED).
+-  // Without this field a failed burn/unlock on the counterparty would be
+-  // indistinguishable from a bare receipt acknowledgement.
+-  bool   success          = 4;
+-  // Populated when success is false — summaries of the failed entries.
+-  repeated string failed_actions = 5;
+-}
+-
+-// ROLLBACK-ACK (draft §5.3.5) — peer confirms receipt of the rollback.
+-message RollbackAckRequest {
+-  string                session_id        = 1;
+-  string                context_id        = 2;
+-  string                message_type      = 3;
+-  bool                  success           = 4;
+-  repeated string       actions_performed = 5;
+-  repeated RollbackProof proofs           = 6;
+-  string                sender_signature  = 7;
+-}
+-
+-message RollbackAckResponse {
+-  string session_id       = 1;
+-  bool   received         = 2;
+-  string server_signature = 3;
+-}
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/client-service.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/client-service.ts
+index 896b806d5..3b9912f1f 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/client-service.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/client-service.ts
+@@ -1,16 +1,14 @@
+ import {
+-  RecoverV2Request,
+-  RecoverV2RequestSchema,
+-  RecoverSuccessV2Request,
+-  RecoverSuccessV2RequestSchema,
++  RecoverRequest,
++  RecoverRequestSchema,
++  RecoverSuccessRequest,
++  RecoverSuccessRequestSchema,
+   RecoverUpdateAckRequest,
+   RecoverUpdateAckRequestSchema,
+-} from "../../../typescript/generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_pb";
+-import {
+-  RollbackV2Request,
+-  RollbackV2RequestSchema,
+-} from "../../../typescript/generated/proto/cacti/satp/v13/service/rollback_subprotocol_pb";
+-import type { RollbackState } from "../../../typescript/generated/proto/cacti/satp/v13/service/crash_recovery_pb";
++  RollbackRequest,
++  RollbackRequestSchema,
++  type RollbackState,
++} from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+ import { JsObjectSigner } from "@hyperledger-cacti/cactus-common";
+ import { SATPLogger as Logger } from "../../core/satp-logger";
+ import { create } from "@bufbuild/protobuf";
+@@ -33,22 +31,24 @@ export class CrashRecoveryClientService {
+ 
+   public async createRecoverRequest(
+     sessionData: SessionData,
+-  ): Promise<RecoverV2Request> {
++  ): Promise<RecoverRequest> {
+     const fnTag = `${CrashRecoveryClientService.name}#createRecoverRequest`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, () => {
+       try {
+         this.log.debug(
+-          `${fnTag} - Creating RecoverV2Request for sessionId: ${sessionData.id}`,
++          `${fnTag} - Creating RecoverRequest for sessionId: ${sessionData.id}`,
+         );
+ 
+         const satpPhase = getCrashedStage(sessionData);
+-        const recoverMessage = create(RecoverV2RequestSchema, {
++        const recoverMessage = create(RecoverRequestSchema, {
+           sessionId: sessionData.id,
+           contextId: sessionData.transferContextId,
+           messageType: "urn:ietf:SATP-2pc:msgtype:recover-msg",
+           satpPhase: String(satpPhase),
+-          sequenceNumber: BigInt(sessionData.lastSequenceNumber),
++          // int32 on the wire — a lastSequenceNumber beyond
++          // Number.MAX_SAFE_INTEGER cannot be represented and is clamped.
++          sequenceNumber: Number(sessionData.lastSequenceNumber || BigInt(0)),
+           isBackup: false,
+           newIdentityPublicKey: "",
+           // The proto string field defaults to "" for sessions that crashed
+@@ -56,18 +56,19 @@ export class CrashRecoveryClientService {
+           lastEntryTimestamp: BigInt(
+             sessionData.lastMessageReceivedTimestamp || "0",
+           ),
+-          senderSignature: "",
++          clientSignature: "",
+         });
+ 
+         const signature = signProtoMessage(
+           this.signer,
+-          RecoverV2RequestSchema,
++          RecoverRequestSchema,
+           recoverMessage,
++          "clientSignature",
+         );
+ 
+-        recoverMessage.senderSignature = signature;
++        recoverMessage.clientSignature = signature;
+ 
+-        this.log.debug(`${fnTag} - RecoverV2Request created:`, recoverMessage);
++        this.log.debug(`${fnTag} - RecoverRequest created:`, recoverMessage);
+ 
+         return recoverMessage;
+       } catch (err) {
+@@ -82,16 +83,16 @@ export class CrashRecoveryClientService {
+ 
+   public async createRecoverSuccessRequest(
+     sessionData: SessionData,
+-  ): Promise<RecoverSuccessV2Request> {
++  ): Promise<RecoverSuccessRequest> {
+     const fnTag = `${CrashRecoveryClientService.name}#createRecoverSuccessRequest`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, () => {
+       try {
+         this.log.debug(
+-          `${fnTag} - Creating RecoverSuccessV2Request for sessionId: ${sessionData.id}`,
++          `${fnTag} - Creating RecoverSuccessRequest for sessionId: ${sessionData.id}`,
+         );
+ 
+-        const recoverSuccessMessage = create(RecoverSuccessV2RequestSchema, {
++        const recoverSuccessMessage = create(RecoverSuccessRequestSchema, {
+           sessionId: sessionData.id,
+           contextId: sessionData.transferContextId,
+           messageType: "urn:ietf:SATP-2pc:msgtype:recover-success-msg",
+@@ -99,19 +100,20 @@ export class CrashRecoveryClientService {
+           hashRecoverUpdateMessage: "",
+           success: true,
+           entriesChanged: [],
+-          senderSignature: "",
++          clientSignature: "",
+         });
+ 
+         const signature = signProtoMessage(
+           this.signer,
+-          RecoverSuccessV2RequestSchema,
++          RecoverSuccessRequestSchema,
+           recoverSuccessMessage,
++          "clientSignature",
+         );
+ 
+-        recoverSuccessMessage.senderSignature = signature;
++        recoverSuccessMessage.clientSignature = signature;
+ 
+         this.log.debug(
+-          `${fnTag} - RecoverSuccessV2Request created:`,
++          `${fnTag} - RecoverSuccessRequest created:`,
+           recoverSuccessMessage,
+         );
+ 
+@@ -179,16 +181,16 @@ export class CrashRecoveryClientService {
+   public async createRollbackRequest(
+     sessionData: SessionData,
+     rollbackState?: RollbackState,
+-  ): Promise<RollbackV2Request> {
++  ): Promise<RollbackRequest> {
+     const fnTag = `${CrashRecoveryClientService.name}#createRollbackRequest`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, () => {
+       try {
+         this.log.debug(
+-          `${fnTag} - Creating RollbackV2Request for sessionId: ${sessionData.id}`,
++          `${fnTag} - Creating RollbackRequest for sessionId: ${sessionData.id}`,
+         );
+ 
+-        const rollbackMessage = create(RollbackV2RequestSchema, {
++        const rollbackMessage = create(RollbackRequestSchema, {
+           sessionId: sessionData.id,
+           contextId: sessionData.transferContextId,
+           messageType: "urn:ietf:SATP-2pc:msgtype:rollback-msg",
+@@ -197,19 +199,20 @@ export class CrashRecoveryClientService {
+             (entry) => entry.action,
+           ),
+           proofs: [],
+-          senderSignature: "",
++          clientSignature: "",
+         });
+ 
+         const signature = signProtoMessage(
+           this.signer,
+-          RollbackV2RequestSchema,
++          RollbackRequestSchema,
+           rollbackMessage,
++          "clientSignature",
+         );
+ 
+-        rollbackMessage.senderSignature = signature;
++        rollbackMessage.clientSignature = signature;
+ 
+         this.log.debug(
+-          `${fnTag} - RollbackV2Request created:`,
++          `${fnTag} - RollbackRequest created:`,
+           rollbackMessage,
+         );
+ 
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/crash-handler.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/crash-handler.ts
+index eccb718ee..346039945 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/crash-handler.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/crash-handler.ts
+@@ -1,27 +1,24 @@
+ import type { ConnectRouter } from "@connectrpc/connect";
+ import type { WorkflowClient as TemporalWorkflowClient } from "@temporalio/client";
+ import type { SATPLogger as Logger } from "../../core/satp-logger";
+-import { CrashRecoverySubProtocolService } from "../../generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_pb";
+-import { RollbackSubProtocolService } from "../../generated/proto/cacti/satp/v13/service/rollback_subprotocol_pb";
++import {
++  CrashRecoveryService,
++  type RecoverRequest,
++  type RecoverResponse,
++  type RecoverUpdateRequest,
++  type RecoverUpdateResponse,
++  type RecoverUpdateAckRequest,
++  type RecoverUpdateAckResponse,
++  type RecoverSuccessRequest,
++  type RecoverSuccessResponse,
++  type RollbackRequest,
++  type RollbackResponse,
++  type RollbackAckRequest,
++  type RollbackAckResponse,
++  type RollbackState,
++} from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+ import type { CrashRecoveryServerService } from "./server-service";
+ import type { CrashRecoveryClientService } from "./client-service";
+-import type {
+-  RecoverV2Request,
+-  RecoverV2Response,
+-  RecoverUpdateRequest,
+-  RecoverUpdateResponse,
+-  RecoverUpdateAckRequest,
+-  RecoverUpdateAckResponse,
+-  RecoverSuccessV2Request,
+-  RecoverSuccessV2Response,
+-} from "../../generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_pb";
+-import type {
+-  RollbackV2Request,
+-  RollbackV2Response,
+-  RollbackAckRequest,
+-  RollbackAckResponse,
+-} from "../../generated/proto/cacti/satp/v13/service/rollback_subprotocol_pb";
+-import type { RollbackState } from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+ import { type SATPHandler, SATPHandlerType } from "../../types/satp-protocol";
+ import type { SessionData } from "../../generated/proto/cacti/satp/v13/session/session_pb";
+ import { context, SpanStatusCode } from "@opentelemetry/api";
+@@ -53,7 +50,15 @@ function toLocalLog(entry: LogEntry): LocalLog {
+ 
+ export class CrashRecoveryHandler implements SATPHandler {
+   private readonly log: Logger;
+-  private readonly workflowClient: TemporalWorkflowClient;
++  /**
++   * Temporal workflow client used to bridge inbound RECOVER-UPDATE /
++   * RECOVER-SUCCESS / ROLLBACK-ACK RPCs to the local per-session workflows
++   * as signals. Optional at construction: when the CrashManager owns the
++   * Temporal lifecycle the client only exists after `startTemporalWorker()`
++   * dialed the frontend — it is injected then via {@link setWorkflowClient},
++   * and signal bridges taken before that degrade to a logged warning.
++   */
++  private workflowClient?: TemporalWorkflowClient;
+   /**
+    * This gateway's instance id. Signal bridges target THIS gateway's own
+    * per-session workflows, whose ids are instance-scoped
+@@ -69,7 +74,7 @@ export class CrashRecoveryHandler implements SATPHandler {
+     private readonly clientService: CrashRecoveryClientService,
+     log: Logger,
+     private readonly monitorService: MonitorService,
+-    workflowClient: TemporalWorkflowClient,
++    workflowClient?: TemporalWorkflowClient,
+     instanceId?: string,
+   ) {
+     this.log = log;
+@@ -79,10 +84,45 @@ export class CrashRecoveryHandler implements SATPHandler {
+     this.monitorService = monitorService;
+   }
+ 
++  /**
++   * Injects (or replaces) the Temporal workflow client — called by
++   * `CrashManager.startTemporalWorker()` once the Temporal connection exists.
++   */
++  public setWorkflowClient(client: TemporalWorkflowClient): void {
++    this.workflowClient = client;
++  }
++
+   public getHandlerIdentifier(): SATPHandlerType {
+     return SATPHandlerType.CRASH;
+   }
+ 
++  /**
++   * Fire-and-forget signal to a local Temporal workflow. No-op with a
++   * warning when no workflow client is wired yet (Temporal not started) or
++   * when the target workflow is not running — the RPC response must never
++   * block on, or fail because of, the signal bridge.
++   */
++  private signalWorkflow(
++    workflowId: string,
++    signalName: string,
++    payload: unknown,
++  ): void {
++    if (!this.workflowClient) {
++      this.log.warn(
++        `signalWorkflow - No Temporal workflow client wired; dropping ${signalName} signal for workflow ${workflowId}`,
++      );
++      return;
++    }
++    this.workflowClient
++      .getHandle(workflowId)
++      .signal(signalName, payload)
++      .catch((err: unknown) => {
++        this.log.warn(
++          `signalWorkflow - Could not deliver ${signalName} signal to workflow ${workflowId}: ${err}`,
++        );
++      });
++  }
++
+   public getHandlerSessions(): string[] {
+     return [];
+   }
+@@ -94,13 +134,13 @@ export class CrashRecoveryHandler implements SATPHandler {
+   // Server-side
+ 
+   private async recoverImplementation(
+-    req: RecoverV2Request,
+-  ): Promise<RecoverV2Response> {
++    req: RecoverRequest,
++  ): Promise<RecoverResponse> {
+     const fnTag = `${CrashRecoveryHandler.name}#recoverImplementation`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, async () => {
+       try {
+-        this.log.debug(`${fnTag} - Handling RecoverV2Request: ${req}`);
++        this.log.debug(`${fnTag} - Handling RecoverRequest: ${req}`);
+         return await this.serverService.handleRecover(req);
+       } catch (error) {
+         this.log.error(`${fnTag} - Error:`, error);
+@@ -125,20 +165,17 @@ export class CrashRecoveryHandler implements SATPHandler {
+         // The crashed gateway's crash-recovery workflow is already running —
+         // wake it with the log diff it is waiting on. Fire-and-forget: the
+         // RPC response must not block on the workflow.
+-        this.workflowClient
+-          .getHandle(crashRecoveryWorkflowId(this.instanceId, req.sessionId))
+-          .signal("recoverUpdate", {
++        this.signalWorkflow(
++          crashRecoveryWorkflowId(this.instanceId, req.sessionId),
++          "recoverUpdate",
++          {
+             sessionId: req.sessionId,
+             entries: (req.recoveredLogs?.entries ?? []).map((entry) =>
+               toLocalLog(entry),
+             ),
+             updateHash: req.hashRecoverMessage,
+-          })
+-          .catch((err: unknown) => {
+-            this.log.warn(
+-              `${fnTag} - Could not signal crash-recovery workflow for session ${req.sessionId}: ${err}`,
+-            );
+-          });
++          },
++        );
+         return response;
+       } catch (error) {
+         this.log.error(`${fnTag} - Error:`, error);
+@@ -172,25 +209,22 @@ export class CrashRecoveryHandler implements SATPHandler {
+   }
+ 
+   private async recoverSuccessImplementation(
+-    req: RecoverSuccessV2Request,
+-  ): Promise<RecoverSuccessV2Response> {
++    req: RecoverSuccessRequest,
++  ): Promise<RecoverSuccessResponse> {
+     const fnTag = `${CrashRecoveryHandler.name}#recoverSuccessImplementation`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, async () => {
+       try {
+-        this.log.debug(`${fnTag} - Handling RecoverSuccessV2Request:${req}`);
++        this.log.debug(`${fnTag} - Handling RecoverSuccessRequest:${req}`);
+         const response = await this.serverService.handleRecoverSuccess(req);
+         // RECOVER-SUCCESS travels non-crashed → crashed (draft §5.3.3):
+         // wake the crashed gateway's workflow, which is waiting on this
+         // signal. Fire-and-forget: the RPC response must not block.
+-        this.workflowClient
+-          .getHandle(crashRecoveryWorkflowId(this.instanceId, req.sessionId))
+-          .signal("recoverSuccess", { sessionId: req.sessionId })
+-          .catch((err: unknown) => {
+-            this.log.warn(
+-              `${fnTag} - Could not signal crash-recovery workflow for session ${req.sessionId}: ${err}`,
+-            );
+-          });
++        this.signalWorkflow(
++          crashRecoveryWorkflowId(this.instanceId, req.sessionId),
++          "recoverSuccess",
++          { sessionId: req.sessionId },
++        );
+         return response;
+       } catch (error) {
+         this.log.error(`${fnTag} - Error:`, error);
+@@ -204,13 +238,13 @@ export class CrashRecoveryHandler implements SATPHandler {
+   }
+ 
+   private async rollbackImplementation(
+-    req: RollbackV2Request,
+-  ): Promise<RollbackV2Response> {
++    req: RollbackRequest,
++  ): Promise<RollbackResponse> {
+     const fnTag = `${CrashRecoveryHandler.name}#rollbackImplementation`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, async () => {
+       try {
+-        this.log.debug(`${fnTag} - Handling RollbackV2Request: ${req}`);
++        this.log.debug(`${fnTag} - Handling RollbackRequest: ${req}`);
+         return await this.serverService.handleRollback(req);
+       } catch (error) {
+         this.log.error(`${fnTag} - Error:`, error);
+@@ -233,16 +267,13 @@ export class CrashRecoveryHandler implements SATPHandler {
+         this.log.debug(`${fnTag} - Handling RollbackAckRequest: ${req}`);
+         const response = await this.serverService.handleRollbackAck(req);
+         // This gateway's rollback workflow is waiting for the counterparty's
+-        // ROLLBACK-ACK (draft §5.3.5) — wake it. Fire-and-forget: the RPC
+-        // response must not block on the workflow.
+-        this.workflowClient
+-          .getHandle(rollbackWorkflowId(this.instanceId, req.sessionId))
+-          .signal("rollbackAck", { sessionId: req.sessionId })
+-          .catch((err: unknown) => {
+-            this.log.warn(
+-              `${fnTag} - Could not signal rollback workflow for session ${req.sessionId}: ${err}`,
+-            );
+-          });
++        // ROLLBACK-ACK (draft §5.3.5) — wake it. Fire-and-forget: the
++        // RPC response must not block on the workflow.
++        this.signalWorkflow(
++          rollbackWorkflowId(this.instanceId, req.sessionId),
++          "rollbackAck",
++          { sessionId: req.sessionId },
++        );
+         return response;
+       } catch (error) {
+         this.log.error(`${fnTag} - Error:`, error);
+@@ -262,8 +293,8 @@ export class CrashRecoveryHandler implements SATPHandler {
+       try {
+         // eslint-disable-next-line @typescript-eslint/no-this-alias
+         const that = this;
+-        router.service(CrashRecoverySubProtocolService, {
+-          async recoverV2(req: RecoverV2Request) {
++        router.service(CrashRecoveryService, {
++          async recover(req: RecoverRequest) {
+             return await that.recoverImplementation(req);
+           },
+           async recoverUpdate(req: RecoverUpdateRequest) {
+@@ -272,12 +303,10 @@ export class CrashRecoveryHandler implements SATPHandler {
+           async recoverUpdateAck(req: RecoverUpdateAckRequest) {
+             return await that.recoverUpdateAckImplementation(req);
+           },
+-          async recoverSuccessV2(req: RecoverSuccessV2Request) {
++          async recoverSuccess(req: RecoverSuccessRequest) {
+             return await that.recoverSuccessImplementation(req);
+           },
+-        });
+-        router.service(RollbackSubProtocolService, {
+-          async rollbackV2(req: RollbackV2Request) {
++          async rollback(req: RollbackRequest) {
+             return await that.rollbackImplementation(req);
+           },
+           async rollbackAck(req: RollbackAckRequest) {
+@@ -300,7 +329,7 @@ export class CrashRecoveryHandler implements SATPHandler {
+ 
+   public async sendRecoverRequest(
+     session: SessionData,
+-  ): Promise<RecoverV2Request> {
++  ): Promise<RecoverRequest> {
+     const fnTag = `${this.constructor.name}#createRecoverRequest`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, () => {
+@@ -325,7 +354,7 @@ export class CrashRecoveryHandler implements SATPHandler {
+ 
+   public async sendRecoverSuccessRequest(
+     session: SessionData,
+-  ): Promise<RecoverSuccessV2Request> {
++  ): Promise<RecoverSuccessRequest> {
+     const fnTag = `${this.constructor.name}#createRecoverSuccessRequest`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, () => {
+@@ -386,7 +415,7 @@ export class CrashRecoveryHandler implements SATPHandler {
+   public async sendRollbackRequest(
+     session: SessionData,
+     rollbackState: RollbackState,
+-  ): Promise<RollbackV2Request> {
++  ): Promise<RollbackRequest> {
+     const fnTag = `${this.constructor.name}#createRollbackRequest`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, () => {
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/server-service.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/server-service.ts
+index 07df6e8c1..b336b3bad 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/server-service.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/core/crash-management/server-service.ts
+@@ -2,12 +2,26 @@ import {
+   type RecoverRequest,
+   type RecoverResponse,
+   type RecoverSuccessRequest,
++  RecoverSuccessRequestSchema,
+   type RollbackRequest,
+   type RollbackResponse,
+   RecoverResponseSchema,
+   RollbackResponseSchema,
+   type RecoverSuccessResponse,
+   RecoverSuccessResponseSchema,
++  type RecoverUpdateRequest,
++  RecoverUpdateRequestSchema,
++  type RecoverUpdateResponse,
++  RecoverUpdateResponseSchema,
++  type RecoverUpdateAckRequest,
++  RecoverUpdateAckRequestSchema,
++  type RecoverUpdateAckResponse,
++  RecoverUpdateAckResponseSchema,
++  type RollbackAckRequest,
++  RollbackAckRequestSchema,
++  type RollbackAckResponse,
++  RollbackAckResponseSchema,
++  CrashRecoveryService,
+ } from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+ import type { SATPSession } from "../satp-session";
+ import type { ILocalLogRepository } from "../../database/repository/interfaces/repository";
+@@ -18,15 +32,110 @@ import { create } from "@bufbuild/protobuf";
+ import { stringify as safeStableStringify } from "safe-stable-stringify";
+ import {
+   bufArray2HexStr,
++  getSatpLogKey,
+   sign,
++  signProtoMessage,
++  verifyProtoMessage,
+   verifySignature,
++  type GenMessage,
+ } from "../../utils/gateway-utils";
+ import { SignatureVerificationError } from "../errors/satp-service-errors";
+ import { Type } from "../../../../main/typescript/generated/proto/cacti/satp/v13/session/session_pb";
++import type { SessionData } from "../../generated/proto/cacti/satp/v13/session/session_pb";
+ import { BridgeManagerClientInterface } from "../../cross-chain-mechanisms/bridge/interfaces/bridge-manager-client-interface";
++import type { GatewayOrchestrator } from "../../services/gateway/gateway-orchestrator";
++import type { Client as PromiseConnectClient } from "@connectrpc/connect";
++import type { LocalLog } from "../types";
+ import { context, SpanStatusCode } from "@opentelemetry/api";
+ import { MonitorService } from "../../services/monitoring/monitor";
+ 
++/**
++ * Log-entry type marking a durable terminal-state snapshot (COMPLETED or
++ * REJECTED). Deliberately not "proof" — restart reconstruction must see it —
++ * and its key cannot collide with any forward-flow step row.
++ */
++export const TERMINAL_STATE_LOG_TYPE = "terminal-state";
++
++/**
++ * Builds the durable terminal-state snapshot row for a session — the row a
++ * restarted gateway reads back to avoid re-running rollback compensations
++ * for a session that already concluded (adversarial-review risk #1).
++ * Byte-identical key scheme to the forward flow's `persistLogEntry`
++ * (`getSatpLogKey`), so both crash-path and forward-path terminal rows
++ * share one keyspace.
++ */
++export function buildTerminalStateLogEntry(sessionData: SessionData): LocalLog {
++  return {
++    sessionId: sessionData.id,
++    type: TERMINAL_STATE_LOG_TYPE,
++    key: getSatpLogKey(sessionData.id, TERMINAL_STATE_LOG_TYPE, "done"),
++    operation: "done",
++    timestamp: new Date().toISOString(),
++    data: safeStableStringify(sessionData) ?? "",
++    sequenceNumber: Number(sessionData.lastSequenceNumber || BigInt(0)),
++  };
++}
++
++/**
++ * Verifies a counterparty response's `serverSignature` over the canonical
++ * proto-JSON form (see `verifyProtoMessage`). Fails CLOSED: any crypto
++ * error maps to `false` — callers treat it as an untrusted response and
++ * produce their own failure type (adversarial-review risk #3).
++ */
++export function verifyServerSignature(
++  objectSigner: JsObjectSigner,
++  schema: GenMessage<any>,
++  msg: { serverSignature: string },
++  pubKey: string,
++): boolean {
++  try {
++    return verifyProtoMessage(
++      objectSigner,
++      schema,
++      msg,
++      pubKey,
++      "serverSignature",
++    );
++  } catch {
++    return false;
++  }
++}
++
++/**
++ * Role-based counterparty pubkey resolution: whichever role THIS gateway
++ * plays in the session, the counterparty is the other side. The SAME
++ * server-service class answers inbound RPCs on both the crashed CLIENT
++ * gateway and the non-crashed SERVER gateway, so a hardcoded view would
++ * resolve the wrong key on one of them.
++ */
++export function counterpartyPubkey(sessionData: SessionData): string {
++  if (sessionData.role === Type.CLIENT) {
++    return sessionData.serverGatewayPubkey;
++  }
++  if (sessionData.role === Type.SERVER) {
++    return sessionData.clientGatewayPubkey;
++  }
++  throw new Error(
++    `counterpartyPubkey: session ${sessionData.id} role is UNSPECIFIED — cannot resolve the counterparty key`,
++  );
++}
++
++/**
++ * Resolves whichever SessionData view this gateway holds for the session.
++ * Throws when neither exists — callers fail closed on unknown sessions.
++ */
++export function requireSessionDataView(session: SATPSession): SessionData {
++  if (session.hasClientSessionData()) {
++    return session.getClientSessionData();
++  }
++  if (session.hasServerSessionData()) {
++    return session.getServerSessionData();
++  }
++  throw new Error(
++    `Session ${session.getSessionId()} has no client or server session data`,
++  );
++}
++
+ export class CrashRecoveryServerService {
+   constructor(
+     private readonly bridgesManager: BridgeManagerClientInterface,
+@@ -35,6 +144,7 @@ export class CrashRecoveryServerService {
+     private readonly signer: JsObjectSigner,
+     private readonly log: Logger,
+     private readonly monitorService: MonitorService,
++    private readonly orchestrator?: GatewayOrchestrator,
+   ) {
+     this.log = log;
+     this.log.trace(`Initialized ${CrashRecoveryServerService.name}`);
+@@ -86,6 +196,7 @@ export class CrashRecoveryServerService {
+             hashRecoverMessage: "",
+             recoveredLogs: recoveredLogs,
+             serverSignature: "",
++            received: true,
+           });
+ 
+           const signature = bufArray2HexStr(
+@@ -213,6 +324,29 @@ export class CrashRecoveryServerService {
+             throw new SignatureVerificationError(fnTag);
+           }
+ 
++          // F9 — an UNSPECIFIED-role session view makes every rollback
++          // strategy a silent no-op; answer honestly instead so the
++          // counterparty sees the real cause.
++          if (
++            sessionData.role !== Type.CLIENT &&
++            sessionData.role !== Type.SERVER
++          ) {
++            const honestRefusal = create(RollbackResponseSchema, {
++              sessionId: req.sessionId,
++              messageType: "urn:ietf:SATP-2pc:msgtype:rollback-ack-msg",
++              success: false,
++              actionsPerformed: [],
++              proofs: [],
++              serverSignature: "",
++              received: true,
++              failedActions: ["role is UNSPECIFIED"],
++            });
++            honestRefusal.serverSignature = bufArray2HexStr(
++              sign(this.signer, safeStableStringify(honestRefusal)),
++            );
++            return honestRefusal;
++          }
++
+           const factory = new RollbackStrategyFactory(
+             this.bridgesManager,
+             this.log,
+@@ -223,6 +357,10 @@ export class CrashRecoveryServerService {
+ 
+           const rollbackState = await strategy.execute(session, Type.SERVER);
+ 
++          const failedActions = rollbackState.rollbackLogEntries
++            .filter((entry) => entry.status !== "COMPLETED")
++            .map((entry) => `${entry.action} (${entry.status})`);
++
+           const rollbackAckMessage = create(RollbackResponseSchema, {
+             sessionId: req.sessionId,
+             messageType: "urn:ietf:SATP-2pc:msgtype:rollback-ack-msg",
+@@ -232,6 +370,8 @@ export class CrashRecoveryServerService {
+             ),
+             proofs: [],
+             serverSignature: "",
++            received: true,
++            failedActions,
+           });
+ 
+           const signature = bufArray2HexStr(
+@@ -258,4 +398,313 @@ export class CrashRecoveryServerService {
+       }
+     });
+   }
++
++  /**
++   * RECOVER-UPDATE (draft §5.3.2) — answered by the CRASHED gateway after
++   * the counterparty sent it the log diff. Verifies the sender, validates
++   * every entry (F5: cross-session injection and unsafe sequence numbers
++   * abort the request BEFORE any persistence), then persists the diff with
++   * replay-safe upserts.
++   */
++  public async handleRecoverUpdate(
++    req: RecoverUpdateRequest,
++  ): Promise<RecoverUpdateResponse> {
++    const fnTag = `${CrashRecoveryServerService.name}#handleRecoverUpdate`;
++    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
++    return context.with(ctx, async () => {
++      try {
++        try {
++          this.log.debug(
++            `${fnTag} - Handling RecoverUpdateRequest:`,
++            req.sessionId,
++          );
++
++          const session = this.sessions.get(req.sessionId);
++          if (!session) {
++            throw new Error(`Session not found: ${req.sessionId}`);
++          }
++          const sessionData = requireSessionDataView(session);
++
++          if (
++            !verifyProtoMessage(
++              this.signer,
++              RecoverUpdateRequestSchema,
++              req,
++              counterpartyPubkey(sessionData),
++              "senderSignature",
++            )
++          ) {
++            throw new SignatureVerificationError(fnTag);
++          }
++
++          // F5 — validate BEFORE persisting: the log table is the source of
++          // truth for post-restart reconstruction, so a crafted entry naming
++          // a different session or carrying an unsafe sequence number must
++          // never reach it, even when the request itself is correctly signed.
++          const entries = req.recoveredLogs?.entries ?? [];
++          for (const entry of entries) {
++            if (entry.sessionId !== req.sessionId) {
++              throw new Error(
++                `${fnTag} - Cross-session log entry rejected: entry names session ${entry.sessionId}, request is for ${req.sessionId}`,
++              );
++            }
++            const seq = Number(entry.sequenceNumber);
++            if (
++              !Number.isSafeInteger(seq) ||
++              seq < 0
++            ) {
++              throw new Error(
++                `${fnTag} - Unsafe sequence number rejected for session ${req.sessionId}: ${entry.sequenceNumber}`,
++              );
++            }
++          }
++
++          for (const entry of entries) {
++            await this.logRepository.upsert({
++              sessionId: entry.sessionId,
++              type: entry.satpPhase,
++              key: `${entry.sessionId}:${entry.sequenceNumber}`,
++              operation: String(entry.operation),
++              data: Buffer.from(entry.payload).toString("utf-8"),
++              timestamp: entry.timestamp ? String(entry.timestamp) : undefined,
++              sequenceNumber: Number(entry.sequenceNumber),
++            });
++          }
++
++          const response = create(RecoverUpdateResponseSchema, {
++            sessionId: req.sessionId,
++            received: true,
++            serverSignature: "",
++          });
++          response.serverSignature = bufArray2HexStr(
++            sign(this.signer, safeStableStringify(response)),
++          );
++
++          this.log.debug(
++            `${fnTag} - ${entries.length} log entries applied for session:`,
++            req.sessionId,
++          );
++          return response;
++        } catch (error) {
++          this.log.error(
++            `${fnTag} - Error handling RecoverUpdateRequest: ${error}`,
++          );
++          throw error;
++        }
++      } catch (err) {
++        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
++        span.recordException(err);
++        throw err;
++      } finally {
++        span.end();
++      }
++    });
++  }
++
++  /**
++   * RECOVER-UPDATE-ACK (draft §5.3.3) — answered by the NON-crashed gateway
++   * when the crashed gateway confirms the diff was applied. Verifies the
++   * sender, then PUSHES the signed RECOVER-SUCCESS to the crashed gateway
++   * over its crash channel (the final recovery step, §5.3.3). When no
++   * orchestrator is wired (unit-test meshes) the push is skipped with a
++   * warning and the receipt is still returned.
++   */
++  public async handleRecoverUpdateAck(
++    req: RecoverUpdateAckRequest,
++  ): Promise<RecoverUpdateAckResponse> {
++    const fnTag = `${CrashRecoveryServerService.name}#handleRecoverUpdateAck`;
++    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
++    return context.with(ctx, async () => {
++      try {
++        try {
++          this.log.debug(
++            `${fnTag} - Handling RecoverUpdateAckRequest:`,
++            req.sessionId,
++          );
++
++          const session = this.sessions.get(req.sessionId);
++          if (!session) {
++            throw new Error(`Session not found: ${req.sessionId}`);
++          }
++          const sessionData = requireSessionDataView(session);
++
++          if (
++            !verifyProtoMessage(
++              this.signer,
++              RecoverUpdateAckRequestSchema,
++              req,
++              counterpartyPubkey(sessionData),
++              "senderSignature",
++            )
++          ) {
++            throw new SignatureVerificationError(fnTag);
++          }
++
++          if (req.success) {
++            await this.pushRecoverSuccess(sessionData);
++          } else {
++            this.log.warn(
++              `${fnTag} - Crashed gateway reported the log diff was NOT applied for session ${req.sessionId}`,
++            );
++          }
++
++          const response = create(RecoverUpdateAckResponseSchema, {
++            sessionId: req.sessionId,
++            received: true,
++            serverSignature: "",
++          });
++          response.serverSignature = bufArray2HexStr(
++            sign(this.signer, safeStableStringify(response)),
++          );
++          return response;
++        } catch (error) {
++          this.log.error(
++            `${fnTag} - Error handling RecoverUpdateAckRequest: ${error}`,
++          );
++          throw error;
++        }
++      } catch (err) {
++        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
++        span.recordException(err);
++        throw err;
++      } finally {
++        span.end();
++      }
++    });
++  }
++
++  /**
++   * ROLLBACK-ACK (draft §5.3.5) — confirms receipt of the counterparty's
++   * rollback notification. The workflow-waking side of this step lives in
++   * the crash handler's signal bridge; this handler verifies the sender and
++   * answers the receipt.
++   */
++  public async handleRollbackAck(
++    req: RollbackAckRequest,
++  ): Promise<RollbackAckResponse> {
++    const fnTag = `${CrashRecoveryServerService.name}#handleRollbackAck`;
++    const { span, context: ctx } = this.monitorService.startSpan(fnTag);
++    return context.with(ctx, async () => {
++      try {
++        try {
++          this.log.debug(
++            `${fnTag} - Handling RollbackAckRequest:`,
++            req.sessionId,
++          );
++
++          const session = this.sessions.get(req.sessionId);
++          if (!session) {
++            throw new Error(`Session not found: ${req.sessionId}`);
++          }
++          const sessionData = requireSessionDataView(session);
++
++          if (
++            !verifyProtoMessage(
++              this.signer,
++              RollbackAckRequestSchema,
++              req,
++              counterpartyPubkey(sessionData),
++              "senderSignature",
++            )
++          ) {
++            throw new SignatureVerificationError(fnTag);
++          }
++
++          const response = create(RollbackAckResponseSchema, {
++            sessionId: req.sessionId,
++            received: true,
++            serverSignature: "",
++          });
++          response.serverSignature = bufArray2HexStr(
++            sign(this.signer, safeStableStringify(response)),
++          );
++          return response;
++        } catch (error) {
++          this.log.error(
++            `${fnTag} - Error handling RollbackAckRequest: ${error}`,
++          );
++          throw error;
++        }
++      } catch (err) {
++        span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
++        span.recordException(err);
++        throw err;
++      } finally {
++        span.end();
++      }
++    });
++  }
++
++  /**
++   * Pushes a signed RECOVER-SUCCESS (draft §5.3.3) to the crashed gateway
++   * over the crash channel resolved from the session's network ids — tries
++   * the recipient field first, then the sender field (either side may hold
++   * the counterparty's network id depending on role).
++   */
++  private async pushRecoverSuccess(sessionData: SessionData): Promise<void> {
++    const fnTag = `${CrashRecoveryServerService.name}#pushRecoverSuccess`;
++    if (!this.orchestrator) {
++      this.log.warn(
++        `${fnTag} - No orchestrator wired; skipping RECOVER-SUCCESS push for session ${sessionData.id}`,
++      );
++      return;
++    }
++
++    const recoverSuccess = create(RecoverSuccessRequestSchema, {
++      sessionId: sessionData.id,
++      messageType: "urn:ietf:SATP-2pc:msgtype:recover-success-msg",
++      hashRecoverUpdateMessage: "",
++      success: true,
++      entriesChanged: [],
++      clientSignature: "",
++    });
++    recoverSuccess.clientSignature = signProtoMessage(
++      this.signer,
++      RecoverSuccessRequestSchema,
++      recoverSuccess,
++      "clientSignature",
++    );
++
++    const crashClient = this.getCrashClient(sessionData);
++    if (!crashClient) {
++      this.log.warn(
++        `${fnTag} - No crash channel to the counterparty; RECOVER-SUCCESS not pushed for session ${sessionData.id}`,
++      );
++      return;
++    }
++    await crashClient.recoverSuccess(recoverSuccess);
++    this.log.info(
++      `${fnTag} - RECOVER-SUCCESS pushed for session ${sessionData.id}`,
++    );
++  }
++
++  /**
++   * Resolves the counterparty's crash service client, trying both
++   * network-id fields the session may carry.
++   */
++  private getCrashClient(
++    sessionData: SessionData,
++  ): PromiseConnectClient<typeof CrashRecoveryService> | undefined {
++    const fnTag = `${CrashRecoveryServerService.name}#getCrashClient`;
++    const tryChannel = (networkId: string | undefined) => {
++      if (!networkId) {
++        return undefined;
++      }
++      try {
++        const channel = this.orchestrator?.getChannel(networkId);
++        return channel?.clients.get("crash") as
++          | PromiseConnectClient<typeof CrashRecoveryService>
++          | undefined;
++      } catch (err) {
++        this.log.debug(
++          `${fnTag} - No channel for network ${networkId}: ${String(err)}`,
++        );
++        return undefined;
++      }
++    };
++    return (
++      tryChannel(sessionData.recipientGatewayNetworkId) ??
++      tryChannel(sessionData.senderGatewayNetworkId)
++    );
++  }
+ }
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/core/types.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/core/types.ts
+index 7b1fffee2..269c0087e 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/core/types.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/core/types.ts
+@@ -253,6 +253,16 @@ export type GatewayIdentity = {
+   gatewayUIPort?: number;
+   /** Optional gateway network address */
+   address?: Address;
++  /**
++   * Optional gateway identification credential: the pubkey (and its
++   * algorithm) this gateway signs identification proofs with. Distinct from
++   * the classified `credentials` record: it is the minimal key pair used
++   * when a counterparty only needs to authenticate the gateway itself.
++   */
++  identificationCredential?: {
++    signingAlgorithm: SupportedSigningAlgorithms;
++    pubKey: string;
++  };
+ };
+ 
+ export type Immutable<T> = {
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_connect.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_connect.ts
+index 79cef5982..140438d69 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_connect.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_connect.ts
+@@ -3,17 +3,29 @@
+ /* eslint-disable */
+ // @ts-nocheck
+ 
+-import { RecoverRequest, RecoverResponse, RecoverSuccessRequest, RecoverSuccessResponse, RollbackRequest, RollbackResponse } from "./crash_recovery_pb.js";
++import { RecoverRequest, RecoverResponse, RecoverSuccessRequest, RecoverSuccessResponse, RecoverUpdateAckRequest, RecoverUpdateAckResponse, RecoverUpdateRequest, RecoverUpdateResponse, RollbackAckRequest, RollbackAckResponse, RollbackRequest, RollbackResponse } from "./crash_recovery_pb.js";
+ import { MethodKind } from "@bufbuild/protobuf";
+ 
+ /**
++ * Crash Recovery — preserved as non-standard extension per CON-003.
++ * v13 states: "Session recovery and resumption is not supported in the
++ * current version of the SATP protocol" (Section 10.8).
++ *
++ * Message flow (draft-belchior-satp-gateway-recovery-04 §5.3.1–5.3.5):
++ *   1. RECOVER            crashed gateway → non-crashed gateway   (§5.3.1)
++ *   2. RECOVER-UPDATE     non-crashed → crashed, carries LogDiff  (§5.3.2)
++ *   3. RECOVER-UPDATE-ACK crashed → non-crashed, diff applied     (§5.3.3)
++ *   4. RECOVER-SUCCESS    non-crashed → crashed, final confirmation (§5.3.3)
++ *   5. ROLLBACK           non-crashed → crashed, rollback done    (§5.3.4)
++ *   6. ROLLBACK-ACK       peer confirms the rollback notification (§5.3.5)
++ *
+  * @generated from service cacti.satp.v13.service.CrashRecoveryService
+  */
+ export const CrashRecoveryService = {
+   typeName: "cacti.satp.v13.service.CrashRecoveryService",
+   methods: {
+     /**
+-     * @deprecated Use CrashRecoverySubProtocolService.Recover instead.
++     * Step 1 — crashed gateway → non-crashed (draft §5.3.1)
+      *
+      * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.Recover
+      */
+@@ -24,7 +36,29 @@ export const CrashRecoveryService = {
+       kind: MethodKind.Unary,
+     },
+     /**
+-     * @deprecated Use CrashRecoverySubProtocolService.RecoverSuccess instead.
++     * Step 2 — non-crashed gateway → crashed; carries log diff (draft §5.3.2)
++     *
++     * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverUpdate
++     */
++    recoverUpdate: {
++      name: "RecoverUpdate",
++      I: RecoverUpdateRequest,
++      O: RecoverUpdateResponse,
++      kind: MethodKind.Unary,
++    },
++    /**
++     * Step 3 — crashed gateway → non-crashed; applies diff (draft §5.3.3)
++     *
++     * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverUpdateAck
++     */
++    recoverUpdateAck: {
++      name: "RecoverUpdateAck",
++      I: RecoverUpdateAckRequest,
++      O: RecoverUpdateAckResponse,
++      kind: MethodKind.Unary,
++    },
++    /**
++     * Step 4 — non-crashed gateway → crashed; final confirmation (draft §5.3.3)
+      *
+      * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverSuccess
+      */
+@@ -35,7 +69,7 @@ export const CrashRecoveryService = {
+       kind: MethodKind.Unary,
+     },
+     /**
+-     * @deprecated Use RollbackSubProtocolService.Rollback instead.
++     * Step 5 — non-crashed gateway announces rollback completion (draft §5.3.4)
+      *
+      * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.Rollback
+      */
+@@ -45,6 +79,17 @@ export const CrashRecoveryService = {
+       O: RollbackResponse,
+       kind: MethodKind.Unary,
+     },
++    /**
++     * Step 6 — peer acknowledges the rollback notification (draft §5.3.5)
++     *
++     * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RollbackAck
++     */
++    rollbackAck: {
++      name: "RollbackAck",
++      I: RollbackAckRequest,
++      O: RollbackAckResponse,
++      kind: MethodKind.Unary,
++    },
+   }
+ } as const;
+ 
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_pb.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_pb.ts
+index 8419d93ad..6224c8eb9 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_pb.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_pb.ts
+@@ -4,57 +4,84 @@
+ 
+ import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv1";
+ import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv1";
++import type { LogDiff } from "../common/crash_recovery_log_pb";
++import { file_cacti_satp_v13_common_crash_recovery_log } from "../common/crash_recovery_log_pb";
+ import type { Message } from "@bufbuild/protobuf";
+ 
+ /**
+  * Describes the file cacti/satp/v13/service/crash_recovery.proto.
+  */
+ export const file_cacti_satp_v13_service_crash_recovery: GenFile = /*@__PURE__*/
+-  fileDesc("CitjYWN0aS9zYXRwL3YxMy9zZXJ2aWNlL2NyYXNoX3JlY292ZXJ5LnByb3RvEhZjYWN0aS5zYXRwLnYxMy5zZXJ2aWNlItMBCg5SZWNvdmVyUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhQKDG1lc3NhZ2VfdHlwZRgCIAEoCRISCgpzYXRwX3BoYXNlGAMgASgJEhcKD3NlcXVlbmNlX251bWJlchgEIAEoBRIRCglpc19iYWNrdXAYBSABKAgSHwoXbmV3X2lkZW50aXR5X3B1YmxpY19rZXkYBiABKAkSHAoUbGFzdF9lbnRyeV90aW1lc3RhbXAYByABKAMSGAoQY2xpZW50X3NpZ25hdHVyZRgIIAEoCSK0AQoPUmVjb3ZlclJlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSFAoMbWVzc2FnZV90eXBlGAIgASgJEhwKFGhhc2hfcmVjb3Zlcl9tZXNzYWdlGAMgASgJEj8KDnJlY292ZXJlZF9sb2dzGAQgAygLMicuY2FjdGkuc2F0cC52MTMuc2VydmljZS5QZXJzaXN0TG9nRW50cnkSGAoQc2VydmVyX3NpZ25hdHVyZRgFIAEoCSKqAQoVUmVjb3ZlclN1Y2Nlc3NSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSFAoMbWVzc2FnZV90eXBlGAIgASgJEiMKG2hhc2hfcmVjb3Zlcl91cGRhdGVfbWVzc2FnZRgDIAEoCRIPCgdzdWNjZXNzGAQgASgIEhcKD2VudHJpZXNfY2hhbmdlZBgFIAMoCRIYChBjbGllbnRfc2lnbmF0dXJlGAYgASgJIlgKFlJlY292ZXJTdWNjZXNzUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghyZWNlaXZlZBgCIAEoCBIYChBzZXJ2ZXJfc2lnbmF0dXJlGAMgASgJIpEBCg9Sb2xsYmFja1JlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRIUCgxtZXNzYWdlX3R5cGUYAiABKAkSDwoHc3VjY2VzcxgDIAEoCBIZChFhY3Rpb25zX3BlcmZvcm1lZBgEIAMoCRIOCgZwcm9vZnMYBSADKAkSGAoQY2xpZW50X3NpZ25hdHVyZRgGIAEoCSKSAQoQUm9sbGJhY2tSZXNwb25zZRISCgpzZXNzaW9uX2lkGAEgASgJEhQKDG1lc3NhZ2VfdHlwZRgCIAEoCRIPCgdzdWNjZXNzGAMgASgIEhkKEWFjdGlvbnNfcGVyZm9ybWVkGAQgAygJEg4KBnByb29mcxgFIAMoCRIYChBzZXJ2ZXJfc2lnbmF0dXJlGAYgASgJIo0BCg9QZXJzaXN0TG9nRW50cnkSEgoKc2Vzc2lvbl9pZBgBIAEoCRIMCgR0eXBlGAIgASgJEgsKA2tleRgDIAEoCRIRCglvcGVyYXRpb24YBCABKAkSEQoJdGltZXN0YW1wGAUgASgJEgwKBGRhdGEYBiABKAkSFwoPc2VxdWVuY2VfbnVtYmVyGAcgASgFInkKEFJvbGxiYWNrTG9nRW50cnkSEgoKc2Vzc2lvbl9pZBgBIAEoCRINCgVzdGFnZRgCIAEoCRIRCgl0aW1lc3RhbXAYAyABKAkSDgoGYWN0aW9uGAQgASgJEg4KBnN0YXR1cxgFIAEoCRIPCgdkZXRhaWxzGAYgASgJIqMBCg1Sb2xsYmFja1N0YXRlEhIKCnNlc3Npb25faWQYASABKAkSFQoNY3VycmVudF9zdGFnZRgCIAEoCRJGChRyb2xsYmFja19sb2dfZW50cmllcxgDIAMoCzIoLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUm9sbGJhY2tMb2dFbnRyeRIOCgZzdGF0dXMYBCABKAkSDwoHZGV0YWlscxgFIAEoCTLCAgoUQ3Jhc2hSZWNvdmVyeVNlcnZpY2USWgoHUmVjb3ZlchImLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclJlcXVlc3QaJy5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJSZXNwb25zZRJvCg5SZWNvdmVyU3VjY2VzcxItLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclN1Y2Nlc3NSZXF1ZXN0Gi4uY2FjdGkuc2F0cC52MTMuc2VydmljZS5SZWNvdmVyU3VjY2Vzc1Jlc3BvbnNlEl0KCFJvbGxiYWNrEicuY2FjdGkuc2F0cC52MTMuc2VydmljZS5Sb2xsYmFja1JlcXVlc3QaKC5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJvbGxiYWNrUmVzcG9uc2ViBnByb3RvMw");
++  fileDesc("CitjYWN0aS9zYXRwL3YxMy9zZXJ2aWNlL2NyYXNoX3JlY292ZXJ5LnByb3RvEhZjYWN0aS5zYXRwLnYxMy5zZXJ2aWNlIucBCg5SZWNvdmVyUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhQKDG1lc3NhZ2VfdHlwZRgCIAEoCRISCgpzYXRwX3BoYXNlGAMgASgJEhcKD3NlcXVlbmNlX251bWJlchgEIAEoBRIRCglpc19iYWNrdXAYBSABKAgSHwoXbmV3X2lkZW50aXR5X3B1YmxpY19rZXkYBiABKAkSHAoUbGFzdF9lbnRyeV90aW1lc3RhbXAYByABKAMSGAoQY2xpZW50X3NpZ25hdHVyZRgIIAEoCRISCgpjb250ZXh0X2lkGAkgASgJIsYBCg9SZWNvdmVyUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIUCgxtZXNzYWdlX3R5cGUYAiABKAkSHAoUaGFzaF9yZWNvdmVyX21lc3NhZ2UYAyABKAkSPwoOcmVjb3ZlcmVkX2xvZ3MYBCADKAsyJy5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlBlcnNpc3RMb2dFbnRyeRIYChBzZXJ2ZXJfc2lnbmF0dXJlGAUgASgJEhAKCHJlY2VpdmVkGAYgASgIIsQBChRSZWNvdmVyVXBkYXRlUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhIKCmNvbnRleHRfaWQYAiABKAkSFAoMbWVzc2FnZV90eXBlGAMgASgJEhwKFGhhc2hfcmVjb3Zlcl9tZXNzYWdlGAQgASgJEjYKDnJlY292ZXJlZF9sb2dzGAUgASgLMh4uY2FjdGkuc2F0cC52MTMuY29tbW9uLkxvZ0RpZmYSGAoQc2VuZGVyX3NpZ25hdHVyZRgGIAEoCSJXChVSZWNvdmVyVXBkYXRlUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghyZWNlaXZlZBgCIAEoCBIYChBzZXJ2ZXJfc2lnbmF0dXJlGAMgASgJIqcBChdSZWNvdmVyVXBkYXRlQWNrUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhIKCmNvbnRleHRfaWQYAiABKAkSFAoMbWVzc2FnZV90eXBlGAMgASgJEiMKG2hhc2hfcmVjb3Zlcl91cGRhdGVfbWVzc2FnZRgEIAEoCRIPCgdzdWNjZXNzGAUgASgIEhgKEHNlbmRlcl9zaWduYXR1cmUYBiABKAkiWgoYUmVjb3ZlclVwZGF0ZUFja1Jlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSEAoIcmVjZWl2ZWQYAiABKAgSGAoQc2VydmVyX3NpZ25hdHVyZRgDIAEoCSK+AQoVUmVjb3ZlclN1Y2Nlc3NSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSFAoMbWVzc2FnZV90eXBlGAIgASgJEiMKG2hhc2hfcmVjb3Zlcl91cGRhdGVfbWVzc2FnZRgDIAEoCRIPCgdzdWNjZXNzGAQgASgIEhcKD2VudHJpZXNfY2hhbmdlZBgFIAMoCRIYChBjbGllbnRfc2lnbmF0dXJlGAYgASgJEhIKCmNvbnRleHRfaWQYByABKAkiWAoWUmVjb3ZlclN1Y2Nlc3NSZXNwb25zZRISCgpzZXNzaW9uX2lkGAEgASgJEhAKCHJlY2VpdmVkGAIgASgIEhgKEHNlcnZlcl9zaWduYXR1cmUYAyABKAkipQEKD1JvbGxiYWNrUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhQKDG1lc3NhZ2VfdHlwZRgCIAEoCRIPCgdzdWNjZXNzGAMgASgIEhkKEWFjdGlvbnNfcGVyZm9ybWVkGAQgAygJEg4KBnByb29mcxgFIAMoCRIYChBjbGllbnRfc2lnbmF0dXJlGAYgASgJEhIKCmNvbnRleHRfaWQYByABKAkivAEKEFJvbGxiYWNrUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIUCgxtZXNzYWdlX3R5cGUYAiABKAkSDwoHc3VjY2VzcxgDIAEoCBIZChFhY3Rpb25zX3BlcmZvcm1lZBgEIAMoCRIOCgZwcm9vZnMYBSADKAkSGAoQc2VydmVyX3NpZ25hdHVyZRgGIAEoCRIQCghyZWNlaXZlZBgHIAEoCBIWCg5mYWlsZWRfYWN0aW9ucxgIIAMoCSJkCg1Sb2xsYmFja1Byb29mEg4KBmFjdGlvbhgBIAEoCRINCgVzdGFnZRgCIAEoCRISCgpwcm9vZl9oYXNoGAMgASgJEg0KBXR4X2lkGAQgASgJEhEKCXRpbWVzdGFtcBgFIAEoAyLPAQoSUm9sbGJhY2tBY2tSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSEgoKY29udGV4dF9pZBgCIAEoCRIUCgxtZXNzYWdlX3R5cGUYAyABKAkSDwoHc3VjY2VzcxgEIAEoCBIZChFhY3Rpb25zX3BlcmZvcm1lZBgFIAMoCRI1CgZwcm9vZnMYBiADKAsyJS5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJvbGxiYWNrUHJvb2YSGAoQc2VuZGVyX3NpZ25hdHVyZRgHIAEoCSJVChNSb2xsYmFja0Fja1Jlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSEAoIcmVjZWl2ZWQYAiABKAgSGAoQc2VydmVyX3NpZ25hdHVyZRgDIAEoCSKNAQoPUGVyc2lzdExvZ0VudHJ5EhIKCnNlc3Npb25faWQYASABKAkSDAoEdHlwZRgCIAEoCRILCgNrZXkYAyABKAkSEQoJb3BlcmF0aW9uGAQgASgJEhEKCXRpbWVzdGFtcBgFIAEoCRIMCgRkYXRhGAYgASgJEhcKD3NlcXVlbmNlX251bWJlchgHIAEoBSJ5ChBSb2xsYmFja0xvZ0VudHJ5EhIKCnNlc3Npb25faWQYASABKAkSDQoFc3RhZ2UYAiABKAkSEQoJdGltZXN0YW1wGAMgASgJEg4KBmFjdGlvbhgEIAEoCRIOCgZzdGF0dXMYBSABKAkSDwoHZGV0YWlscxgGIAEoCSKjAQoNUm9sbGJhY2tTdGF0ZRISCgpzZXNzaW9uX2lkGAEgASgJEhUKDWN1cnJlbnRfc3RhZ2UYAiABKAkSRgoUcm9sbGJhY2tfbG9nX2VudHJpZXMYAyADKAsyKC5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJvbGxiYWNrTG9nRW50cnkSDgoGc3RhdHVzGAQgASgJEg8KB2RldGFpbHMYBSABKAkyjwUKFENyYXNoUmVjb3ZlcnlTZXJ2aWNlEloKB1JlY292ZXISJi5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJSZXF1ZXN0GicuY2FjdGkuc2F0cC52MTMuc2VydmljZS5SZWNvdmVyUmVzcG9uc2USbAoNUmVjb3ZlclVwZGF0ZRIsLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclVwZGF0ZVJlcXVlc3QaLS5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJVcGRhdGVSZXNwb25zZRJ1ChBSZWNvdmVyVXBkYXRlQWNrEi8uY2FjdGkuc2F0cC52MTMuc2VydmljZS5SZWNvdmVyVXBkYXRlQWNrUmVxdWVzdBowLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclVwZGF0ZUFja1Jlc3BvbnNlEm8KDlJlY292ZXJTdWNjZXNzEi0uY2FjdGkuc2F0cC52MTMuc2VydmljZS5SZWNvdmVyU3VjY2Vzc1JlcXVlc3QaLi5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJTdWNjZXNzUmVzcG9uc2USXQoIUm9sbGJhY2sSJy5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJvbGxiYWNrUmVxdWVzdBooLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUm9sbGJhY2tSZXNwb25zZRJmCgtSb2xsYmFja0FjaxIqLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUm9sbGJhY2tBY2tSZXF1ZXN0GisuY2FjdGkuc2F0cC52MTMuc2VydmljZS5Sb2xsYmFja0Fja1Jlc3BvbnNlYgZwcm90bzM", [file_cacti_satp_v13_common_crash_recovery_log]);
+ 
+ /**
++ * RECOVER (draft §5.3.1) — sent by the crashed gateway.
++ *
+  * @generated from message cacti.satp.v13.service.RecoverRequest
+  */
+ export type RecoverRequest = Message<"cacti.satp.v13.service.RecoverRequest"> & {
+   /**
++   * REQUIRED — SATP session identifier
++   *
+    * @generated from field: string session_id = 1;
+    */
+   sessionId: string;
+ 
+   /**
++   * MSG_TYPE URN
++   *
+    * @generated from field: string message_type = 2;
+    */
+   messageType: string;
+ 
+   /**
++   * last phase reached before crash
++   *
+    * @generated from field: string satp_phase = 3;
+    */
+   satpPhase: string;
+ 
+   /**
++   * last known sequence number
++   *
+    * @generated from field: int32 sequence_number = 4;
+    */
+   sequenceNumber: number;
+ 
+   /**
++   * true if primary-backup model §6.1
++   *
+    * @generated from field: bool is_backup = 5;
+    */
+   isBackup: boolean;
+ 
+   /**
++   * non-empty when is_backup = true
++   *
+    * @generated from field: string new_identity_public_key = 6;
+    */
+   newIdentityPublicKey: string;
+ 
+   /**
++   * Unix epoch ms of last known log entry
++   *
+    * @generated from field: int64 last_entry_timestamp = 7;
+    */
+   lastEntryTimestamp: bigint;
+ 
+   /**
++   * signature of this message
++   *
+    * @generated from field: string client_signature = 8;
+    */
+   clientSignature: string;
++
++  /**
++   * REQUIRED — transfer context (§5.3.1)
++   *
++   * @generated from field: string context_id = 9;
++   */
++  contextId: string;
+ };
+ 
+ /**
+@@ -92,6 +119,11 @@ export type RecoverResponse = Message<"cacti.satp.v13.service.RecoverResponse">
+    * @generated from field: string server_signature = 5;
+    */
+   serverSignature: string;
++
++  /**
++   * @generated from field: bool received = 6;
++   */
++  received: boolean;
+ };
+ 
+ /**
+@@ -102,6 +134,154 @@ export const RecoverResponseSchema: GenMessage<RecoverResponse> = /*@__PURE__*/
+   messageDesc(file_cacti_satp_v13_service_crash_recovery, 1);
+ 
+ /**
++ * RECOVER-UPDATE (draft §5.3.2) — sent by the non-crashed gateway with log diff.
++ *
++ * @generated from message cacti.satp.v13.service.RecoverUpdateRequest
++ */
++export type RecoverUpdateRequest = Message<"cacti.satp.v13.service.RecoverUpdateRequest"> & {
++  /**
++   * @generated from field: string session_id = 1;
++   */
++  sessionId: string;
++
++  /**
++   * @generated from field: string context_id = 2;
++   */
++  contextId: string;
++
++  /**
++   * @generated from field: string message_type = 3;
++   */
++  messageType: string;
++
++  /**
++   * SHA-256 of the RECOVER message
++   *
++   * @generated from field: string hash_recover_message = 4;
++   */
++  hashRecoverMessage: string;
++
++  /**
++   * entries since last known seq
++   *
++   * @generated from field: cacti.satp.v13.common.LogDiff recovered_logs = 5;
++   */
++  recoveredLogs?: LogDiff;
++
++  /**
++   * @generated from field: string sender_signature = 6;
++   */
++  senderSignature: string;
++};
++
++/**
++ * Describes the message cacti.satp.v13.service.RecoverUpdateRequest.
++ * Use `create(RecoverUpdateRequestSchema)` to create a new message.
++ */
++export const RecoverUpdateRequestSchema: GenMessage<RecoverUpdateRequest> = /*@__PURE__*/
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 2);
++
++/**
++ * @generated from message cacti.satp.v13.service.RecoverUpdateResponse
++ */
++export type RecoverUpdateResponse = Message<"cacti.satp.v13.service.RecoverUpdateResponse"> & {
++  /**
++   * @generated from field: string session_id = 1;
++   */
++  sessionId: string;
++
++  /**
++   * @generated from field: bool received = 2;
++   */
++  received: boolean;
++
++  /**
++   * @generated from field: string server_signature = 3;
++   */
++  serverSignature: string;
++};
++
++/**
++ * Describes the message cacti.satp.v13.service.RecoverUpdateResponse.
++ * Use `create(RecoverUpdateResponseSchema)` to create a new message.
++ */
++export const RecoverUpdateResponseSchema: GenMessage<RecoverUpdateResponse> = /*@__PURE__*/
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 3);
++
++/**
++ * RECOVER-UPDATE-ACK (draft §5.3.3) — sent by crashed gateway after applying diff.
++ *
++ * @generated from message cacti.satp.v13.service.RecoverUpdateAckRequest
++ */
++export type RecoverUpdateAckRequest = Message<"cacti.satp.v13.service.RecoverUpdateAckRequest"> & {
++  /**
++   * @generated from field: string session_id = 1;
++   */
++  sessionId: string;
++
++  /**
++   * @generated from field: string context_id = 2;
++   */
++  contextId: string;
++
++  /**
++   * @generated from field: string message_type = 3;
++   */
++  messageType: string;
++
++  /**
++   * @generated from field: string hash_recover_update_message = 4;
++   */
++  hashRecoverUpdateMessage: string;
++
++  /**
++   * @generated from field: bool success = 5;
++   */
++  success: boolean;
++
++  /**
++   * @generated from field: string sender_signature = 6;
++   */
++  senderSignature: string;
++};
++
++/**
++ * Describes the message cacti.satp.v13.service.RecoverUpdateAckRequest.
++ * Use `create(RecoverUpdateAckRequestSchema)` to create a new message.
++ */
++export const RecoverUpdateAckRequestSchema: GenMessage<RecoverUpdateAckRequest> = /*@__PURE__*/
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 4);
++
++/**
++ * @generated from message cacti.satp.v13.service.RecoverUpdateAckResponse
++ */
++export type RecoverUpdateAckResponse = Message<"cacti.satp.v13.service.RecoverUpdateAckResponse"> & {
++  /**
++   * @generated from field: string session_id = 1;
++   */
++  sessionId: string;
++
++  /**
++   * @generated from field: bool received = 2;
++   */
++  received: boolean;
++
++  /**
++   * @generated from field: string server_signature = 3;
++   */
++  serverSignature: string;
++};
++
++/**
++ * Describes the message cacti.satp.v13.service.RecoverUpdateAckResponse.
++ * Use `create(RecoverUpdateAckResponseSchema)` to create a new message.
++ */
++export const RecoverUpdateAckResponseSchema: GenMessage<RecoverUpdateAckResponse> = /*@__PURE__*/
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 5);
++
++/**
++ * RECOVER-SUCCESS (draft §5.3.3) — sent by non-crashed gateway as final step.
++ *
+  * @generated from message cacti.satp.v13.service.RecoverSuccessRequest
+  */
+ export type RecoverSuccessRequest = Message<"cacti.satp.v13.service.RecoverSuccessRequest"> & {
+@@ -126,6 +306,8 @@ export type RecoverSuccessRequest = Message<"cacti.satp.v13.service.RecoverSucce
+   success: boolean;
+ 
+   /**
++   * hashes of changed log entries
++   *
+    * @generated from field: repeated string entries_changed = 5;
+    */
+   entriesChanged: string[];
+@@ -134,6 +316,13 @@ export type RecoverSuccessRequest = Message<"cacti.satp.v13.service.RecoverSucce
+    * @generated from field: string client_signature = 6;
+    */
+   clientSignature: string;
++
++  /**
++   * transfer context (§5.3.1)
++   *
++   * @generated from field: string context_id = 7;
++   */
++  contextId: string;
+ };
+ 
+ /**
+@@ -141,7 +330,7 @@ export type RecoverSuccessRequest = Message<"cacti.satp.v13.service.RecoverSucce
+  * Use `create(RecoverSuccessRequestSchema)` to create a new message.
+  */
+ export const RecoverSuccessRequestSchema: GenMessage<RecoverSuccessRequest> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 2);
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 6);
+ 
+ /**
+  * @generated from message cacti.satp.v13.service.RecoverSuccessResponse
+@@ -168,9 +357,11 @@ export type RecoverSuccessResponse = Message<"cacti.satp.v13.service.RecoverSucc
+  * Use `create(RecoverSuccessResponseSchema)` to create a new message.
+  */
+ export const RecoverSuccessResponseSchema: GenMessage<RecoverSuccessResponse> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 3);
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 7);
+ 
+ /**
++ * ROLLBACK (draft §5.3.4) — non-crashed gateway announces it has rolled back.
++ *
+  * @generated from message cacti.satp.v13.service.RollbackRequest
+  */
+ export type RollbackRequest = Message<"cacti.satp.v13.service.RollbackRequest"> & {
+@@ -190,11 +381,15 @@ export type RollbackRequest = Message<"cacti.satp.v13.service.RollbackRequest">
+   success: boolean;
+ 
+   /**
++   * human-readable summary
++   *
+    * @generated from field: repeated string actions_performed = 4;
+    */
+   actionsPerformed: string[];
+ 
+   /**
++   * proof hashes of on-chain evidence
++   *
+    * @generated from field: repeated string proofs = 5;
+    */
+   proofs: string[];
+@@ -203,6 +398,13 @@ export type RollbackRequest = Message<"cacti.satp.v13.service.RollbackRequest">
+    * @generated from field: string client_signature = 6;
+    */
+   clientSignature: string;
++
++  /**
++   * transfer context (§5.3.1)
++   *
++   * @generated from field: string context_id = 7;
++   */
++  contextId: string;
+ };
+ 
+ /**
+@@ -210,7 +412,7 @@ export type RollbackRequest = Message<"cacti.satp.v13.service.RollbackRequest">
+  * Use `create(RollbackRequestSchema)` to create a new message.
+  */
+ export const RollbackRequestSchema: GenMessage<RollbackRequest> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 4);
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 8);
+ 
+ /**
+  * @generated from message cacti.satp.v13.service.RollbackResponse
+@@ -245,6 +447,23 @@ export type RollbackResponse = Message<"cacti.satp.v13.service.RollbackResponse"
+    * @generated from field: string server_signature = 6;
+    */
+   serverSignature: string;
++
++  /**
++   * @generated from field: bool received = 7;
++   */
++  received: boolean;
++
++  /**
++   * Outcome of the counterparty's local rollback: true only when every
++   * rollback log entry succeeded (RollbackState.status === COMPLETED).
++   * Without this field a failed burn/unlock on the counterparty would be
++   * indistinguishable from a bare receipt acknowledgement.
++   *
++   * populated when success is false
++   *
++   * @generated from field: repeated string failed_actions = 8;
++   */
++  failedActions: string[];
+ };
+ 
+ /**
+@@ -252,7 +471,132 @@ export type RollbackResponse = Message<"cacti.satp.v13.service.RollbackResponse"
+  * Use `create(RollbackResponseSchema)` to create a new message.
+  */
+ export const RollbackResponseSchema: GenMessage<RollbackResponse> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 5);
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 9);
++
++/**
++ * Typed proof of a single rollback action — carried by ROLLBACK-ACK.
++ *
++ * @generated from message cacti.satp.v13.service.RollbackProof
++ */
++export type RollbackProof = Message<"cacti.satp.v13.service.RollbackProof"> & {
++  /**
++   * e.g. "unlock-asset", "burn-asset", "mint-revert"
++   *
++   * @generated from field: string action = 1;
++   */
++  action: string;
++
++  /**
++   * SATPStage at which the action occurred
++   *
++   * @generated from field: string stage = 2;
++   */
++  stage: string;
++
++  /**
++   * hash of on-chain evidence, if available
++   *
++   * @generated from field: string proof_hash = 3;
++   */
++  proofHash: string;
++
++  /**
++   * optional DLT transaction identifier
++   *
++   * @generated from field: string tx_id = 4;
++   */
++  txId: string;
++
++  /**
++   * Unix epoch ms
++   *
++   * @generated from field: int64 timestamp = 5;
++   */
++  timestamp: bigint;
++};
++
++/**
++ * Describes the message cacti.satp.v13.service.RollbackProof.
++ * Use `create(RollbackProofSchema)` to create a new message.
++ */
++export const RollbackProofSchema: GenMessage<RollbackProof> = /*@__PURE__*/
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 10);
++
++/**
++ * ROLLBACK-ACK (draft §5.3.5) — peer confirms receipt of the rollback.
++ *
++ * @generated from message cacti.satp.v13.service.RollbackAckRequest
++ */
++export type RollbackAckRequest = Message<"cacti.satp.v13.service.RollbackAckRequest"> & {
++  /**
++   * @generated from field: string session_id = 1;
++   */
++  sessionId: string;
++
++  /**
++   * @generated from field: string context_id = 2;
++   */
++  contextId: string;
++
++  /**
++   * @generated from field: string message_type = 3;
++   */
++  messageType: string;
++
++  /**
++   * @generated from field: bool success = 4;
++   */
++  success: boolean;
++
++  /**
++   * @generated from field: repeated string actions_performed = 5;
++   */
++  actionsPerformed: string[];
++
++  /**
++   * @generated from field: repeated cacti.satp.v13.service.RollbackProof proofs = 6;
++   */
++  proofs: RollbackProof[];
++
++  /**
++   * @generated from field: string sender_signature = 7;
++   */
++  senderSignature: string;
++};
++
++/**
++ * Describes the message cacti.satp.v13.service.RollbackAckRequest.
++ * Use `create(RollbackAckRequestSchema)` to create a new message.
++ */
++export const RollbackAckRequestSchema: GenMessage<RollbackAckRequest> = /*@__PURE__*/
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 11);
++
++/**
++ * @generated from message cacti.satp.v13.service.RollbackAckResponse
++ */
++export type RollbackAckResponse = Message<"cacti.satp.v13.service.RollbackAckResponse"> & {
++  /**
++   * @generated from field: string session_id = 1;
++   */
++  sessionId: string;
++
++  /**
++   * @generated from field: bool received = 2;
++   */
++  received: boolean;
++
++  /**
++   * @generated from field: string server_signature = 3;
++   */
++  serverSignature: string;
++};
++
++/**
++ * Describes the message cacti.satp.v13.service.RollbackAckResponse.
++ * Use `create(RollbackAckResponseSchema)` to create a new message.
++ */
++export const RollbackAckResponseSchema: GenMessage<RollbackAckResponse> = /*@__PURE__*/
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 12);
+ 
+ /**
+  * @generated from message cacti.satp.v13.service.PersistLogEntry
+@@ -299,7 +643,7 @@ export type PersistLogEntry = Message<"cacti.satp.v13.service.PersistLogEntry">
+  * Use `create(PersistLogEntrySchema)` to create a new message.
+  */
+ export const PersistLogEntrySchema: GenMessage<PersistLogEntry> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 6);
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 13);
+ 
+ /**
+  * @generated from message cacti.satp.v13.service.RollbackLogEntry
+@@ -341,7 +685,7 @@ export type RollbackLogEntry = Message<"cacti.satp.v13.service.RollbackLogEntry"
+  * Use `create(RollbackLogEntrySchema)` to create a new message.
+  */
+ export const RollbackLogEntrySchema: GenMessage<RollbackLogEntry> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 7);
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 14);
+ 
+ /**
+  * @generated from message cacti.satp.v13.service.RollbackState
+@@ -378,14 +722,26 @@ export type RollbackState = Message<"cacti.satp.v13.service.RollbackState"> & {
+  * Use `create(RollbackStateSchema)` to create a new message.
+  */
+ export const RollbackStateSchema: GenMessage<RollbackState> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery, 8);
++  messageDesc(file_cacti_satp_v13_service_crash_recovery, 15);
+ 
+ /**
++ * Crash Recovery — preserved as non-standard extension per CON-003.
++ * v13 states: "Session recovery and resumption is not supported in the
++ * current version of the SATP protocol" (Section 10.8).
++ *
++ * Message flow (draft-belchior-satp-gateway-recovery-04 §5.3.1–5.3.5):
++ *   1. RECOVER            crashed gateway → non-crashed gateway   (§5.3.1)
++ *   2. RECOVER-UPDATE     non-crashed → crashed, carries LogDiff  (§5.3.2)
++ *   3. RECOVER-UPDATE-ACK crashed → non-crashed, diff applied     (§5.3.3)
++ *   4. RECOVER-SUCCESS    non-crashed → crashed, final confirmation (§5.3.3)
++ *   5. ROLLBACK           non-crashed → crashed, rollback done    (§5.3.4)
++ *   6. ROLLBACK-ACK       peer confirms the rollback notification (§5.3.5)
++ *
+  * @generated from service cacti.satp.v13.service.CrashRecoveryService
+  */
+ export const CrashRecoveryService: GenService<{
+   /**
+-   * @deprecated Use CrashRecoverySubProtocolService.Recover instead.
++   * Step 1 — crashed gateway → non-crashed (draft §5.3.1)
+    *
+    * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.Recover
+    */
+@@ -395,7 +751,27 @@ export const CrashRecoveryService: GenService<{
+     output: typeof RecoverResponseSchema;
+   },
+   /**
+-   * @deprecated Use CrashRecoverySubProtocolService.RecoverSuccess instead.
++   * Step 2 — non-crashed gateway → crashed; carries log diff (draft §5.3.2)
++   *
++   * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverUpdate
++   */
++  recoverUpdate: {
++    methodKind: "unary";
++    input: typeof RecoverUpdateRequestSchema;
++    output: typeof RecoverUpdateResponseSchema;
++  },
++  /**
++   * Step 3 — crashed gateway → non-crashed; applies diff (draft §5.3.3)
++   *
++   * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverUpdateAck
++   */
++  recoverUpdateAck: {
++    methodKind: "unary";
++    input: typeof RecoverUpdateAckRequestSchema;
++    output: typeof RecoverUpdateAckResponseSchema;
++  },
++  /**
++   * Step 4 — non-crashed gateway → crashed; final confirmation (draft §5.3.3)
+    *
+    * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RecoverSuccess
+    */
+@@ -405,7 +781,7 @@ export const CrashRecoveryService: GenService<{
+     output: typeof RecoverSuccessResponseSchema;
+   },
+   /**
+-   * @deprecated Use RollbackSubProtocolService.Rollback instead.
++   * Step 5 — non-crashed gateway announces rollback completion (draft §5.3.4)
+    *
+    * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.Rollback
+    */
+@@ -414,6 +790,16 @@ export const CrashRecoveryService: GenService<{
+     input: typeof RollbackRequestSchema;
+     output: typeof RollbackResponseSchema;
+   },
++  /**
++   * Step 6 — peer acknowledges the rollback notification (draft §5.3.5)
++   *
++   * @generated from rpc cacti.satp.v13.service.CrashRecoveryService.RollbackAck
++   */
++  rollbackAck: {
++    methodKind: "unary";
++    input: typeof RollbackAckRequestSchema;
++    output: typeof RollbackAckResponseSchema;
++  },
+ }> = /*@__PURE__*/
+   serviceDesc(file_cacti_satp_v13_service_crash_recovery, 0);
+ 
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_connect.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_connect.ts
+deleted file mode 100644
+index 33c26a458..000000000
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_connect.ts
++++ /dev/null
+@@ -1,67 +0,0 @@
+-// @generated by protoc-gen-connect-es v1.6.1 with parameter "target=ts,js_import_style=module"
+-// @generated from file cacti/satp/v13/service/crash_recovery_subprotocol.proto (package cacti.satp.v13.service, syntax proto3)
+-/* eslint-disable */
+-// @ts-nocheck
+-
+-import { RecoverSuccessV2Request, RecoverSuccessV2Response, RecoverUpdateAckRequest, RecoverUpdateAckResponse, RecoverUpdateRequest, RecoverUpdateResponse, RecoverV2Request, RecoverV2Response } from "./crash_recovery_subprotocol_pb.js";
+-import { MethodKind } from "@bufbuild/protobuf";
+-
+-/**
+- * Crash Recovery Sub-Protocol — draft-belchior-satp-gateway-recovery-04 §5.3.1–5.3.3.
+- *
+- * Both gateways expose this service; each acts as client or server depending
+- * on role at runtime.  The V2 suffix distinguishes these messages from the
+- * legacy CrashRecoveryService messages until Phase 3 removal.
+- *
+- * @generated from service cacti.satp.v13.service.CrashRecoverySubProtocolService
+- */
+-export const CrashRecoverySubProtocolService = {
+-  typeName: "cacti.satp.v13.service.CrashRecoverySubProtocolService",
+-  methods: {
+-    /**
+-     * Step 1 — crashed gateway → non-crashed (draft §5.3.1)
+-     *
+-     * @generated from rpc cacti.satp.v13.service.CrashRecoverySubProtocolService.RecoverV2
+-     */
+-    recoverV2: {
+-      name: "RecoverV2",
+-      I: RecoverV2Request,
+-      O: RecoverV2Response,
+-      kind: MethodKind.Unary,
+-    },
+-    /**
+-     * Step 2 — non-crashed gateway → crashed; carries log diff (draft §5.3.2)
+-     *
+-     * @generated from rpc cacti.satp.v13.service.CrashRecoverySubProtocolService.RecoverUpdate
+-     */
+-    recoverUpdate: {
+-      name: "RecoverUpdate",
+-      I: RecoverUpdateRequest,
+-      O: RecoverUpdateResponse,
+-      kind: MethodKind.Unary,
+-    },
+-    /**
+-     * Step 3 — crashed gateway → non-crashed; applies diff (draft §5.3.3)
+-     *
+-     * @generated from rpc cacti.satp.v13.service.CrashRecoverySubProtocolService.RecoverUpdateAck
+-     */
+-    recoverUpdateAck: {
+-      name: "RecoverUpdateAck",
+-      I: RecoverUpdateAckRequest,
+-      O: RecoverUpdateAckResponse,
+-      kind: MethodKind.Unary,
+-    },
+-    /**
+-     * Step 4 — non-crashed gateway → crashed; final confirmation (draft §5.3.3)
+-     *
+-     * @generated from rpc cacti.satp.v13.service.CrashRecoverySubProtocolService.RecoverSuccessV2
+-     */
+-    recoverSuccessV2: {
+-      name: "RecoverSuccessV2",
+-      I: RecoverSuccessV2Request,
+-      O: RecoverSuccessV2Response,
+-      kind: MethodKind.Unary,
+-    },
+-  }
+-} as const;
+-
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_pb.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_pb.ts
+deleted file mode 100644
+index fda3c3c0e..000000000
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_pb.ts
++++ /dev/null
+@@ -1,397 +0,0 @@
+-// @generated by protoc-gen-es v2.2.2 with parameter "target=ts"
+-// @generated from file cacti/satp/v13/service/crash_recovery_subprotocol.proto (package cacti.satp.v13.service, syntax proto3)
+-/* eslint-disable */
+-
+-import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv1";
+-import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv1";
+-import type { LogDiff } from "../common/crash_recovery_log_pb";
+-import { file_cacti_satp_v13_common_crash_recovery_log } from "../common/crash_recovery_log_pb";
+-import type { Message } from "@bufbuild/protobuf";
+-
+-/**
+- * Describes the file cacti/satp/v13/service/crash_recovery_subprotocol.proto.
+- */
+-export const file_cacti_satp_v13_service_crash_recovery_subprotocol: GenFile = /*@__PURE__*/
+-  fileDesc("CjdjYWN0aS9zYXRwL3YxMy9zZXJ2aWNlL2NyYXNoX3JlY292ZXJ5X3N1YnByb3RvY29sLnByb3RvEhZjYWN0aS5zYXRwLnYxMy5zZXJ2aWNlIukBChBSZWNvdmVyVjJSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSEgoKY29udGV4dF9pZBgCIAEoCRIUCgxtZXNzYWdlX3R5cGUYAyABKAkSEgoKc2F0cF9waGFzZRgEIAEoCRIXCg9zZXF1ZW5jZV9udW1iZXIYBSABKAMSEQoJaXNfYmFja3VwGAYgASgIEh8KF25ld19pZGVudGl0eV9wdWJsaWNfa2V5GAcgASgJEhwKFGxhc3RfZW50cnlfdGltZXN0YW1wGAggASgDEhgKEHNlbmRlcl9zaWduYXR1cmUYCSABKAkiUwoRUmVjb3ZlclYyUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghyZWNlaXZlZBgCIAEoCBIYChBzZXJ2ZXJfc2lnbmF0dXJlGAMgASgJIsQBChRSZWNvdmVyVXBkYXRlUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhIKCmNvbnRleHRfaWQYAiABKAkSFAoMbWVzc2FnZV90eXBlGAMgASgJEhwKFGhhc2hfcmVjb3Zlcl9tZXNzYWdlGAQgASgJEjYKDnJlY292ZXJlZF9sb2dzGAUgASgLMh4uY2FjdGkuc2F0cC52MTMuY29tbW9uLkxvZ0RpZmYSGAoQc2VuZGVyX3NpZ25hdHVyZRgGIAEoCSJXChVSZWNvdmVyVXBkYXRlUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghyZWNlaXZlZBgCIAEoCBIYChBzZXJ2ZXJfc2lnbmF0dXJlGAMgASgJIqcBChdSZWNvdmVyVXBkYXRlQWNrUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhIKCmNvbnRleHRfaWQYAiABKAkSFAoMbWVzc2FnZV90eXBlGAMgASgJEiMKG2hhc2hfcmVjb3Zlcl91cGRhdGVfbWVzc2FnZRgEIAEoCRIPCgdzdWNjZXNzGAUgASgIEhgKEHNlbmRlcl9zaWduYXR1cmUYBiABKAkiWgoYUmVjb3ZlclVwZGF0ZUFja1Jlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSEAoIcmVjZWl2ZWQYAiABKAgSGAoQc2VydmVyX3NpZ25hdHVyZRgDIAEoCSLAAQoXUmVjb3ZlclN1Y2Nlc3NWMlJlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRISCgpjb250ZXh0X2lkGAIgASgJEhQKDG1lc3NhZ2VfdHlwZRgDIAEoCRIjChtoYXNoX3JlY292ZXJfdXBkYXRlX21lc3NhZ2UYBCABKAkSDwoHc3VjY2VzcxgFIAEoCBIXCg9lbnRyaWVzX2NoYW5nZWQYBiADKAkSGAoQc2VuZGVyX3NpZ25hdHVyZRgHIAEoCSJaChhSZWNvdmVyU3VjY2Vzc1YyUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghyZWNlaXZlZBgCIAEoCBIYChBzZXJ2ZXJfc2lnbmF0dXJlGAMgASgJMt8DCh9DcmFzaFJlY292ZXJ5U3ViUHJvdG9jb2xTZXJ2aWNlEmAKCVJlY292ZXJWMhIoLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclYyUmVxdWVzdBopLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclYyUmVzcG9uc2USbAoNUmVjb3ZlclVwZGF0ZRIsLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclVwZGF0ZVJlcXVlc3QaLS5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJVcGRhdGVSZXNwb25zZRJ1ChBSZWNvdmVyVXBkYXRlQWNrEi8uY2FjdGkuc2F0cC52MTMuc2VydmljZS5SZWNvdmVyVXBkYXRlQWNrUmVxdWVzdBowLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUmVjb3ZlclVwZGF0ZUFja1Jlc3BvbnNlEnUKEFJlY292ZXJTdWNjZXNzVjISLy5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJlY292ZXJTdWNjZXNzVjJSZXF1ZXN0GjAuY2FjdGkuc2F0cC52MTMuc2VydmljZS5SZWNvdmVyU3VjY2Vzc1YyUmVzcG9uc2ViBnByb3RvMw", [file_cacti_satp_v13_common_crash_recovery_log]);
+-
+-/**
+- * RECOVER (draft §5.3.1) — sent by the crashed gateway.
+- *
+- * @generated from message cacti.satp.v13.service.RecoverV2Request
+- */
+-export type RecoverV2Request = Message<"cacti.satp.v13.service.RecoverV2Request"> & {
+-  /**
+-   * REQUIRED — SATP session identifier
+-   *
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * REQUIRED — transfer context (absent in legacy RecoverRequest)
+-   *
+-   * @generated from field: string context_id = 2;
+-   */
+-  contextId: string;
+-
+-  /**
+-   * MSG_TYPE URN
+-   *
+-   * @generated from field: string message_type = 3;
+-   */
+-  messageType: string;
+-
+-  /**
+-   * last phase reached before crash
+-   *
+-   * @generated from field: string satp_phase = 4;
+-   */
+-  satpPhase: string;
+-
+-  /**
+-   * last known sequence number (int64, not int32)
+-   *
+-   * @generated from field: int64 sequence_number = 5;
+-   */
+-  sequenceNumber: bigint;
+-
+-  /**
+-   * true if primary-backup model §6.1
+-   *
+-   * @generated from field: bool is_backup = 6;
+-   */
+-  isBackup: boolean;
+-
+-  /**
+-   * non-empty when is_backup = true
+-   *
+-   * @generated from field: string new_identity_public_key = 7;
+-   */
+-  newIdentityPublicKey: string;
+-
+-  /**
+-   * Unix epoch ms of last known log entry
+-   *
+-   * @generated from field: int64 last_entry_timestamp = 8;
+-   */
+-  lastEntryTimestamp: bigint;
+-
+-  /**
+-   * JWS of this message
+-   *
+-   * @generated from field: string sender_signature = 9;
+-   */
+-  senderSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RecoverV2Request.
+- * Use `create(RecoverV2RequestSchema)` to create a new message.
+- */
+-export const RecoverV2RequestSchema: GenMessage<RecoverV2Request> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery_subprotocol, 0);
+-
+-/**
+- * @generated from message cacti.satp.v13.service.RecoverV2Response
+- */
+-export type RecoverV2Response = Message<"cacti.satp.v13.service.RecoverV2Response"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: bool received = 2;
+-   */
+-  received: boolean;
+-
+-  /**
+-   * @generated from field: string server_signature = 3;
+-   */
+-  serverSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RecoverV2Response.
+- * Use `create(RecoverV2ResponseSchema)` to create a new message.
+- */
+-export const RecoverV2ResponseSchema: GenMessage<RecoverV2Response> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery_subprotocol, 1);
+-
+-/**
+- * RECOVER-UPDATE (draft §5.3.2) — sent by the non-crashed gateway with log diff.
+- *
+- * @generated from message cacti.satp.v13.service.RecoverUpdateRequest
+- */
+-export type RecoverUpdateRequest = Message<"cacti.satp.v13.service.RecoverUpdateRequest"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: string context_id = 2;
+-   */
+-  contextId: string;
+-
+-  /**
+-   * @generated from field: string message_type = 3;
+-   */
+-  messageType: string;
+-
+-  /**
+-   * SHA-256 of the RECOVER message
+-   *
+-   * @generated from field: string hash_recover_message = 4;
+-   */
+-  hashRecoverMessage: string;
+-
+-  /**
+-   * entries since last known seq
+-   *
+-   * @generated from field: cacti.satp.v13.common.LogDiff recovered_logs = 5;
+-   */
+-  recoveredLogs?: LogDiff;
+-
+-  /**
+-   * @generated from field: string sender_signature = 6;
+-   */
+-  senderSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RecoverUpdateRequest.
+- * Use `create(RecoverUpdateRequestSchema)` to create a new message.
+- */
+-export const RecoverUpdateRequestSchema: GenMessage<RecoverUpdateRequest> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery_subprotocol, 2);
+-
+-/**
+- * @generated from message cacti.satp.v13.service.RecoverUpdateResponse
+- */
+-export type RecoverUpdateResponse = Message<"cacti.satp.v13.service.RecoverUpdateResponse"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: bool received = 2;
+-   */
+-  received: boolean;
+-
+-  /**
+-   * @generated from field: string server_signature = 3;
+-   */
+-  serverSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RecoverUpdateResponse.
+- * Use `create(RecoverUpdateResponseSchema)` to create a new message.
+- */
+-export const RecoverUpdateResponseSchema: GenMessage<RecoverUpdateResponse> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery_subprotocol, 3);
+-
+-/**
+- * RECOVER-UPDATE-ACK (draft §5.3.3) — sent by crashed gateway after applying diff.
+- *
+- * @generated from message cacti.satp.v13.service.RecoverUpdateAckRequest
+- */
+-export type RecoverUpdateAckRequest = Message<"cacti.satp.v13.service.RecoverUpdateAckRequest"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: string context_id = 2;
+-   */
+-  contextId: string;
+-
+-  /**
+-   * @generated from field: string message_type = 3;
+-   */
+-  messageType: string;
+-
+-  /**
+-   * @generated from field: string hash_recover_update_message = 4;
+-   */
+-  hashRecoverUpdateMessage: string;
+-
+-  /**
+-   * @generated from field: bool success = 5;
+-   */
+-  success: boolean;
+-
+-  /**
+-   * @generated from field: string sender_signature = 6;
+-   */
+-  senderSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RecoverUpdateAckRequest.
+- * Use `create(RecoverUpdateAckRequestSchema)` to create a new message.
+- */
+-export const RecoverUpdateAckRequestSchema: GenMessage<RecoverUpdateAckRequest> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery_subprotocol, 4);
+-
+-/**
+- * @generated from message cacti.satp.v13.service.RecoverUpdateAckResponse
+- */
+-export type RecoverUpdateAckResponse = Message<"cacti.satp.v13.service.RecoverUpdateAckResponse"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: bool received = 2;
+-   */
+-  received: boolean;
+-
+-  /**
+-   * @generated from field: string server_signature = 3;
+-   */
+-  serverSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RecoverUpdateAckResponse.
+- * Use `create(RecoverUpdateAckResponseSchema)` to create a new message.
+- */
+-export const RecoverUpdateAckResponseSchema: GenMessage<RecoverUpdateAckResponse> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery_subprotocol, 5);
+-
+-/**
+- * RECOVER-SUCCESS (draft §5.3.3) — sent by non-crashed gateway as final step.
+- *
+- * @generated from message cacti.satp.v13.service.RecoverSuccessV2Request
+- */
+-export type RecoverSuccessV2Request = Message<"cacti.satp.v13.service.RecoverSuccessV2Request"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: string context_id = 2;
+-   */
+-  contextId: string;
+-
+-  /**
+-   * @generated from field: string message_type = 3;
+-   */
+-  messageType: string;
+-
+-  /**
+-   * @generated from field: string hash_recover_update_message = 4;
+-   */
+-  hashRecoverUpdateMessage: string;
+-
+-  /**
+-   * @generated from field: bool success = 5;
+-   */
+-  success: boolean;
+-
+-  /**
+-   * hashes of changed log entries
+-   *
+-   * @generated from field: repeated string entries_changed = 6;
+-   */
+-  entriesChanged: string[];
+-
+-  /**
+-   * @generated from field: string sender_signature = 7;
+-   */
+-  senderSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RecoverSuccessV2Request.
+- * Use `create(RecoverSuccessV2RequestSchema)` to create a new message.
+- */
+-export const RecoverSuccessV2RequestSchema: GenMessage<RecoverSuccessV2Request> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery_subprotocol, 6);
+-
+-/**
+- * @generated from message cacti.satp.v13.service.RecoverSuccessV2Response
+- */
+-export type RecoverSuccessV2Response = Message<"cacti.satp.v13.service.RecoverSuccessV2Response"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: bool received = 2;
+-   */
+-  received: boolean;
+-
+-  /**
+-   * @generated from field: string server_signature = 3;
+-   */
+-  serverSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RecoverSuccessV2Response.
+- * Use `create(RecoverSuccessV2ResponseSchema)` to create a new message.
+- */
+-export const RecoverSuccessV2ResponseSchema: GenMessage<RecoverSuccessV2Response> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_crash_recovery_subprotocol, 7);
+-
+-/**
+- * Crash Recovery Sub-Protocol — draft-belchior-satp-gateway-recovery-04 §5.3.1–5.3.3.
+- *
+- * Both gateways expose this service; each acts as client or server depending
+- * on role at runtime.  The V2 suffix distinguishes these messages from the
+- * legacy CrashRecoveryService messages until Phase 3 removal.
+- *
+- * @generated from service cacti.satp.v13.service.CrashRecoverySubProtocolService
+- */
+-export const CrashRecoverySubProtocolService: GenService<{
+-  /**
+-   * Step 1 — crashed gateway → non-crashed (draft §5.3.1)
+-   *
+-   * @generated from rpc cacti.satp.v13.service.CrashRecoverySubProtocolService.RecoverV2
+-   */
+-  recoverV2: {
+-    methodKind: "unary";
+-    input: typeof RecoverV2RequestSchema;
+-    output: typeof RecoverV2ResponseSchema;
+-  },
+-  /**
+-   * Step 2 — non-crashed gateway → crashed; carries log diff (draft §5.3.2)
+-   *
+-   * @generated from rpc cacti.satp.v13.service.CrashRecoverySubProtocolService.RecoverUpdate
+-   */
+-  recoverUpdate: {
+-    methodKind: "unary";
+-    input: typeof RecoverUpdateRequestSchema;
+-    output: typeof RecoverUpdateResponseSchema;
+-  },
+-  /**
+-   * Step 3 — crashed gateway → non-crashed; applies diff (draft §5.3.3)
+-   *
+-   * @generated from rpc cacti.satp.v13.service.CrashRecoverySubProtocolService.RecoverUpdateAck
+-   */
+-  recoverUpdateAck: {
+-    methodKind: "unary";
+-    input: typeof RecoverUpdateAckRequestSchema;
+-    output: typeof RecoverUpdateAckResponseSchema;
+-  },
+-  /**
+-   * Step 4 — non-crashed gateway → crashed; final confirmation (draft §5.3.3)
+-   *
+-   * @generated from rpc cacti.satp.v13.service.CrashRecoverySubProtocolService.RecoverSuccessV2
+-   */
+-  recoverSuccessV2: {
+-    methodKind: "unary";
+-    input: typeof RecoverSuccessV2RequestSchema;
+-    output: typeof RecoverSuccessV2ResponseSchema;
+-  },
+-}> = /*@__PURE__*/
+-  serviceDesc(file_cacti_satp_v13_service_crash_recovery_subprotocol, 0);
+-
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/rollback_subprotocol_connect.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/rollback_subprotocol_connect.ts
+deleted file mode 100644
+index 43dc89ed3..000000000
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/rollback_subprotocol_connect.ts
++++ /dev/null
+@@ -1,44 +0,0 @@
+-// @generated by protoc-gen-connect-es v1.6.1 with parameter "target=ts,js_import_style=module"
+-// @generated from file cacti/satp/v13/service/rollback_subprotocol.proto (package cacti.satp.v13.service, syntax proto3)
+-/* eslint-disable */
+-// @ts-nocheck
+-
+-import { RollbackAckRequest, RollbackAckResponse, RollbackV2Request, RollbackV2Response } from "./rollback_subprotocol_pb.js";
+-import { MethodKind } from "@bufbuild/protobuf";
+-
+-/**
+- * Rollback Sub-Protocol — draft-belchior-satp-gateway-recovery-04 §5.3.4–5.3.5.
+- *
+- * Separate from CrashRecoverySubProtocolService to allow independent Temporal
+- * routing and to model the two-step rollback exchange as a distinct service.
+- *
+- * @generated from service cacti.satp.v13.service.RollbackSubProtocolService
+- */
+-export const RollbackSubProtocolService = {
+-  typeName: "cacti.satp.v13.service.RollbackSubProtocolService",
+-  methods: {
+-    /**
+-     * Step 1 — non-crashed gateway announces rollback completion (draft §5.3.4)
+-     *
+-     * @generated from rpc cacti.satp.v13.service.RollbackSubProtocolService.RollbackV2
+-     */
+-    rollbackV2: {
+-      name: "RollbackV2",
+-      I: RollbackV2Request,
+-      O: RollbackV2Response,
+-      kind: MethodKind.Unary,
+-    },
+-    /**
+-     * Step 2 — peer acknowledges the rollback notification (draft §5.3.5)
+-     *
+-     * @generated from rpc cacti.satp.v13.service.RollbackSubProtocolService.RollbackAck
+-     */
+-    rollbackAck: {
+-      name: "RollbackAck",
+-      I: RollbackAckRequest,
+-      O: RollbackAckResponse,
+-      kind: MethodKind.Unary,
+-    },
+-  }
+-} as const;
+-
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/rollback_subprotocol_pb.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/rollback_subprotocol_pb.ts
+deleted file mode 100644
+index 71d0a787e..000000000
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/generated/proto/cacti/satp/v13/service/rollback_subprotocol_pb.ts
++++ /dev/null
+@@ -1,271 +0,0 @@
+-// @generated by protoc-gen-es v2.2.2 with parameter "target=ts"
+-// @generated from file cacti/satp/v13/service/rollback_subprotocol.proto (package cacti.satp.v13.service, syntax proto3)
+-/* eslint-disable */
+-
+-import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv1";
+-import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv1";
+-import type { Message } from "@bufbuild/protobuf";
+-
+-/**
+- * Describes the file cacti/satp/v13/service/rollback_subprotocol.proto.
+- */
+-export const file_cacti_satp_v13_service_rollback_subprotocol: GenFile = /*@__PURE__*/
+-  fileDesc("CjFjYWN0aS9zYXRwL3YxMy9zZXJ2aWNlL3JvbGxiYWNrX3N1YnByb3RvY29sLnByb3RvEhZjYWN0aS5zYXRwLnYxMy5zZXJ2aWNlImQKDVJvbGxiYWNrUHJvb2YSDgoGYWN0aW9uGAEgASgJEg0KBXN0YWdlGAIgASgJEhIKCnByb29mX2hhc2gYAyABKAkSDQoFdHhfaWQYBCABKAkSEQoJdGltZXN0YW1wGAUgASgDIs4BChFSb2xsYmFja1YyUmVxdWVzdBISCgpzZXNzaW9uX2lkGAEgASgJEhIKCmNvbnRleHRfaWQYAiABKAkSFAoMbWVzc2FnZV90eXBlGAMgASgJEg8KB3N1Y2Nlc3MYBCABKAgSGQoRYWN0aW9uc19wZXJmb3JtZWQYBSADKAkSNQoGcHJvb2ZzGAYgAygLMiUuY2FjdGkuc2F0cC52MTMuc2VydmljZS5Sb2xsYmFja1Byb29mEhgKEHNlbmRlcl9zaWduYXR1cmUYByABKAkifQoSUm9sbGJhY2tWMlJlc3BvbnNlEhIKCnNlc3Npb25faWQYASABKAkSEAoIcmVjZWl2ZWQYAiABKAgSGAoQc2VydmVyX3NpZ25hdHVyZRgDIAEoCRIPCgdzdWNjZXNzGAQgASgIEhYKDmZhaWxlZF9hY3Rpb25zGAUgAygJIs8BChJSb2xsYmFja0Fja1JlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRISCgpjb250ZXh0X2lkGAIgASgJEhQKDG1lc3NhZ2VfdHlwZRgDIAEoCRIPCgdzdWNjZXNzGAQgASgIEhkKEWFjdGlvbnNfcGVyZm9ybWVkGAUgAygJEjUKBnByb29mcxgGIAMoCzIlLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUm9sbGJhY2tQcm9vZhIYChBzZW5kZXJfc2lnbmF0dXJlGAcgASgJIlUKE1JvbGxiYWNrQWNrUmVzcG9uc2USEgoKc2Vzc2lvbl9pZBgBIAEoCRIQCghyZWNlaXZlZBgCIAEoCBIYChBzZXJ2ZXJfc2lnbmF0dXJlGAMgASgJMukBChpSb2xsYmFja1N1YlByb3RvY29sU2VydmljZRJjCgpSb2xsYmFja1YyEikuY2FjdGkuc2F0cC52MTMuc2VydmljZS5Sb2xsYmFja1YyUmVxdWVzdBoqLmNhY3RpLnNhdHAudjEzLnNlcnZpY2UuUm9sbGJhY2tWMlJlc3BvbnNlEmYKC1JvbGxiYWNrQWNrEiouY2FjdGkuc2F0cC52MTMuc2VydmljZS5Sb2xsYmFja0Fja1JlcXVlc3QaKy5jYWN0aS5zYXRwLnYxMy5zZXJ2aWNlLlJvbGxiYWNrQWNrUmVzcG9uc2ViBnByb3RvMw");
+-
+-/**
+- * Typed proof of a single rollback action — replaces repeated string proofs
+- * in the legacy RollbackRequest.
+- *
+- * @generated from message cacti.satp.v13.service.RollbackProof
+- */
+-export type RollbackProof = Message<"cacti.satp.v13.service.RollbackProof"> & {
+-  /**
+-   * e.g. "unlock-asset", "burn-asset", "mint-revert"
+-   *
+-   * @generated from field: string action = 1;
+-   */
+-  action: string;
+-
+-  /**
+-   * SATPStage at which the action occurred
+-   *
+-   * @generated from field: string stage = 2;
+-   */
+-  stage: string;
+-
+-  /**
+-   * hash of on-chain evidence, if available
+-   *
+-   * @generated from field: string proof_hash = 3;
+-   */
+-  proofHash: string;
+-
+-  /**
+-   * optional DLT transaction identifier
+-   *
+-   * @generated from field: string tx_id = 4;
+-   */
+-  txId: string;
+-
+-  /**
+-   * Unix epoch ms
+-   *
+-   * @generated from field: int64 timestamp = 5;
+-   */
+-  timestamp: bigint;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RollbackProof.
+- * Use `create(RollbackProofSchema)` to create a new message.
+- */
+-export const RollbackProofSchema: GenMessage<RollbackProof> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_rollback_subprotocol, 0);
+-
+-/**
+- * ROLLBACK (draft §5.3.4) — non-crashed gateway announces it has rolled back.
+- *
+- * @generated from message cacti.satp.v13.service.RollbackV2Request
+- */
+-export type RollbackV2Request = Message<"cacti.satp.v13.service.RollbackV2Request"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * ADDED — absent in legacy RollbackRequest
+-   *
+-   * @generated from field: string context_id = 2;
+-   */
+-  contextId: string;
+-
+-  /**
+-   * @generated from field: string message_type = 3;
+-   */
+-  messageType: string;
+-
+-  /**
+-   * @generated from field: bool success = 4;
+-   */
+-  success: boolean;
+-
+-  /**
+-   * human-readable summary
+-   *
+-   * @generated from field: repeated string actions_performed = 5;
+-   */
+-  actionsPerformed: string[];
+-
+-  /**
+-   * typed — replaces repeated string
+-   *
+-   * @generated from field: repeated cacti.satp.v13.service.RollbackProof proofs = 6;
+-   */
+-  proofs: RollbackProof[];
+-
+-  /**
+-   * @generated from field: string sender_signature = 7;
+-   */
+-  senderSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RollbackV2Request.
+- * Use `create(RollbackV2RequestSchema)` to create a new message.
+- */
+-export const RollbackV2RequestSchema: GenMessage<RollbackV2Request> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_rollback_subprotocol, 1);
+-
+-/**
+- * @generated from message cacti.satp.v13.service.RollbackV2Response
+- */
+-export type RollbackV2Response = Message<"cacti.satp.v13.service.RollbackV2Response"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: bool received = 2;
+-   */
+-  received: boolean;
+-
+-  /**
+-   * @generated from field: string server_signature = 3;
+-   */
+-  serverSignature: string;
+-
+-  /**
+-   * Outcome of the counterparty's local rollback: true only when every
+-   * rollback log entry succeeded (RollbackState.status === COMPLETED).
+-   * Without this field a failed burn/unlock on the counterparty would be
+-   * indistinguishable from a bare receipt acknowledgement.
+-   *
+-   * @generated from field: bool success = 4;
+-   */
+-  success: boolean;
+-
+-  /**
+-   * Populated when success is false — summaries of the failed entries.
+-   *
+-   * @generated from field: repeated string failed_actions = 5;
+-   */
+-  failedActions: string[];
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RollbackV2Response.
+- * Use `create(RollbackV2ResponseSchema)` to create a new message.
+- */
+-export const RollbackV2ResponseSchema: GenMessage<RollbackV2Response> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_rollback_subprotocol, 2);
+-
+-/**
+- * ROLLBACK-ACK (draft §5.3.5) — peer confirms receipt of the rollback.
+- *
+- * @generated from message cacti.satp.v13.service.RollbackAckRequest
+- */
+-export type RollbackAckRequest = Message<"cacti.satp.v13.service.RollbackAckRequest"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: string context_id = 2;
+-   */
+-  contextId: string;
+-
+-  /**
+-   * @generated from field: string message_type = 3;
+-   */
+-  messageType: string;
+-
+-  /**
+-   * @generated from field: bool success = 4;
+-   */
+-  success: boolean;
+-
+-  /**
+-   * @generated from field: repeated string actions_performed = 5;
+-   */
+-  actionsPerformed: string[];
+-
+-  /**
+-   * @generated from field: repeated cacti.satp.v13.service.RollbackProof proofs = 6;
+-   */
+-  proofs: RollbackProof[];
+-
+-  /**
+-   * @generated from field: string sender_signature = 7;
+-   */
+-  senderSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RollbackAckRequest.
+- * Use `create(RollbackAckRequestSchema)` to create a new message.
+- */
+-export const RollbackAckRequestSchema: GenMessage<RollbackAckRequest> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_rollback_subprotocol, 3);
+-
+-/**
+- * @generated from message cacti.satp.v13.service.RollbackAckResponse
+- */
+-export type RollbackAckResponse = Message<"cacti.satp.v13.service.RollbackAckResponse"> & {
+-  /**
+-   * @generated from field: string session_id = 1;
+-   */
+-  sessionId: string;
+-
+-  /**
+-   * @generated from field: bool received = 2;
+-   */
+-  received: boolean;
+-
+-  /**
+-   * @generated from field: string server_signature = 3;
+-   */
+-  serverSignature: string;
+-};
+-
+-/**
+- * Describes the message cacti.satp.v13.service.RollbackAckResponse.
+- * Use `create(RollbackAckResponseSchema)` to create a new message.
+- */
+-export const RollbackAckResponseSchema: GenMessage<RollbackAckResponse> = /*@__PURE__*/
+-  messageDesc(file_cacti_satp_v13_service_rollback_subprotocol, 4);
+-
+-/**
+- * Rollback Sub-Protocol — draft-belchior-satp-gateway-recovery-04 §5.3.4–5.3.5.
+- *
+- * Separate from CrashRecoverySubProtocolService to allow independent Temporal
+- * routing and to model the two-step rollback exchange as a distinct service.
+- *
+- * @generated from service cacti.satp.v13.service.RollbackSubProtocolService
+- */
+-export const RollbackSubProtocolService: GenService<{
+-  /**
+-   * Step 1 — non-crashed gateway announces rollback completion (draft §5.3.4)
+-   *
+-   * @generated from rpc cacti.satp.v13.service.RollbackSubProtocolService.RollbackV2
+-   */
+-  rollbackV2: {
+-    methodKind: "unary";
+-    input: typeof RollbackV2RequestSchema;
+-    output: typeof RollbackV2ResponseSchema;
+-  },
+-  /**
+-   * Step 2 — peer acknowledges the rollback notification (draft §5.3.5)
+-   *
+-   * @generated from rpc cacti.satp.v13.service.RollbackSubProtocolService.RollbackAck
+-   */
+-  rollbackAck: {
+-    methodKind: "unary";
+-    input: typeof RollbackAckRequestSchema;
+-    output: typeof RollbackAckResponseSchema;
+-  },
+-}> = /*@__PURE__*/
+-  serviceDesc(file_cacti_satp_v13_service_rollback_subprotocol, 0);
+-
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/plugin-satp-hermes-gateway.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/plugin-satp-hermes-gateway.ts
+index 0f6c7482f..875866870 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/plugin-satp-hermes-gateway.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/plugin-satp-hermes-gateway.ts
+@@ -865,7 +865,6 @@ export class SATPGateway implements IPluginWebService, ICactusPlugin {
+             signer: this.signer,
+             enableCrashRecovery: this.config.enableCrashRecovery,
+             monitorService: this.monitorService,
+-            tls: this.tls,
+           };
+           this.logger.info(
+             "Initializing gateway connection manager with seed gateways",
+@@ -1319,11 +1318,6 @@ export class SATPGateway implements IPluginWebService, ICactusPlugin {
+         await this.createDBRepository();
+         await this.SATPCCManager?.deployCCMechanisms(this.options.ccConfig!);
+ 
+-        // Resolve (and cache) the ENVELOPE_SIGNATURE key pair before any
+-        // signed RPC: fails startup on a mismatched configured pair and
+-        // warns loudly when an ephemeral key had to be generated.
+-        await this.gatewayOrchestrator?.resolveLocalSigningKeys();
+-
+         // start everything before starting the GOL server
+         await this.startupGOLServer();
+         this.initialSpanContext.span.setStatus({ code: SpanStatusCode.OK });
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/services/gateway/crash-manager.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/services/gateway/crash-manager.ts
+index 1911de3e2..2403628cf 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/services/gateway/crash-manager.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/services/gateway/crash-manager.ts
+@@ -31,6 +31,14 @@ import { CrashRecoveryServerService } from "../../core/crash-management/server-s
+ import { CrashRecoveryClientService } from "../../core/crash-management/client-service";
+ import type { GatewayOrchestrator } from "./gateway-orchestrator";
+ import type { Client as PromiseConnectClient } from "@connectrpc/connect";
++import type {
++  WorkflowClient as TemporalWorkflowClient,
++} from "@temporalio/client";
++import type { NativeConnection } from "@temporalio/worker";
++import {
++  createSatpTemporalWorker,
++  type ISatpTemporalWorkerHandle,
++} from "../../temporal/worker";
+ import type { GatewayIdentity } from "../../core/types";
+ import { GatewayCredential } from "../../core/types";
+ import type { CrashRecoveryService } from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+@@ -51,6 +59,35 @@ export interface ICrashRecoveryManagerOptions {
+   signer: JsObjectSigner;
+   healthCheckInterval?: string | schedule.RecurrenceRule;
+   monitorService: MonitorService;
++  /**
++   * Live session map shared with the forward path (BLODispatcher/SATP
++   * manager) so crash detection, recovery and rollback observe sessions
++   * created by normal transfers. Defaults to a private map.
++   */
++  sessions?: Map<string, SATPSession>;
++  /** Temporal frontend gRPC address; default "localhost:7233". */
++  temporalAddress?: string;
++  /** Temporal namespace; default "satp-recovery". */
++  temporalNamespace?: string;
++  /**
++   * Explicit Temporal task queue — honored VERBATIM (test meshes use one
++   * unique queue per mesh). Production default is the env/default queue
++   * suffixed with the instance id so gateways sharing one Temporal
++   * namespace never execute each other's workflows (finding N3).
++   */
++  temporalTaskQueue?: string;
++  /**
++   * Bring-your-own Temporal workflow client (embedded test servers). When
++   * set it is handed to the crash handler directly and the worker uses it
++   * as the source of truth for signalling.
++   */
++  temporalWorkflowClient?: TemporalWorkflowClient;
++  /**
++   * Bring-your-own Temporal native connection (embedded test servers). The
++   * worker reuses it and does NOT close it on shutdown — the caller keeps
++   * ownership.
++   */
++  temporalNativeConnection?: NativeConnection;
+ }
+ 
+ export class CrashManager {
+@@ -66,6 +103,7 @@ export class CrashManager {
+   private isSchedulerPaused = false;
+   private crashRecoveryServerService?: CrashRecoveryServerService;
+   private crashRecoveryClientService?: CrashRecoveryClientService;
++  private temporalWorker?: ISatpTemporalWorkerHandle;
+   private orchestrator: GatewayOrchestrator;
+   private gatewaysPubKeys: Map<string, string> = new Map();
+   private readonly ccManager: SATPCrossChainManager;
+@@ -85,7 +123,7 @@ export class CrashManager {
+     );
+     this.log.info(`Instantiated ${this.className} OK`);
+     this.instanceId = options.instanceId;
+-    this.sessions = new Map<string, SATPSession>();
++    this.sessions = options.sessions ?? new Map<string, SATPSession>();
+     this.localRepository = options.localRepository;
+     this.remoteRepository = options.remoteRepository;
+     this.signer = options.signer;
+@@ -110,6 +148,7 @@ export class CrashManager {
+           this.signer,
+           this.log,
+           this.monitorService,
++          this.orchestrator,
+         );
+ 
+         this.crashRecoveryClientService = new CrashRecoveryClientService(
+@@ -123,6 +162,11 @@ export class CrashManager {
+           this.crashRecoveryClientService,
+           this.log,
+           this.monitorService,
++          // With a bring-your-own client (test meshes) the signal bridges
++          // work from the start; otherwise startTemporalWorker() injects
++          // the client once the Temporal connection exists.
++          this.options.temporalWorkflowClient,
++          this.instanceId,
+         );
+ 
+         const crashRecoveryHandlers = new Map<string, SATPHandler>();
+@@ -182,6 +226,93 @@ export class CrashManager {
+     });
+   }
+ 
++  /**
++   * Starts the Temporal worker that executes this gateway's crash-recovery
++   * and rollback workflows, then bootstraps crash detection. Idempotent: a
++   * second call while the worker is up is a no-op.
++   *
++   * Bootstrap order (finding R2-C3/F8): the worker starts first, then
++   * session reconstruction + detection arming run UNCONDITIONALLY — a
++   * failure to reconstruct (empty DB, unreachable Temporal) is logged, it
++   * never silently disables recovery for live sessions.
++   */
++  public async startTemporalWorker(): Promise<void> {
++    const fnTag = `${this.className}#startTemporalWorker()`;
++    if (this.temporalWorker) {
++      this.log.info(`${fnTag} Temporal worker already running — no-op`);
++      return;
++    }
++
++    const defaultQueue =
++      process.env["TEMPORAL_TASK_QUEUE"] ?? "satp-crash-recovery";
++    const taskQueue =
++      this.options.temporalTaskQueue ?? `${defaultQueue}-${this.instanceId}`;
++
++    this.temporalWorker = await createSatpTemporalWorker(
++      {
++        localRepository: this.localRepository,
++        remoteRepository: this.remoteRepository,
++        sessions: this.sessions,
++        crashHandler: this.crashRecoveryHandler!,
++        rollbackStrategyFactory: this.factory!,
++        orchestrator: this.orchestrator,
++        monitorService: this.monitorService,
++        signer: this.signer,
++        instanceId: this.instanceId,
++      },
++      {
++        address: this.options.temporalAddress,
++        namespace: this.options.temporalNamespace,
++        taskQueue,
++        connection: this.options.temporalNativeConnection,
++      },
++    );
++
++    if (!this.options.temporalWorkflowClient) {
++      this.crashRecoveryHandler?.setWorkflowClient(
++        this.temporalWorker.temporalClient.workflow,
++      );
++    }
++
++    this.temporalWorker.run().catch((err: unknown) => {
++      this.log.error(
++        `${fnTag} Temporal worker run loop ended with error: ${String(err)}`,
++      );
++    });
++
++    try {
++      await this.recoverSessions();
++    } catch (err) {
++      this.log.error(
++        `${fnTag} Session reconstruction failed after worker start — ` +
++          `crash recovery is NOT active for pre-existing sessions: ${String(err)}`,
++      );
++    }
++    this.log.info(
++      `${fnTag} Temporal worker started on queue ${taskQueue} (namespace ` +
++        `${this.options.temporalNamespace ?? "satp-recovery"}); crash ` +
++        `detection armed.`,
++    );
++  }
++
++  /**
++   * Graceful shutdown: stops the crash-detection scheduler, then shuts the
++   * Temporal worker down (draining in-flight activities) and closes the
++   * connections the worker owns. Idempotent.
++   */
++  public async shutdownTemporalWorker(): Promise<void> {
++    const fnTag = `${this.className}#shutdownTemporalWorker()`;
++    this.stopScheduler();
++    if (!this.temporalWorker) {
++      this.log.info(`${fnTag} No Temporal worker running — no-op`);
++      return;
++    }
++    const worker = this.temporalWorker;
++    this.temporalWorker = undefined;
++    await worker.shutdown();
++    this.log.info(`${fnTag} Temporal worker shut down.`);
++  }
++
+   // TODO: fetch (x) logs to recreate session (for single gateway topology)
+   public async recoverSessions(): Promise<void> {
+     const fnTag = `${this.className}#recoverSessions()`;
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/services/gateway/gateway-orchestrator.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/services/gateway/gateway-orchestrator.ts
+index 26286bd7b..f9f3fdd93 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/services/gateway/gateway-orchestrator.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/services/gateway/gateway-orchestrator.ts
+@@ -39,8 +39,8 @@ import { SatpStage0Service } from "../../generated/proto/cacti/satp/v13/service/
+ import { SatpStage1Service } from "../../generated/proto/cacti/satp/v13/service/stage_1_pb";
+ import { SatpStage2Service } from "../../generated/proto/cacti/satp/v13/service/stage_2_pb";
+ import { SatpStage3Service } from "../../generated/proto/cacti/satp/v13/service/stage_3_pb";
+-import { CrashRecoverySubProtocolService } from "../../generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_pb";
+-import { RollbackSubProtocolService } from "../../generated/proto/cacti/satp/v13/service/rollback_subprotocol_pb";
++import { CrashRecoveryService } from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
++
+ import { ProtocolMessageService } from "../../generated/proto/cacti/satp/v13/service/protocol_messages_pb";
+ import { SatpStageKey } from "../../generated/gateway-client/typescript-axios";
+ 
+@@ -68,6 +68,7 @@ import { context, SpanStatusCode } from "@opentelemetry/api";
+ import { satpProblemDetailsErrorMiddleware } from "../../core/errors/satp-errors";
+ import {
+   resolveLocalSigningPrivateKey,
++  resolveLocalSigningPublicJwk,
+   resolveSigningPublicKey,
+ } from "../../core/cryptography/signing-keys";
+ import {
+@@ -111,6 +112,8 @@ export class GatewayOrchestrator {
+     this.signingInterceptor = createSignatureSigningInterceptor({
+       getPrivateKey: () =>
+         resolveLocalSigningPrivateKey(this.localGateway, this.logger),
++      getPublicJwk: () =>
++        resolveLocalSigningPublicJwk(this.localGateway, this.logger),
+       gatewayId: this.localGateway.id,
+     });
+     this.verificationInterceptor = createSignatureVerificationInterceptor({
+@@ -679,7 +682,7 @@ export class GatewayOrchestrator {
+ 
+   private createCrashServiceClient(
+     transport: ConnectTransport,
+-  ): ConnectClient<typeof CrashRecoverySubProtocolService> {
++  ): ConnectClient<typeof CrashRecoveryService> {
+     const fnTag = `${this.label}#createCrashServiceClient()`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, () => {
+@@ -688,7 +691,7 @@ export class GatewayOrchestrator {
+           "Creating crash-manager client, with transport: ",
+           transport,
+         );
+-        const client = createClient(CrashRecoverySubProtocolService, transport);
++        const client = createClient(CrashRecoveryService, transport);
+         return client;
+       } catch (error) {
+         span.setStatus({
+@@ -705,7 +708,7 @@ export class GatewayOrchestrator {
+ 
+   private createRollbackServiceClient(
+     transport: ConnectTransport,
+-  ): ConnectClient<typeof RollbackSubProtocolService> {
++  ): ConnectClient<typeof CrashRecoveryService> {
+     const fnTag = `${this.label}#createRollbackServiceClient()`;
+     const { span, context: ctx } = this.monitorService.startSpan(fnTag);
+     return context.with(ctx, () => {
+@@ -714,7 +717,7 @@ export class GatewayOrchestrator {
+           "Creating rollback-service client, with transport: ",
+           transport,
+         );
+-        return createClient(RollbackSubProtocolService, transport);
++        return createClient(CrashRecoveryService, transport);
+       } catch (error) {
+         span.setStatus({
+           code: SpanStatusCode.ERROR,
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/services/validation/config-validating-functions/validate-satp-gateway-identity.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/services/validation/config-validating-functions/validate-satp-gateway-identity.ts
+index 2bcc63076..54bfe6c0b 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/services/validation/config-validating-functions/validate-satp-gateway-identity.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/services/validation/config-validating-functions/validate-satp-gateway-identity.ts
+@@ -207,6 +207,9 @@ const PURPOSE_ALGORITHMS: Record<
+   [GatewayCredential.ENVELOPE_SIGNATURE]: [SupportedSigningAlgorithms.ES256],
+   [GatewayCredential.CLAIM_SIGNATURE]: [SupportedSigningAlgorithms.SECP256K1],
+   [GatewayCredential.SECURE_CHANNEL]: Object.values(SupportedSigningAlgorithms),
++  [GatewayCredential.SECURE_CONNECTION_TEMPORAL]: Object.values(
++    SupportedSigningAlgorithms,
++  ),
+   [GatewayCredential.IDENTITY]: Object.values(SupportedSigningAlgorithms),
+   [GatewayCredential.OWNER_IDENTITY]: Object.values(SupportedSigningAlgorithms),
+ };
+diff --git a/packages/cactus-plugin-satp-hermes/src/main/typescript/temporal/activities/crash-recovery-activities.ts b/packages/cactus-plugin-satp-hermes/src/main/typescript/temporal/activities/crash-recovery-activities.ts
+index 9e9f26adc..94bb92b45 100644
+--- a/packages/cactus-plugin-satp-hermes/src/main/typescript/temporal/activities/crash-recovery-activities.ts
++++ b/packages/cactus-plugin-satp-hermes/src/main/typescript/temporal/activities/crash-recovery-activities.ts
+@@ -16,16 +16,13 @@ import type {
+ import type { SATPSession } from "../../core/satp-session";
+ import type { RollbackState } from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+ import {
++  CrashRecoveryService,
+   RollbackLogEntrySchema,
+   RollbackStateSchema,
+-} from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+-import type { CrashRecoverySubProtocolService } from "../../generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_pb";
+-import {
++  RecoverResponseSchema,
+   RecoverUpdateAckResponseSchema,
+-  RecoverV2ResponseSchema,
+-} from "../../generated/proto/cacti/satp/v13/service/crash_recovery_subprotocol_pb";
+-import type { RollbackSubProtocolService } from "../../generated/proto/cacti/satp/v13/service/rollback_subprotocol_pb";
+-import { RollbackV2ResponseSchema } from "../../generated/proto/cacti/satp/v13/service/rollback_subprotocol_pb";
++  RollbackResponseSchema,
++} from "../../generated/proto/cacti/satp/v13/service/crash_recovery_pb";
+ import type { GenMessage } from "../../utils/gateway-utils";
+ import {
+   State,
+@@ -37,8 +34,8 @@ import type { MonitorService } from "../../services/monitoring/monitor";
+ 
+ /** Connect-rpc clients for the counterparty's crash-recovery sub-protocols. */
+ interface CounterpartyTransportClients {
+-  crash: PromiseConnectClient<typeof CrashRecoverySubProtocolService>;
+-  rollback: PromiseConnectClient<typeof RollbackSubProtocolService>;
++  crash: PromiseConnectClient<typeof CrashRecoveryService>;
++  rollback: PromiseConnectClient<typeof CrashRecoveryService>;
+ }
+ 
+ /**
+@@ -174,10 +171,10 @@ export function makeCrashRecoveryActivities(
+       });
+     }
+     type CrashClient = PromiseConnectClient<
+-      typeof CrashRecoverySubProtocolService
++      typeof CrashRecoveryService
+     >;
+     type RollbackClient = PromiseConnectClient<
+-      typeof RollbackSubProtocolService
++      typeof CrashRecoveryService
+     >;
+     const crash = channel.clients.get("crash") as unknown as CrashClient;
+     const rollback = channel.clients.get(
+@@ -210,11 +207,11 @@ export function makeCrashRecoveryActivities(
+       const sessionData = requireSessionData(session);
+       try {
+         const msg = await handler.sendRecoverRequest(sessionData);
+-        const ack = await getTransportClients(sessionData).crash.recoverV2(msg);
++        const ack = await getTransportClients(sessionData).crash.recover(msg);
+         // Verify the counterparty's signed response before trusting it.
+         requireVerifiedServerResponse(
+           "sendRecoverActivity",
+-          RecoverV2ResponseSchema,
++          RecoverResponseSchema,
+           ack,
+           sessionData,
+         );
+@@ -303,14 +300,14 @@ export function makeCrashRecoveryActivities(
+       const sessionData = requireSessionData(session);
+       const msg = await handler.sendRollbackRequest(sessionData, rollbackState);
+       const ack =
+-        await getTransportClients(sessionData).rollback.rollbackV2(msg);
++        await getTransportClients(sessionData).rollback.rollback(msg);
+       // Verify the counterparty's signed response BEFORE reading its outcome:
+-      // RollbackV2Response.success drives the workflow's conclusion, so a
++      // RollbackResponse.success drives the workflow's conclusion, so a
+       // forged "success" ack must fail signature verification here instead of
+       // concluding a rollback the counterparty never confirmed.
+       requireVerifiedServerResponse(
+         "sendRollbackActivity",
+-        RollbackV2ResponseSchema,
++        RollbackResponseSchema,
+         ack,
+         sessionData,
+       );
